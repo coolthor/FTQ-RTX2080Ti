@@ -9,7 +9,9 @@
 #include "ftq/ftq.hpp"
 #include "ftq/ftq_metal.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -794,6 +796,489 @@ int ftq_test_metal_interop(void) {
                 }
                 ftq_metal_tensor_destroy(mt_u);
             }
+        }
+
+        /* 12. Stage 2: ftq_metal_encode_gemm_f32 contracts, strides, overlap, extreme FWHT, flags */
+        {
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            MCHECK(q != nil, "stage2 gemm cmd queue");
+
+            const uint32_t GR = 139u, GC = 163u;
+            std::vector<float> GW((size_t)GR * GC);
+            for (size_t i = 0; i < GW.size(); ++i)
+                GW[i] = 0.25f * std::sin((float)(i * 11 + 5)) - 0.12f * std::cos((float)(i * 17 + 3));
+
+            for (uint32_t rot : {0u, (uint32_t)FTQ_F_ROT_BOTH_128}) {
+                ftq_encode_opts ge{};
+                ftq_encode_opts_init(&ge);
+                ge.quality = FTQ_QUALITY_FAST;
+                auto g_enc = ftq::encode_f32(GW.data(), GR, GC, 32u, rot, FTQ_QUALITY_FAST, &pool, &ge);
+                auto g_tv = g_enc.view();
+                uint64_t g_sz = 0;
+                MCHECK(ftq_blob_size(&g_tv, &g_sz) == FTQ_OK, "gemm blob_size");
+                std::vector<uint8_t> g_blob(g_sz);
+                MCHECK(ftq_blob_write(&g_tv, g_blob.data(), g_sz, &g_sz) == FTQ_OK, "gemm blob_write");
+
+                id<MTLBuffer> gw_buf = [dev newBufferWithLength:g_sz options:MTLResourceStorageModeShared];
+                std::memcpy(gw_buf.contents, g_blob.data(), g_sz);
+                ftq_metal_tensor *mt_g = nullptr;
+                MCHECK(ftq_metal_tensor_from_blob_buffer(ctx, g_blob.data(), (__bridge void *)gw_buf, 0u, g_sz, &mt_g) == FTQ_OK,
+                       "gemm metal tensor from blob");
+
+                const uint32_t kMaxB = 35u;
+                const uint32_t ld_x = GC + 13u; /* 176 floats (704B), strided */
+                const uint32_t ld_y = GR + 17u; /* 156 floats (624B), strided */
+                const uint32_t max_floats = std::max(kMaxB * ld_x, kMaxB * ld_y) + 32u;
+                id<MTLBuffer> bx = [dev newBufferWithLength:(size_t)max_floats * sizeof(float)
+                                                   options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by = [dev newBufferWithLength:(size_t)max_floats * sizeof(float)
+                                                   options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bxy = [dev newBufferWithLength:(size_t)max_floats * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+
+                /* Error contracts */
+                {
+                    id<MTLCommandBuffer> ec = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_MOE_SKIP_MISSING) == FTQ_E_UNSUPPORTED,
+                           "gemm rejects FTQ_MOE_SKIP_MISSING");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     (1u << 15)) == FTQ_E_UNSUPPORTED,
+                           "gemm rejects unknown flag bits");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, (ptrdiff_t)(GC * sizeof(float)) + 2,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_E_BAD_ALIGNMENT,
+                           "gemm rejects unaligned x_row_stride_bytes");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, (ptrdiff_t)(GR * sizeof(float)) + 2,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_E_BAD_ALIGNMENT,
+                           "gemm rejects unaligned y_row_stride_bytes");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, -4,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_E_INVALID_ARG,
+                           "gemm rejects negative x_row_stride_bytes");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, (ptrdiff_t)(GR * sizeof(float)) - 4,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_E_INVALID_ARG,
+                           "gemm rejects short y_row_stride_bytes");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 0u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_OK,
+                           "gemm batch=0 succeeds as no-op");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, UINT32_MAX - 14u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_E_BAD_SHAPE,
+                           "gemm huge batch fails with FTQ_E_BAD_SHAPE");
+                }
+
+                /* batch = {1, 4, 35}, strided ld_x/ld_y, flags, plus x == y overlap */
+                for (uint32_t batch : {1u, 4u, 35u}) {
+                    std::vector<float> hx((size_t)batch * ld_x, -99.0f);
+                    for (uint32_t b = 0; b < batch; ++b) {
+                        for (uint32_t c = 0; c < GC; ++c)
+                            hx[(size_t)b * ld_x + c] = 0.4f * std::cos((float)((b + 1) * 29 + c * 5)) - 0.1f;
+                    }
+                    for (uint32_t gemm_flags :
+                         {FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16, (uint32_t)FTQ_GEMM_ALLOW_W8A8}) {
+                        std::memcpy(bx.contents, hx.data(), hx.size() * sizeof(float));
+                        std::memset(by.contents, 0xA5, (size_t)batch * ld_y * sizeof(float));
+                        std::memcpy(bxy.contents, hx.data(), hx.size() * sizeof(float));
+
+                        id<MTLCommandBuffer> cmd = [q commandBuffer];
+                        MCHECK(ftq_metal_encode_gemm_f32(
+                                   ctx, mt_g, (__bridge void *)cmd, batch,
+                                   (__bridge void *)bx, 0u, (ptrdiff_t)(ld_x * sizeof(float)),
+                                   (__bridge void *)by, 0u, (ptrdiff_t)(ld_y * sizeof(float)),
+                                   gemm_flags) == FTQ_OK,
+                               "encode_gemm_f32 strided ok");
+                        MCHECK(ftq_metal_encode_gemm_f32(
+                                   ctx, mt_g, (__bridge void *)cmd, batch,
+                                   (__bridge void *)bxy, 0u, (ptrdiff_t)(ld_x * sizeof(float)),
+                                   (__bridge void *)bxy, 0u, (ptrdiff_t)(ld_y * sizeof(float)),
+                                   gemm_flags) == FTQ_OK,
+                               "encode_gemm_f32 x==y overlap ok");
+                        [cmd commit];
+                        [cmd waitUntilCompleted];
+                        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "gemm cmd completed");
+
+                        const float *gy = (const float *)by.contents;
+                        const float *gy_ov = (const float *)bxy.contents;
+                        float rel_tol = (gemm_flags == FTQ_GEMM_DEFAULT) ? 2e-4f : 5e-2f;
+                        float abs_tol = (gemm_flags == FTQ_GEMM_DEFAULT) ? 1e-4f : 2e-2f;
+                        for (uint32_t b = 0; b < batch; ++b) {
+                            std::vector<float> cy(GR, 0.0f);
+                            MCHECK(ftq_gemv_f32(&g_tv, hx.data() + (size_t)b * ld_x, cy.data(), nullptr) == FTQ_OK,
+                                   "cpu gemv ref");
+                            for (uint32_t r = 0; r < GR; ++r) {
+                                float v = gy[(size_t)b * ld_y + r];
+                                float v_ov = gy_ov[(size_t)b * ld_y + r];
+                                MCHECK(std::isfinite(v) && v == v_ov, "gemm x==y overlap matches separate");
+                                MCHECK(std::fabs(v - cy[r]) <= abs_tol + rel_tol * std::fabs(cy[r]),
+                                       "gemm matches CPU ftq_gemv_f32 within flag tolerance");
+                            }
+                        }
+                    }
+                }
+
+                /* Extreme coherent inputs (70000.0f and 2^122) under FWHT without overflow */
+                if (rot == FTQ_F_ROT_BOTH_128) {
+                    const float two_122 = std::ldexp(1.0f, 122);
+                    std::vector<float> ex((size_t)2u * GC, 0.0f);
+                    for (uint32_t c = 0; c < GC; ++c) {
+                        ex[c] = 70000.0f;
+                        ex[GC + c] = two_122;
+                    }
+                    std::memcpy(bx.contents, ex.data(), ex.size() * sizeof(float));
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)cmd, 2u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_DEFAULT) == FTQ_OK,
+                           "gemm extreme coherent inputs");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "gemm extreme cmd completed");
+                    const float *gy = (const float *)by.contents;
+                    for (uint32_t b = 0; b < 2u; ++b) {
+                        std::vector<float> cy(GR, 0.0f);
+                        MCHECK(ftq_gemv_f32(&g_tv, ex.data() + (size_t)b * GC, cy.data(), nullptr) == FTQ_OK,
+                               "cpu ref extreme");
+                        for (uint32_t r = 0; r < GR; ++r) {
+                            float v = gy[(size_t)b * GR + r];
+                            MCHECK(std::isfinite(v), "gemm extreme finite (no FLT_MAX FWHT overflow)");
+                            MCHECK(std::fabs(v - cy[r]) <= 1e-3f * (1.0f + std::fabs(cy[r])),
+                                   "gemm extreme relative accuracy");
+                        }
+                    }
+                }
+
+                ftq_metal_tensor_destroy(mt_g);
+            }
+        }
+
+        /* 13. Stage 2: ftq_metal_moe_table + ftq_metal_encode_moe_gemm_f32 */
+        {
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            MCHECK(q != nil, "stage2 moe cmd queue");
+
+            const uint32_t MR = 135u, MC = 141u;
+            const uint32_t n_slots = 16u;
+            const uint32_t n_logical = 20u;
+            ftq::ThreadPool moe_pool(4);
+
+            const uint8_t luts[4] = {
+                FTQ_LUT_INT8_512,
+                FTQ_LUT_FP16_512,
+                FTQ_LUT_INT8_1024,
+                FTQ_LUT_FP16_1024,
+            };
+            const uint32_t rots[4] = {
+                0u,
+                (uint32_t)FTQ_F_ROT_IN_128,
+                (uint32_t)FTQ_F_ROT_OUT_128,
+                (uint32_t)FTQ_F_ROT_BOTH_128,
+            };
+
+            const uint32_t max_tr = (((MR + 127u) / 128u) * 128u) / 16u;
+            std::vector<uint16_t> vr_rates(max_tr, 24u);
+            for (uint32_t tr = 0; tr < max_tr; ++tr)
+                vr_rates[tr] = (uint16_t)(16u + (tr % 4u) * 8u); /* 2.0 .. 5.0 bpw mixed tile rows */
+
+            std::vector<ftq::OwnedTensor> slot_tensors;
+            std::vector<std::vector<uint8_t>> slot_blobs(n_slots);
+            std::vector<uint8_t> host_headers(n_slots * 64u, 0u);
+            uint64_t max_blob_sz = 0u;
+            uint64_t total_tight_sz = 0u;
+
+            for (uint32_t s = 0; s < n_slots; ++s) {
+                std::vector<float> sw((size_t)MR * MC);
+                for (size_t i = 0; i < sw.size(); ++i)
+                    sw[i] = 0.3f * std::sin((float)(i * 7 + s * 19 + 1));
+
+                ftq_encode_opts se{};
+                ftq_encode_opts_init(&se);
+                se.quality = FTQ_QUALITY_FAST;
+                uint8_t lut_kind = luts[s % 4u];
+                uint32_t flags = rots[(s / 4u) % 4u];
+                uint16_t n_code = 32u;
+                if (s == 1u || s == 9u) {
+                    se.fit_custom_lut = 1u; /* custom LUT slots */
+                }
+                if (s == 2u || s == 10u) {
+                    flags |= FTQ_F_VAR_RATE;
+                    se.row_rates_q3 = vr_rates.data();
+                    n_code = 28u;
+                }
+                if (s == 3u) {
+                    /* 6.0 bpw FP16_1024 slot */
+                    lut_kind = FTQ_LUT_FP16_1024;
+                    n_code = 48u;
+                }
+                slot_tensors.push_back(
+                    ftq::encode_f32(sw.data(), MR, MC, n_code, flags, FTQ_QUALITY_FAST, &moe_pool, &se, lut_kind,
+                                    FTQ_SCALE_FP16));
+                auto stv = slot_tensors.back().view();
+                uint64_t bsz = 0u;
+                MCHECK(ftq_blob_size(&stv, &bsz) == FTQ_OK, "moe slot blob_size");
+                slot_blobs[s].resize(bsz);
+                MCHECK(ftq_blob_write(&stv, slot_blobs[s].data(), bsz, &bsz) == FTQ_OK, "moe slot blob_write");
+                std::memcpy(host_headers.data() + (size_t)s * 64u, slot_blobs[s].data(), 64u);
+                if (bsz > max_blob_sz)
+                    max_blob_sz = bsz;
+                uint64_t aligned_bsz = (bsz + 63u) & ~uint64_t(63u);
+                total_tight_sz += aligned_bsz;
+            }
+
+            const uint64_t strided_stride = (max_blob_sz + 63u) & ~uint64_t(63u);
+            id<MTLBuffer> strided_buf = [dev newBufferWithLength:(size_t)(n_slots * strided_stride + 256u)
+                                                        options:MTLResourceStorageModeShared];
+            for (uint32_t s = 0; s < n_slots; ++s) {
+                std::memcpy((uint8_t *)strided_buf.contents + 256u + (size_t)s * strided_stride,
+                            slot_blobs[s].data(), slot_blobs[s].size());
+            }
+
+            id<MTLBuffer> tight_buf = [dev newBufferWithLength:(size_t)(total_tight_sz + 128u)
+                                                      options:MTLResourceStorageModeShared];
+            {
+                uint64_t cur = 128u;
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    std::memcpy((uint8_t *)tight_buf.contents + cur, slot_blobs[s].data(), slot_blobs[s].size());
+                    cur += slot_blobs[s].size();
+                }
+            }
+
+            /* Table creation error contracts */
+            {
+                ftq_metal_moe_table *bad_tbl = nullptr;
+                MCHECK(ftq_metal_moe_table_from_blob_buffer(
+                           ctx, n_slots, host_headers.data(), (__bridge void *)strided_buf, 260u,
+                           strided_stride, &bad_tbl) == FTQ_E_BAD_ALIGNMENT,
+                       "moe table rejects unaligned base offset");
+
+                std::vector<float> tiny_w((size_t)17u * 19u, 0.25f);
+                ftq_encode_opts te{};
+                ftq_encode_opts_init(&te);
+                te.quality = FTQ_QUALITY_FAST;
+                auto tiny_enc = ftq::encode_f32(tiny_w.data(), 17u, 19u, 24u, 0u, FTQ_QUALITY_FAST, &moe_pool, &te);
+                auto tiny_tv = tiny_enc.view();
+                uint64_t tiny_sz = 0u;
+                MCHECK(ftq_blob_size(&tiny_tv, &tiny_sz) == FTQ_OK, "tiny blob size");
+                std::vector<uint8_t> tiny_blob(tiny_sz);
+                MCHECK(ftq_blob_write(&tiny_tv, tiny_blob.data(), tiny_sz, &tiny_sz) == FTQ_OK, "tiny blob write");
+
+                id<MTLBuffer> bad_shape_buf = [dev newBufferWithLength:(size_t)(256u + 2u * strided_stride)
+                                                              options:MTLResourceStorageModeShared];
+                std::memcpy((uint8_t *)bad_shape_buf.contents + 256u, slot_blobs[0].data(), slot_blobs[0].size());
+                std::memcpy((uint8_t *)bad_shape_buf.contents + 256u + strided_stride, tiny_blob.data(), tiny_blob.size());
+                std::vector<uint8_t> bad_hdrs(2u * 64u);
+                std::memcpy(bad_hdrs.data(), host_headers.data(), 64u);
+                std::memcpy(bad_hdrs.data() + 64u, tiny_blob.data(), 64u);
+                ftq_status bad_shape_st = ftq_metal_moe_table_from_blob_buffer(
+                    ctx, 2u, bad_hdrs.data(), (__bridge void *)bad_shape_buf, 256u, strided_stride, &bad_tbl);
+                MCHECK(bad_shape_st == FTQ_E_BAD_SHAPE, "moe table rejects mismatched slot shape");
+            }
+
+            ftq_metal_moe_table *tbl_strided = nullptr;
+            ftq_metal_moe_table *tbl_tight = nullptr;
+            MCHECK(ftq_metal_moe_table_from_blob_buffer(
+                       ctx, n_slots, host_headers.data(), (__bridge void *)strided_buf, 256u,
+                       strided_stride, &tbl_strided) == FTQ_OK && tbl_strided != nullptr,
+                   "moe table strided created");
+            MCHECK(ftq_metal_moe_table_from_blob_buffer(
+                       ctx, n_slots, host_headers.data(), (__bridge void *)tight_buf, 128u,
+                       0u, &tbl_tight) == FTQ_OK && tbl_tight != nullptr,
+                   "moe table tight (blob_stride_bytes==0) created");
+
+            const uint32_t n_tokens = 3u, top_k = 4u;
+            /* Routing ids: mix valid slots, out-of-range, negative id, missing logical slot (-1) */
+            int32_t h_ids[n_tokens * top_k] = {
+                0,  3,  19, -1,   /* logical 19 -> slot -1 (missing), -1 -> invalid id; slot 3 = 6bpw FP16_1024 */
+                5,  18, 25, 7,    /* all valid slots (5, 18->15, 7) have ROT_IN_128 for 2^122 coherent FWHT test; 25 -> >= n_logical */
+                1,  2,  9,  14,   /* custom LUT + var-rate + ROT_OUT + ROT_BOTH with 2^-42 underflow test */
+            };
+            int32_t h_e2s[n_logical];
+            for (uint32_t e = 0; e < n_logical; ++e)
+                h_e2s[e] = (e < 16u) ? (int32_t)e : (e == 18u ? 15 : -1);
+
+            id<MTLBuffer> b_ids = [dev newBufferWithLength:sizeof(h_ids) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_e2s = [dev newBufferWithLength:sizeof(h_e2s) options:MTLResourceStorageModeShared];
+            std::memcpy(b_ids.contents, h_ids, sizeof(h_ids));
+            std::memcpy(b_e2s.contents, h_e2s, sizeof(h_e2s));
+
+            /* Descriptor error contracts */
+            {
+                id<MTLBuffer> bx = [dev newBufferWithLength:sizeof(float) * MC * n_tokens * top_k
+                                                   options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by = [dev newBufferWithLength:sizeof(float) * MR * n_tokens * top_k
+                                                   options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> ec = [q commandBuffer];
+                ftq_moe_gemm_desc d{};
+                d.struct_size = sizeof(d) - 4u;
+                d.n_tokens = n_tokens;
+                d.top_k = top_k;
+                d.n_x_slots = 1u;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &d,
+                           (__bridge void *)b_ids, 0u, nullptr, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_ABI_MISMATCH,
+                       "moe rejects small struct_size");
+
+                struct ExtendedDesc {
+                    ftq_moe_gemm_desc base;
+                    uint64_t tail = 1u;
+                } ext{};
+                ext.base.struct_size = sizeof(ext);
+                ext.base.n_tokens = n_tokens;
+                ext.base.top_k = top_k;
+                ext.base.n_x_slots = 1u;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &ext.base,
+                           (__bridge void *)b_ids, 0u, nullptr, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_UNSUPPORTED,
+                       "moe rejects non-zero extended tail");
+
+                d = {};
+                d.struct_size = sizeof(d);
+                d.n_tokens = n_tokens;
+                d.top_k = top_k;
+                d.n_x_slots = 1u;
+                d.n_logical_experts = n_logical;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &d,
+                           (__bridge void *)b_ids, 0u, nullptr, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_INVALID_ARG,
+                       "moe rejects e2s==nullptr with n_logical_experts!=0");
+                d.n_logical_experts = 0u;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &d,
+                           (__bridge void *)b_ids, 0u, (__bridge void *)b_e2s, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_INVALID_ARG,
+                       "moe rejects e2s!=nullptr with n_logical_experts==0");
+            }
+
+            /* Run both tables (strided & tight), n_x_slots={1, top_k}, SKIP_MISSING={0, 1}, and d_x==d_y */
+            for (int use_tight = 0; use_tight < 2; ++use_tight) {
+                ftq_metal_moe_table *tbl = use_tight ? tbl_tight : tbl_strided;
+                for (uint32_t nx : {1u, top_k}) {
+                    for (uint32_t skip : {0u, (uint32_t)FTQ_MOE_SKIP_MISSING}) {
+                        const uint32_t ld_x_slot = MC + 9u;
+                        const uint32_t ld_x_tok = nx * ld_x_slot + 5u;
+                        const uint32_t ld_y_slot = MR + 7u;
+                        const uint32_t ld_y_tok = top_k * ld_y_slot + 3u;
+                        const float kSentinel = -777.25f;
+
+                        std::vector<float> hx((size_t)n_tokens * ld_x_tok, 0.0f);
+                        for (uint32_t t = 0; t < n_tokens; ++t) {
+                            for (uint32_t s = 0; s < nx; ++s) {
+                                float *xp = hx.data() + (size_t)t * ld_x_tok + (size_t)s * ld_x_slot;
+                                for (uint32_t c = 0; c < MC; ++c)
+                                    xp[c] = 0.25f * std::sin((float)(t * 31 + s * 13 + c * 3));
+                                /* Extreme underflow / overflow isolation on token 1 vs token 2 */
+                                if (t == 1u && s == (nx > 1u ? 1u : 0u)) {
+                                    for (uint32_t c = 0; c < MC; ++c)
+                                        xp[c] = std::ldexp(1.0f, 122);
+                                } else if (t == 2u) {
+                                    for (uint32_t c = 0; c < MC; ++c)
+                                        xp[c] = std::ldexp(1.0f, -42);
+                                }
+                            }
+                        }
+
+                        const size_t max_bytes = std::max(hx.size(), (size_t)n_tokens * ld_y_tok) * sizeof(float) + 256u;
+                        id<MTLBuffer> bx = [dev newBufferWithLength:max_bytes options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> by = [dev newBufferWithLength:max_bytes options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bxy = [dev newBufferWithLength:max_bytes options:MTLResourceStorageModeShared];
+                        std::memcpy(bx.contents, hx.data(), hx.size() * sizeof(float));
+                        std::memcpy(bxy.contents, hx.data(), hx.size() * sizeof(float));
+                        std::vector<float> init_y((size_t)n_tokens * ld_y_tok, kSentinel);
+                        std::memcpy(by.contents, init_y.data(), init_y.size() * sizeof(float));
+
+                        ftq_moe_gemm_desc d{};
+                        d.struct_size = sizeof(d);
+                        d.flags = skip;
+                        d.n_tokens = n_tokens;
+                        d.top_k = top_k;
+                        d.n_x_slots = nx;
+                        d.n_logical_experts = n_logical;
+                        d.ids_slot_stride_bytes = sizeof(int32_t);
+                        d.ids_token_stride_bytes = top_k * sizeof(int32_t);
+                        d.x_token_stride_bytes = ld_x_tok * sizeof(float);
+                        d.x_slot_stride_bytes = ld_x_slot * sizeof(float);
+                        d.y_token_stride_bytes = ld_y_tok * sizeof(float);
+                        d.y_slot_stride_bytes = ld_y_slot * sizeof(float);
+
+                        id<MTLCommandBuffer> cmd = [q commandBuffer];
+                        MCHECK(ftq_metal_encode_moe_gemm_f32(
+                                   ctx, tbl, (__bridge void *)cmd, &d,
+                                   (__bridge void *)b_ids, 0u,
+                                   (__bridge void *)b_e2s, 0u,
+                                   (__bridge void *)bx, 0u,
+                                   (__bridge void *)by, 0u) == FTQ_OK,
+                               "encode_moe_gemm_f32 ok");
+                        MCHECK(ftq_metal_encode_moe_gemm_f32(
+                                   ctx, tbl, (__bridge void *)cmd, &d,
+                                   (__bridge void *)b_ids, 0u,
+                                   (__bridge void *)b_e2s, 0u,
+                                   (__bridge void *)bxy, 0u,
+                                   (__bridge void *)bxy, 0u) == FTQ_OK,
+                               "encode_moe_gemm_f32 overlap ok");
+                        [cmd commit];
+                        [cmd waitUntilCompleted];
+                        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "moe cmd completed");
+
+                        const float *gy = (const float *)by.contents;
+                        const float *gy_ov = (const float *)bxy.contents;
+                        for (uint32_t t = 0; t < n_tokens; ++t) {
+                            for (uint32_t k = 0; k < top_k; ++k) {
+                                int32_t lid = h_ids[t * top_k + k];
+                                int32_t slot = (lid >= 0 && (uint32_t)lid < n_logical) ? h_e2s[lid] : -1;
+                                const float *yp = gy + (size_t)t * ld_y_tok + (size_t)k * ld_y_slot;
+                                const float *yp_ov = gy_ov + (size_t)t * ld_y_tok + (size_t)k * ld_y_slot;
+                                if (slot < 0 || (uint32_t)slot >= n_slots) {
+                                    for (uint32_t r = 0; r < MR; ++r) {
+                                        if (skip) {
+                                            MCHECK(yp[r] == kSentinel, "SKIP_MISSING preserves destination");
+                                        } else {
+                                            MCHECK(yp[r] == 0.0f && yp_ov[r] == 0.0f, "missing slot zeros destination");
+                                        }
+                                    }
+                                    continue;
+                                }
+                                uint32_t xslot = (nx == 1u) ? 0u : k;
+                                const float *xp = hx.data() + (size_t)t * ld_x_tok + (size_t)xslot * ld_x_slot;
+                                auto stv = slot_tensors[slot].view();
+                                std::vector<float> cy(MR, 0.0f);
+                                MCHECK(ftq_gemv_f32(&stv, xp, cy.data(), nullptr) == FTQ_OK, "moe cpu ref");
+                                for (uint32_t r = 0; r < MR; ++r) {
+                                    MCHECK(std::isfinite(yp[r]) && yp[r] == yp_ov[r],
+                                           "moe d_x==d_y overlap matches separate");
+                                    if (t == 2u) {
+                                        /* Underflow isolation check: 2^-42 stays non-zero proportional to CPU ref */
+                                        MCHECK(std::fabs(yp[r] - cy[r]) <= 1e-4f * std::fabs(cy[r]) + 1e-18f,
+                                               "moe 2^-42 underflow isolation");
+                                    } else {
+                                        MCHECK(std::fabs(yp[r] - cy[r]) <= 1e-3f * (1.0f + std::fabs(cy[r])),
+                                               "moe output matches CPU ftq_gemv_f32");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ftq_metal_moe_table_destroy(tbl_strided);
+            ftq_metal_moe_table_destroy(tbl_tight);
         }
 
         ftq_metal_destroy(ctx);

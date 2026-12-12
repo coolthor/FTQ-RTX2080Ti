@@ -13,8 +13,9 @@
 extern "C" {
 #endif
 
-typedef struct ftq_metal_ctx    ftq_metal_ctx;
-typedef struct ftq_metal_tensor ftq_metal_tensor;
+typedef struct ftq_metal_ctx       ftq_metal_ctx;
+typedef struct ftq_metal_tensor    ftq_metal_tensor;
+typedef struct ftq_metal_moe_table ftq_metal_moe_table;
 
 /* Create a Metal execution context on the default system GPU device. */
 FTQ_API ftq_status ftq_metal_create(ftq_metal_ctx **out_ctx);
@@ -66,6 +67,16 @@ FTQ_API ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
                                              void *mtl_buf_y, size_t off_y);
+/* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation when gemm_flags == 0;
+ * supports FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8; rejects FTQ_MOE_SKIP_MISSING & unknown bits with
+ * FTQ_E_UNSUPPORTED). Byte row strides == 0 default to tight cols*4 / rows*4; non-zero must be 4B-aligned. */
+FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
+                                             void *mtl_cmd_buf, uint32_t batch,
+                                             void *mtl_buf_x, size_t off_x,
+                                             ptrdiff_t x_row_stride_bytes,
+                                             void *mtl_buf_y, size_t off_y,
+                                             ptrdiff_t y_row_stride_bytes,
+                                             uint32_t gemm_flags);
 FTQ_API ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                                void *mtl_cmd_buf,
                                                void *mtl_buf_q8, size_t off_q8,
@@ -108,6 +119,38 @@ FTQ_API ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tens
 FTQ_API ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         uint32_t iters, double *out_best_us,
                                         double *out_payload_gbytes_per_sec);
+
+/* ---------- Mixture-of-Experts (MoE) ---------- */
+
+/* Immutable MoE table borrowing n_slots .ftq blobs inside one caller shared MTLBuffer.
+ * host_headers64: n_slots * 64 consecutive header bytes on host (one FTQ1 header per slot).
+ *   - blob_stride_bytes > 0: >= 64, 8B-aligned; blob e starts at base_byte_offset + e * blob_stride_bytes.
+ *   - blob_stride_bytes == 0: blobs are tightly packed sequentially using each header's exact serialized length.
+ * All experts must share identical logical (rows, cols); rate, LUT kind, var-rate, and rotation flags may vary per slot.
+ * Retains mtl_buf until destroy; copies small per-slot metadata (scales, row_meta, custom LUTs) into Metal buffers. */
+FTQ_API ftq_status ftq_metal_moe_table_from_blob_buffer(
+    ftq_metal_ctx *ctx,
+    uint32_t n_slots,
+    const uint8_t *host_headers64,
+    void *mtl_buf,
+    size_t base_byte_offset,
+    uint64_t blob_stride_bytes,
+    ftq_metal_moe_table **out_table);
+
+FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
+
+/* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O in caller MTLBuffers.
+ * Contract mirrors ftq_cuda_moe_gemm_f32_device and ftq_moe_gemm_desc (72B POD, byte strides, 0 = tight).
+ * mtl_buf_expert_to_slot must be NULL (with off_expert_to_slot == 0) iff desc->n_logical_experts == 0. */
+FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32(
+    ftq_metal_ctx *ctx,
+    const ftq_metal_moe_table *tbl,
+    void *mtl_cmd_buf,
+    const ftq_moe_gemm_desc *desc,
+    void *mtl_buf_ids, size_t off_ids,
+    void *mtl_buf_expert_to_slot, size_t off_expert_to_slot,
+    void *mtl_buf_x, size_t off_x,
+    void *mtl_buf_y, size_t off_y);
 
 #ifdef __cplusplus
 }
