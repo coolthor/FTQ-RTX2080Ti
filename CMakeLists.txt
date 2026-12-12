@@ -190,6 +190,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_context.cu
     src/cuda/ftq_cuda_fwht.cu
     src/cuda/ftq_cuda_gemm.cu
+    src/cuda/ftq_cuda_gemm_i8.cu
     src/cuda/ftq_cuda_decode.cu
     src/cuda/ftq_cuda_moe_table.cu
     src/cuda/ftq_cuda_moe_gemm.cu
@@ -201,7 +202,7 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
     enable_language(CUDA)
     add_library(ftq_cuda SHARED ${FTQ_CUDA_SOURCES})
     set_target_properties(ftq_cuda PROPERTIES
-        VERSION 2.0.0
+        VERSION 2.1.0
         SOVERSION 2
         CUDA_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
@@ -283,20 +284,23 @@ if(FTQ_BUILD_TESTS)
         ftq_add_test_suite_obj(ftq_test_cuda_core_obj tests/cuda/test_cuda_core.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_matrix_obj tests/cuda/test_cuda_gemm_matrix.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_f32_obj tests/cuda/test_cuda_gemm_f32.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_gemm_i8_obj tests/cuda/test_cuda_gemm_i8.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
         foreach(cuda_obj IN ITEMS
                 ftq_test_cuda_core_obj ftq_test_cuda_gemm_matrix_obj
-                ftq_test_cuda_gemm_f32_obj ftq_test_cuda_moe_obj)
+                ftq_test_cuda_gemm_f32_obj ftq_test_cuda_gemm_i8_obj ftq_test_cuda_moe_obj)
             target_link_libraries(${cuda_obj} PRIVATE ftq_cuda)
         endforeach()
         ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_matrix ftq_test_cuda_gemm_matrix ftq_test_cuda_gemm_matrix_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_f32 ftq_test_cuda_gemm_f32 ftq_test_cuda_gemm_f32_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_gemm_i8 ftq_test_cuda_gemm_i8 ftq_test_cuda_gemm_i8_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_moe ftq_test_cuda_moe ftq_test_cuda_moe_obj ftq_cuda)
         list(APPEND FTQ_TEST_OBJECTS
             $<TARGET_OBJECTS:ftq_test_cuda_core_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_matrix_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_f32_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_gemm_i8_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_moe_obj>
         )
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)

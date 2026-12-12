@@ -831,7 +831,7 @@ def blob_size_for_format(
     rot_out: Optional[bool] = None,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
-    custom_lut: Union[bool, np.ndarray] = False,
+    custom_lut: Union[bool, np.ndarray, memoryview] = False,
     row_rates_q3: Optional[Sequence[int]] = None,
     row_bpws: Optional[Sequence[float]] = None,
 ) -> int:
@@ -943,7 +943,7 @@ def encode(
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
-    custom_lut: Optional[np.ndarray] = None,
+    custom_lut: Optional[Union[np.ndarray, memoryview]] = None,
     importance: Optional[np.ndarray] = None,
     row_bpws: Optional[Sequence[float]] = None,
     pool: Optional[ThreadPool] = None,

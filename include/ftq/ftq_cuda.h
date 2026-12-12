@@ -149,6 +149,56 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device(
     float *d_y,       ptrdiff_t y_row_stride_bytes,
     uint32_t gemm_flags, void *cuda_stream);
 
+/* Quantize device activations [batch, cols] (FTQ_ACT_DTYPE_FP32 or FTQ_ACT_DTYPE_FP16) into tight
+ * per-token int8_t codes d_qx[batch, out_cols] and FP32 row scales d_x_scales[batch].
+ *   w_rot_ref:
+ *     - NULL: enters ctx->device (restoring caller CUDA device on return), LOGICAL domain (out_cols = cols).
+ *     - non-NULL: must belong to ctx->device (else FTQ_E_INVALID_ARG) and satisfy w_rot_ref->fmt.cols == cols
+ *       (else FTQ_E_BAD_SHAPE). If (w_rot_ref->fmt.flags & FTQ_F_ROT_IN_128), computes 7-stage IEEE binary64
+ *       unnormalized H128 * diag(w_rot_ref->signs_in) * pad0(x) and sets out_cols = padded_cols,
+ *       domain = FTQ_ACT_DOMAIN_STORED (1/sqrt(128) is folded into row scales only); else LOGICAL, out_cols = cols.
+ *   act_out_desc (optional in/out):
+ *     - If non-NULL, caller sets act_out_desc->struct_size to writable byte capacity in [32, 4096]
+ *       (only struct_size is read; dirty tail bytes are ignored). Caller must ensure [0, struct_size) does not
+ *       overlap (d_x, d_qx, d_x_scales). Unmodified on any error return; on FTQ_OK (incl. batch == 0), zeroes
+ *       [32, caller_capacity), writes v1 fields (group_size=0, scale_kind=FTQ_SCALE_FP32, strides=0), and sets
+ *       struct_size = 32 on host before returning. */
+FTQ_CUDA_API ftq_status ftq_cuda_quantize_x_i8_device(
+    ftq_cuda_ctx *ctx,
+    const ftq_cuda_tensor *w_rot_ref,
+    uint32_t batch,
+    uint32_t cols,
+    const void *d_x,
+    uint32_t x_dtype,
+    ptrdiff_t x_row_stride_bytes,
+    int8_t *d_qx,
+    float *d_x_scales,
+    ftq_act_i8_desc *act_out_desc,
+    void *cuda_stream);
+
+/* Batched dense GEMM from pre-quantized per-token INT8 activations on device pointers: Y = X_q * W^T.
+ *   d_qx / d_x_scales: d_qx may be 1B-aligned and accepts full two's-complement int8_t [-128, +127];
+ *     d_x_scales must be 4B-aligned; d_qx and d_x_scales may overlap (e.g. interleaved {scale, q[]}).
+ *   act: non-NULL host descriptor (input tail [32, struct_size) must be zero -> else FTQ_E_UNSUPPORTED).
+ *     For FTQ_ACT_DOMAIN_STORED with ROT_IN weights, caller guarantees d_qx shares w's signs_in basis;
+ *     when weights lack ROT_IN, effective_cols = cols (tail [cols, padded_cols) is ignored across all paths).
+ *   d_y: 4B-aligned; may overlap d_qx or d_x_scales (writes deferred via internal scratch).
+ *   gemm_flags: FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16 | FTQ_GEMM_STRICT_INT8 (dispatched first-match
+ *     Path 1 native W8A8 -> Path 2a W8A8 w/ rotated req -> Path 2b FP16 -> Path 2c FP64 SIMT; STRICT_INT8
+ *     requires ALLOW_W8A8 and Path 1 eligibility, including at batch == 1). Non-zero ROT_OUT weights execute
+ *     a single 1/sqrt(128) normalization in IEEE binary64 after the 7-stage output butterfly. */
+FTQ_CUDA_API ftq_status ftq_cuda_gemm_i8_device(
+    ftq_cuda_ctx *ctx,
+    const ftq_cuda_tensor *w,
+    uint32_t batch,
+    const int8_t *d_qx,
+    const float *d_x_scales,
+    const ftq_act_i8_desc *act,
+    float *d_y,
+    ptrdiff_t y_row_stride_bytes,
+    uint32_t gemm_flags,
+    void *cuda_stream);
+
 /* ---------- Mixture-of-Experts (MoE) ---------- */
 
 typedef struct ftq_cuda_moe_table ftq_cuda_moe_table;

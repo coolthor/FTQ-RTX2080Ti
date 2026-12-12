@@ -2,6 +2,14 @@
 
 All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in this file.
 
+## [2.1.0] - 2026-12-12
+
+### Added
+- **Pre-quantized INT8 activation CUDA API (`libftq_cuda.so` `VERSION 2.1.0 / SOVERSION 2`, `FTQ_HAS_GEMM_I8=1u`)**:
+  - Added `ftq_act_i8_desc`, `ftq_act_i8_desc_init()`, `FTQ_ACT_DTYPE_FP32` (`0x100u`), `FTQ_ACT_DTYPE_FP16` (`0x101u`), `FTQ_ACT_DOMAIN_LOGICAL` (`0u`), `FTQ_ACT_DOMAIN_STORED` (`1u`), and `FTQ_GEMM_STRICT_INT8` (`1u << 3`) to [include/ftq/ftq.h](include/ftq/ftq.h) (`FTQ_ABI_VERSION` preserved at `1`).
+  - Added `ftq_cuda_quantize_x_i8_device` and `ftq_cuda_gemm_i8_device` in [include/ftq/ftq_cuda.h](include/ftq/ftq_cuda.h) / [src/cuda/ftq_cuda_gemm_i8.cu](src/cuda/ftq_cuda_gemm_i8.cu): IEEE binary64 non-FTZ reduction and unnormalized 7-stage `ROT_IN` FWHT-128, `int64_t` W8A8 cross-warp reduction (also inherited by existing `ftq_cuda_gemm_f32_device` / `ftq_cuda_gemm_f16_device` W8A8 paths), non-clobbering grid-stride shared-memory structs up to `UINT32_MAX - 15`, strided zero-copy `{scale, q[]}` / byte-repack / 3-tier fallbacks, and IEEE binary64 `ROT_OUT` output transform.
+- **Python**: Updated `custom_lut` type hints to accept `memoryview` in `blob_size_for_format()` and `encode()`.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added

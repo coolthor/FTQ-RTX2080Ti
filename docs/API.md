@@ -48,6 +48,7 @@
 - `ftq_cuda_gemv_f16_device` — Zero-copy device-pointer FP16 GEMV with FP32 accumulation on caller `cudaStream_t` (`WARPS=8`, `sm_80/86/89/120`).
 - `ftq_cuda_dequant_i8_device` / `ftq_cuda_decode_f16_device` — Async device-side FP16 decode (`FTQ_DECODE_DEFAULT` vs `FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED`) and W8A8 INT8 materialization on caller `cudaStream_t` with zero D2H copy.
 - `ftq_cuda_fwht128_batch_f32_device` / `ftq_cuda_fwht128_batch_f16_device` — Batched device FWHT-128 reusing feature signs across rows.
+- `ftq_cuda_quantize_x_i8_device` / `ftq_cuda_gemm_i8_device` — Per-token symmetric INT8 activation quantization (`FTQ_ACT_DTYPE_FP32=0x100u` / `FTQ_ACT_DTYPE_FP16=0x101u`, non-FTZ IEEE binary64 reduction & unnormalized FWHT-128 for `ROT_IN`) and pre-quantized INT8 GEMM (`ftq_act_i8_desc`, `ftq_act_i8_desc_init`, `FTQ_GEMM_STRICT_INT8`, zero-copy strided W8A8 & binary64 epilogue/ROT_OUT).
 - `ftq_cuda_gemv_f32` / `ftq_cuda_decode_f32` / `ftq_cuda_dequant_i8` / `ftq_cuda_bench_gemv`.
 
 ---

@@ -447,14 +447,46 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  *                       (or post-FWHT bound under FTQ_F_ROT_IN_128) could exceed FP16 max (65504)
  *                       automatically apply an exact power-of-two per-row scale so arbitrary finite F32
  *                       inputs do not overflow. Omit only for strict unscaled FP32 rounding.
- * FTQ_GEMM_ALLOW_W8A8:  allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
- *                       ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
- * FTQ_MOE_SKIP_MISSING: MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
+ * FTQ_GEMM_ALLOW_W8A8:   allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
+ *                        ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
+ * FTQ_GEMM_STRICT_INT8:  dense ftq_cuda_gemm_i8_device only; requires FTQ_GEMM_ALLOW_W8A8 and forbids
+ *                        dequant/requant fallbacks (byte repack/zero-pad allowed). Rejected on F32/F16/MoE.
+ * FTQ_MOE_SKIP_MISSING:  MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
  * Unknown or inapplicable bits return FTQ_E_UNSUPPORTED. */
 #define FTQ_GEMM_DEFAULT      0u
 #define FTQ_GEMM_ALLOW_W8A8   (1u << 0)
 #define FTQ_MOE_SKIP_MISSING  (1u << 1)
 #define FTQ_GEMM_ALLOW_FP16   (1u << 2)
+#define FTQ_GEMM_STRICT_INT8  (1u << 3)
+
+#define FTQ_HAS_GEMM_I8       1u
+
+/* Activation dtype and domain constants for pre-quantized INT8 GEMM (distinct from FTQ_SCALE_FP16=0 / FP32=1). */
+#define FTQ_ACT_DTYPE_FP32     0x100u
+#define FTQ_ACT_DTYPE_FP16     0x101u
+#define FTQ_ACT_DOMAIN_LOGICAL 0u
+#define FTQ_ACT_DOMAIN_STORED  1u
+
+/* Pre-quantized per-token INT8 activation descriptor (32 bytes, offsets 0/4/8/12/16/24).
+ * Zero-initialize or call ftq_act_i8_desc_init() first. Strides are BYTE strides (0 = tight). */
+typedef struct ftq_act_i8_desc {
+    uint32_t struct_size;            /* [32, 4096] -> else FTQ_E_ABI_MISMATCH; input non-zero tail -> UNSUPPORTED */
+    uint32_t domain;                 /* FTQ_ACT_DOMAIN_LOGICAL or FTQ_ACT_DOMAIN_STORED */
+    uint32_t group_size;             /* v1: 0 only (per-token); non-zero -> FTQ_E_UNSUPPORTED */
+    uint32_t scale_kind;             /* v1: FTQ_SCALE_FP32 (=1) only; other -> FTQ_E_UNSUPPORTED */
+    uint64_t q_row_stride_bytes;     /* 0 = tight (LOGICAL: cols; STORED: padded_cols); non-zero < domain_cols -> INVALID_ARG */
+    uint64_t scale_row_stride_bytes; /* 0 = tight (4B); non-zero not divisible by 4 -> FTQ_E_BAD_ALIGNMENT */
+} ftq_act_i8_desc;                   /* 32 bytes, no padding */
+
+static inline void ftq_act_i8_desc_init(ftq_act_i8_desc *desc) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_act_i8_desc);
+    desc->domain = FTQ_ACT_DOMAIN_LOGICAL;
+    desc->group_size = 0u;
+    desc->scale_kind = FTQ_SCALE_FP32;
+    desc->q_row_stride_bytes = 0u;
+    desc->scale_row_stride_bytes = 0u;
+}
 
 /* Routing-driven MoE GEMM layout: y[t, s, :] = W[slot(ids[t, s])] * x[t, s % n_x_slots, :].
  * Zero-initialize, then set struct_size = sizeof(ftq_moe_gemm_desc).

@@ -15,6 +15,7 @@ extern int ftq_test_metal_suite(void);
 extern int ftq_test_cuda_core(void);
 extern int ftq_test_cuda_gemm_matrix(void);
 extern int ftq_test_cuda_gemm_f32(void);
+extern int ftq_test_cuda_gemm_i8(void);
 extern int ftq_test_cuda_moe(void);
 #endif
 
@@ -27,6 +28,7 @@ int main(void) {
     if (ftq_test_cuda_core() != 0) return 1;
     if (ftq_test_cuda_gemm_matrix() != 0) return 1;
     if (ftq_test_cuda_gemm_f32() != 0) return 1;
+    if (ftq_test_cuda_gemm_i8() != 0) return 1;
     if (ftq_test_cuda_moe() != 0) return 1;
 #endif
     if (ftq_test_cpu_security_ldlq() != 0) return 1;

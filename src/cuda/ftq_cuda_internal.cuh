@@ -311,6 +311,48 @@ static __device__ __forceinline__ void write_value(float *p, float v) { *p = v; 
 static __device__ __forceinline__ void write_value(uint16_t *p, float v) {
     *p = __half_as_ushort(__float2half_rn(v));
 }
+static __device__ __forceinline__ void write_value(double *p, double v) { *p = v; }
+
+constexpr double FTQ_INV_SQRT128_F64 = 0x1.6a09e667f3bcdp-4;
+
+/* Non-FTZ IEEE binary32 <-> binary64 conversions (immune to --use_fast_math FTZ). */
+static __device__ __forceinline__ double f32_to_f64_ieee(float x) {
+    double d;
+    asm("cvt.f64.f32 %0, %1;" : "=d"(d) : "f"(x));
+    return d;
+}
+static __device__ __forceinline__ float f64_to_f32_ieee(double d) {
+    float f;
+    asm("cvt.rn.f32.f64 %0, %1;" : "=f"(f) : "d"(d));
+    return f;
+}
+static __device__ __forceinline__ double shfl_xor_f64(double v, int delta) {
+    int lo = __double2loint(v);
+    int hi = __double2hiint(v);
+    lo = __shfl_xor_sync(full, lo, delta);
+    hi = __shfl_xor_sync(full, hi, delta);
+    return __hiloint2double(hi, lo);
+}
+static __device__ __forceinline__ void butterfly_f64(double &a, double &b) {
+    double sum = __dadd_rn(a, b);
+    double dif = __dsub_rn(a, b);
+    a = sum;
+    b = dif;
+}
+static __device__ __forceinline__ void fwht128_warp_unnorm_f64(double a[4], unsigned lane) {
+    #pragma unroll
+    for (int d = 1; d <= 16; d *= 2) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            double v = shfl_xor_f64(a[k], d);
+            a[k] = (lane & unsigned(d)) ? __dsub_rn(v, a[k]) : __dadd_rn(a[k], v);
+        }
+    }
+    butterfly_f64(a[0], a[1]);
+    butterfly_f64(a[2], a[3]);
+    butterfly_f64(a[0], a[2]);
+    butterfly_f64(a[1], a[3]);
+}
 
 constexpr unsigned WARPS = 8;
 constexpr unsigned gemv_threads = WARPS * 32;
@@ -950,6 +992,28 @@ ftq_status launch_fwht_f32_pre_batch_f16(const float *x, ptrdiff_t ld_x, unsigne
 ftq_status launch_fwht_f32_to_f32_post_batch(const float *out_f32, float *y_f32, ptrdiff_t ld_y,
                                              unsigned valid_rows, unsigned batch, size_t blocks_per_row,
                                              const uint8_t *signs, cudaStream_t stream);
+ftq_status launch_fwht_f64_to_f32_post_batch(const double *out_f64, float *y_f32, ptrdiff_t ld_y,
+                                             unsigned valid_rows, uint32_t batch, size_t blocks_per_row,
+                                             const uint8_t *signs, cudaStream_t stream);
+
+// Cross-TU internal kernel launchers implemented in ftq_cuda_gemm.cu
+ftq_status launch_gemm_w8a8_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const int8_t *q_x, size_t qx_row_stride_bytes,
+    const float *x_scales, size_t x_scale_stride_elems,
+    const float *x_scale_post, size_t x_scale_post_stride_elems,
+    void *y, ptrdiff_t ld_y, unsigned ny, bool y_is_f64, cudaStream_t stream);
+ftq_status launch_gemm_f16_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+    void *y, ptrdiff_t ld_y, unsigned ny, bool allow_mma, cudaStream_t stream,
+    const float *x_scales, size_t x_scale_stride_elems, bool ieee_f64_epilogue, bool y_is_f64);
+ftq_status launch_gemm_f32_simt_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const void *d_x, ptrdiff_t ld_x, unsigned nx, int x_kind, /* 0=f32, 1=i8, 2=f64 */
+    void *d_y, ptrdiff_t ld_y, unsigned ny,
+    const float *x_scales, size_t x_scale_stride_elems,
+    bool acc_f64, bool y_is_f64, cudaStream_t stream);
 
 // Cross-TU internal kernel launcher implemented in ftq_cuda_decode.cu
 ftq_status launch_precompute_i8_row_params(
