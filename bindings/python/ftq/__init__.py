@@ -54,7 +54,7 @@ def default_lut_kind(rate_q3: int) -> int:
     return FTQ_LUT_FP16_1024 if int(rate_q3) >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 else FTQ_LUT_INT8_1024
 
 
-def _infer_custom_lut_kind(custom_lut: np.ndarray) -> int:
+def _infer_custom_lut_kind(custom_lut: Union[np.ndarray, memoryview]) -> int:
     cl_arr = np.asarray(custom_lut)
     if cl_arr.dtype == np.float16:
         return FTQ_LUT_FP16_512 if cl_arr.ndim >= 1 and cl_arr.shape[0] == FTQ_LUT_FIB512 else FTQ_LUT_FP16_1024
@@ -492,7 +492,7 @@ def _builtin_lut_snapshot(lut_kind: int, lut_id: int, lut_version: int) -> np.nd
     return arr
 
 
-def _normalize_custom_lut_np(custom_lut: np.ndarray, lut_kind: int) -> np.ndarray:
+def _normalize_custom_lut_np(custom_lut: Union[np.ndarray, memoryview], lut_kind: int) -> np.ndarray:
     """Validate and normalize an externally provided [M, 2] custom LUT to canonical raw uint8 bytes."""
     M = FTQ_LUT_FIB1024 if lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else FTQ_LUT_FIB512
     arr = np.asarray(custom_lut)

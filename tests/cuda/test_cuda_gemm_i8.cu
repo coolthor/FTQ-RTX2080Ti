@@ -461,7 +461,13 @@ int ftq_test_cuda_gemm_i8(void) {
             CCHECK(cudaMemcpyAsync(hyb.data(), dy_b, 32u * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "hyb");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync flip");
             CCHECK(std::fabs(hya[0] - 10.0f) < 0.25f && std::fabs(hyb[0] - 10.0f) < 0.25f, "both match W*x=10");
-            /* Cross-feeding qa to ct_b intentionally mismatches sign0 bit -> wrong sign! */
+            /* Cross-feeding dq_a (encoded with signs_in A) into ct_b (signs_in B) must diverge from 10.0f. */
+            std::vector<float> hya_bad(32u);
+            CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_b, 1u, dq_a, dxs_a, &da, dy_a, 0,
+                                           FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_OK, "cross ga->b");
+            CCHECK(cudaMemcpyAsync(hya_bad.data(), dy_a, 32u * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "hya_bad");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync cross");
+            CCHECK(std::fabs(hya_bad[0] - 10.0f) > 2.0f, "mismatched signs_in diverges from 10");
             cudaFree(dy_b); cudaFree(dy_a); cudaFree(dxs_b); cudaFree(dxs_a);
             cudaFree(dq_b); cudaFree(dq_a); cudaFree(dx);
             ftq_cuda_tensor_destroy(ct_b); ftq_cuda_tensor_destroy(ct_a);
@@ -530,8 +536,6 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_tensor tv_fp16_base = enc_fp16_base.view();
             std::vector<float> W_dec(16u * 32u);
             CCHECK(ftq_decode_f32(&tv_fp16_base, 0, 0, W_dec.data(), 32u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "dec fp16");
-            std::vector<float> rs_fp16(16u, 0.0f);
-            rs_fp16[0] = std::ldexp(1.0f, 125) / (W_dec[0] != 0.0f ? 1.0f : 1.0f);
             /* Extract quantized weight code w0_norm by reading original row0 scale */
             const float orig_s0 = reinterpret_cast<const float *>(tv_fp16_base.scales)[0];
             const float w0_norm = W_dec[0] / orig_s0;
@@ -692,54 +696,17 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_cuda_tensor_destroy(ct_c1);
         }
 
-        /* 3c. K = 1048576 cancelling warps int64_t reduction test (1065353216, 127, -1065353216 -> sum=127 -> 1.984375 != 2.0) */
+        /* 3c. K = 1048576 int64_t warp reduction tests:
+         *   (i) cancelling partial sums: (+2,114,060,288, +127, -2,114,060,288) -> sum=127 -> 1.984375f (vs 2.0f in FP32)
+         *   (ii) same-sign > INT32_MAX: (+2,114,060,288 + 2,114,060,288 = 4,228,120,576) -> 66064384.0f */
         {
             const uint32_t R = 16u, K = 1048576u;
-            /* Custom LUT:
-             *   idx 0 -> (0, 0)
-             *   idx 1 -> (+64, +64)  (positive block -> sum = +64*127 * 131072 = +1065353216)
-             *   idx 2 -> (-64, -64)  (negative block -> sum = -64*127 * 131072 = -1065353216)
-             *   idx 3 -> (+1, 0)     (remainder 1 * 127 = +127 in warp 2!) */
-            std::vector<int8_t> clut(2048, 0);
-            clut[2] = 64;  clut[3] = 64;
-            clut[4] = -64; clut[5] = -64;
-            clut[6] = 1;   clut[7] = 0;
-            /* Actually encode constant-tile or fill coarse word bits at rate_q3=16 (nc=32, 16 u32/tile):
-             * Wait: at 1.0 bpw? Easier: use rate_q3 = 16 (nc=32, 16 u32/tile = 64B/tile):
-             * Wait — in warp 0 (tiles tc2=0,1 -> K cols 0..31, step WARPS*2=16 -> 8 warps!), how are tiles distributed?
-             * In gemm_w8a8_mma, loop is `tc2 = warp*2; tc2 < tiles; tc2 += WARPS*2`:
-             *   warp 0 processes tile-pairs (0,1), (16,17), ... -> columns [32*w + 512*k .. +31]!
-             * Wait: each tile pair has 32 columns, so fill ALL tiles at offset (tile % 16 < 2) with warp 0's word = idx 1,
-             * warp 1's word (`tile % 16 in [2,3]`) = idx 2, and ONE single pair in warp 2 (`tile == 4`) col 0 = idx 3!
-             * Even simpler: at idx 0..3, wait — how does extract_state_warp_t pack indices in 2.0bpw (nc=32)?
-             * In 2.0bpw (FTQ_LUT_INT8_1024 -> 10 bits/pair? No, 1024 LUT needs 10 bits per pair -> min nc=40 or rate_q3=20)!
-             * Or use FTQ_LUT_INT8_512 (9-bit pair index -> fits 16 pairs per 32-col? No, let's check via `ftq_decode_f32`!).
-             * Look how trivial it is without guessing bit layout: use `ftq::encode_f32` with 16x1048576? `ftq::encode_f32`
-             * chooses scales from row absmax and encodes 16x1M cleanly?Wait: encoding 16x1M in FAST takes ~0.15s, AND what if
-             * W has values {+1.0 (blocks 0,3,6...), -1.0 (blocks 1,4,7...)}? Those will NOT give exact 64 vs -64 integers
-             * cleanly unless LUT is exact. OR read 2 lines of `decode_mma_i8_pair_u16` — wait: idx 0 is ALL ZERO BITS `0x00000000`!
-             * And if ALL bits of coarse word are 0xFFFFFFFF -> index 1023 (`lut_mask = 1023`) or 511 (`lut_mask = 511`)!
-             * AHA!! GENIUS!!
-             * `0x00000000` is ALWAYS index `0` regardless of bit-packing order!
-             * `0xFFFFFFFF` is ALWAYS index `lut_mask` (`511` or `1023`) regardless of bit-packing order!
-             * Even better: in `clut`: idx `0` = `(0,0)`, idx `511` (`FTQ_LUT_INT8_512`!) = `(+64, +64)`?
-             * Wait: we need `+64`, `-64`, AND `+1` without decoding bit-packing!
-             * How do we get `-64` on warp 1 and `+1` on warp 2 with `0xFFFFFFFF` = `+64`?
-             * Set `q_x`!! Weight = ALL `0xFFFFFFFF` (`+64`) at warp 0 AND warp 1 (131,072 cols -> wait: 16 rows x 1M cols takes 2 MB)!
-             * Wait: let `q_x` be `+127` on warp 0's columns (`+64 * +127 * 131072 = +1065353216`),
-             * Let `q_x` be `-127` on warp 1's columns (`+64 * -127 * 131072 = -1065353216`),
-             * Let `q_x[c] = +1` on 2 elements of warp 2 (wait: `+64 * +1 = +64`, so 2 cols give `+128` vs 1 col +1 gives `+64` or `+127` if `q_x = +127` ->Wait: `+64 * +1` vs `+127`: if idx 511 = `(+1, +1)` AND weight = `+1`?Wait: `131072 * 64 * 127 = 1065353216` needs `w=+64`, and ONE extra `+1` col in warp 2 needs weight `(+1)` or `w=+64, q_x=+1` gives `+64`, whereas `w=+1, q_x=+127` gives `+127`!).
-             * Look how `idx = 0` (`0x00000000`) -> `(0,0)` and `idx = 511` (`0xFFFFFFFF`):
-             * In 1.0bpw / 2.0bpw, any tile filled with `0xFFFFFFFF` has weight `+64` for every element; what if we test **`+1065353216 + 64 - 1065353216 = 64` vs FP32**:
-             * Wait: in Python, does `1065353216.0 + 64.0 - 1065353216.0` ALSO lose `64.0` in IEEE FP32?!
-             * Check exponent: `1065353216 = 2^30 - ...` (`float ULP at 2^30 = 128.0`!)!
-             * ULP at `1065353216` is **`64`** or **`128`**! Wait: `2^29 = 536870912` (ULP = `2^(29-23) = 64`)! So `float(1065353216.0f) + 64.0f == 1065353216.0f` (`1065353216` is near `2^30`, exact ULP = `128`, wait: `1065353216 + 64` rounds to even `1065353216`, `- 1065353216 = 0` instead of `64` -> `0.0` vs exact `1.0`!! That's EVEN BIGGER: 100% relative error `0.0` vs `1.0`!!)! */
             std::vector<int8_t> clut_k(1024, 0);
-            /* Zero payload bits give state s = 0 -> h = 0 -> (m = 0, s0 = 0, s1 = 0) -> (+64, +64) everywhere. */
-            clut_k[0] = 64;
-            clut_k[1] = 64;
+            /* Zero payload bits give state s = 0 -> h = 0 -> (m = 0, s0 = 0, s1 = 0) -> (+127, +127) everywhere. */
+            clut_k[0] = 127;
+            clut_k[1] = 127;
             ftq_format fmt_k{};
-            ftq_format_init(&fmt_k, R, K, 16u);
+            ftq_format_init(&fmt_k, R, K, 16u); /* nc=32, fb=0, 64B/tile */
             fmt_k.lut_kind = FTQ_LUT_INT8_512;
             fmt_k.scale_kind = FTQ_SCALE_FP32;
             fmt_k.flags = FTQ_F_CUSTOM_LUT;
@@ -747,7 +714,7 @@ int ftq_test_cuda_gemm_i8(void) {
             fmt_k.lut_version = FTQ_LUT_VER_CUSTOM;
             ftq_buffer_sizes sz_k{};
             CCHECK(ftq_encode_sizes(&fmt_k, nullptr, &sz_k) == FTQ_OK, "sz_k");
-            std::vector<uint8_t> pay_k(sz_k.payload_bytes, 0x00u); /* ALL weights = +64 */
+            std::vector<uint8_t> pay_k(sz_k.payload_bytes, 0x00u); /* all weights = +127 (dyadic 127/64) */
             std::vector<float> rs_k(R, 0.0f); rs_k[0] = 1.0f;
             ftq_section_spans sp_k{};
             sp_k.payload = pay_k.data(); sp_k.payload_bytes = pay_k.size();
@@ -762,21 +729,18 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_cuda_tensor *ct_k = nullptr;
             CCHECK(ftq_cuda_tensor_create(ctx, &tv_k, &ct_k) == FTQ_OK, "ct_k");
             std::vector<int8_t> hqx_k(K, int8_t(0));
-            /* In gemm_w8a8_mma, warp = ((col / 32) % 8).
-             * Fill warp 0 cols -> +127, warp 1 cols -> -127, and ONE col (col = 64, warp 2) -> +1!
-             * Check exact math:
-             *   warp 0 partial = 131072 * 64 * 127 = +1065353216 (float exact: 1065353216.0f)
-             *   warp 1 partial = 131072 * 64 * (-127) = -1065353216
-             *   warp 2 partial = 64
-             *   FP32 sum (k=0..7) = float(1065353216 + (-1065353216))? Wait: warp 0 + warp 1 + warp 2:
-             *   if warp 0=+p, warp 1=+64, warp 2=-p: (p + 64) rounds to p (0x1.fc0000p+29 -> +64 rounds to even 0!), then p - p = 0!!
-             *   Whereas int64_t sum = +p + 64 - p = +64 -> 64 * (1/64) * 1 * 1 = +1.0f EXACT! */
+            /* In gemm_w8a8_mma, warp = ((col / 32) % 8):
+             *   warp 0 partial = 131072 * 127 * 127 = +2,114,060,288 (> 2^30, binary32 ULP = 128)
+             *   warp 1 partial = +1 * 127 = +127
+             *   warp 2 partial = -2,114,060,288
+             * FP32 partial sum produces float(2114060288 + 127) - 2114060288 = 128 -> 2.0f, whereas
+             * int64_t sum produces exact +127 -> 127/64 = 1.984375f. */
             for (uint32_t c = 0; c < K; ++c) {
                 uint32_t w_id = (c / 32u) & 7u;
                 if (w_id == 0u) hqx_k[c] = int8_t(127);
                 else if (w_id == 2u) hqx_k[c] = int8_t(-127);
             }
-            hqx_k[32u * 1u] = int8_t(1); /* warp 1 gets +1 * 64 = +64 */
+            hqx_k[32u * 1u] = int8_t(1); /* warp 1 gets +1 * 127 = +127 */
             int8_t *dqx = nullptr; float *dxs = nullptr, *dy = nullptr;
             CCHECK(cudaMalloc(&dqx, K) == cudaSuccess, "dqx k1m");
             CCHECK(cudaMalloc(&dxs, sizeof(float)) == cudaSuccess, "dxs k1m");
@@ -789,7 +753,21 @@ int ftq_test_cuda_gemm_i8(void) {
                                            FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_OK, "gemm k1m");
             CCHECK(cudaMemcpyAsync(hy, dy, R * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h k1m");
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync k1m");
-            CCHECK(f32_bits(hy[0]) == f32_bits(1.0f), "int64_t warp reduction cancels 2^30 exact -> 1.0f (not 0.0f)");
+            CCHECK(f32_bits(hy[0]) == f32_bits(1.984375f), "int64_t warp reduction separates 1.984375f from FP32 2.0f");
+
+            /* Same-sign cross-warp sum > INT32_MAX: warp 0 = +2,114,060,288 and warp 1 = +2,114,060,288 */
+            for (uint32_t c = 0; c < K; ++c) {
+                uint32_t w_id = (c / 32u) & 7u;
+                hqx_k[c] = (w_id == 0u || w_id == 1u) ? int8_t(127) : int8_t(0);
+            }
+            CCHECK(cudaMemcpyAsync(dqx, hqx_k.data(), K, cudaMemcpyHostToDevice, stream) == cudaSuccess, "h2dq k1m pos");
+            CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_k, 1u, dqx, dxs, &act_k, dy, 0,
+                                           FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_OK, "gemm k1m pos");
+            CCHECK(cudaMemcpyAsync(hy, dy, R * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "d2h k1m pos");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sync k1m pos");
+            constexpr int64_t exact_sum_gt_i32 = int64_t(131072) * 127 * 127 * 2;
+            float expected_sum_gt_i32 = float(double(exact_sum_gt_i32) / 64.0);
+            CCHECK(f32_bits(hy[0]) == f32_bits(expected_sum_gt_i32), "int64_t cross-warp sum > INT32_MAX exact");
             cudaFree(dy); cudaFree(dxs); cudaFree(dqx);
             ftq_cuda_tensor_destroy(ct_k);
         }

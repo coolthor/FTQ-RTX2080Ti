@@ -162,7 +162,9 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device(
  *       (only struct_size is read; dirty tail bytes are ignored). Caller must ensure [0, struct_size) does not
  *       overlap (d_x, d_qx, d_x_scales). Unmodified on any error return; on FTQ_OK (incl. batch == 0), zeroes
  *       [32, caller_capacity), writes v1 fields (group_size=0, scale_kind=FTQ_SCALE_FP32, strides=0), and sets
- *       struct_size = 32 on host before returning. */
+ *       struct_size = 32 on host before returning.
+ *   Note: rows with amax below ~127 * 2^-150 underflow d_x_scales[m] to 0.0f in IEEE binary32
+ *   (flushing the reconstructed row to zero). */
 FTQ_CUDA_API ftq_status ftq_cuda_quantize_x_i8_device(
     ftq_cuda_ctx *ctx,
     const ftq_cuda_tensor *w_rot_ref,

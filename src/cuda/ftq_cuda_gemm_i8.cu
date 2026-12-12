@@ -491,8 +491,7 @@ ftq_status ftq_cuda_gemm_i8_device(
     const bool has_rot_in = (w->fmt.flags & FTQ_F_ROT_IN_128) != 0u;
     const uint32_t domain_cols = (act->domain == FTQ_ACT_DOMAIN_STORED) ? w->pc : w->fmt.cols;
     const uint32_t effective_cols = (act->domain == FTQ_ACT_DOMAIN_STORED && has_rot_in) ? w->pc : w->fmt.cols;
-    const unsigned k_pad32 = (w->pc + 31u) & ~31u;
-    if (k_pad32 < w->pc) return FTQ_E_BAD_SHAPE;
+    const uint64_t k_pad32_u64 = (uint64_t(w->pc) + 31ull) & ~31ull;
 
     if (act->q_row_stride_bytes != 0u && act->q_row_stride_bytes < uint64_t(domain_cols)) {
         return FTQ_E_INVALID_ARG;
@@ -528,7 +527,7 @@ ftq_status ftq_cuda_gemm_i8_device(
     }
 
     const bool domain_matched = (act->domain == FTQ_ACT_DOMAIN_STORED) || !has_rot_in;
-    const bool w8_elig = ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
+    const bool w8_elig = ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32_u64 <= 1048576ull);
     const bool native_eligible = w8_elig && domain_matched;
     const bool use_native = allow_w8 && native_eligible;
     if (strict_i8 && !native_eligible) return FTQ_E_UNSUPPORTED;
@@ -553,6 +552,7 @@ ftq_status ftq_cuda_gemm_i8_device(
     const ptrdiff_t out_ld = need_f64_rot_out ? ptrdiff_t(w->pr)
                                               : (need_f32_alias_out ? ptrdiff_t(w->fmt.rows) : ld_y);
 
+    const unsigned k_pad32 = (use_native || use_path_2a) ? unsigned(k_pad32_u64) : 0u;
     size_t in_buf_aligned = 0u, rot_sc_aligned = 0u, out_aligned = 0u;
     bool need_repack = false;
     if (use_native) {

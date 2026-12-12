@@ -468,7 +468,8 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
 #define FTQ_ACT_DOMAIN_STORED  1u
 
 /* Pre-quantized per-token INT8 activation descriptor (32 bytes, offsets 0/4/8/12/16/24).
- * Zero-initialize or call ftq_act_i8_desc_init() first. Strides are BYTE strides (0 = tight). */
+ * Initialize with ftq_act_i8_desc_init() (or set both struct_size = sizeof(ftq_act_i8_desc)
+ * and scale_kind = FTQ_SCALE_FP32; plain zero-initialization is rejected). Strides are BYTE strides (0 = tight). */
 typedef struct ftq_act_i8_desc {
     uint32_t struct_size;            /* [32, 4096] -> else FTQ_E_ABI_MISMATCH; input non-zero tail -> UNSUPPORTED */
     uint32_t domain;                 /* FTQ_ACT_DOMAIN_LOGICAL or FTQ_ACT_DOMAIN_STORED */
