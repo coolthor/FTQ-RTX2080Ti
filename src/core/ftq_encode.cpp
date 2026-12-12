@@ -197,6 +197,7 @@ static bool fit_custom_quantile_lut(const float *stored_weights, uint32_t rows_v
             out_lut.b[m] = ftq_internal::fp16_to_fp32(hb);
         }
     }
+    ftq_internal::populate_lut_ab(out_lut);
     std::free(samp);
     return true;
 }

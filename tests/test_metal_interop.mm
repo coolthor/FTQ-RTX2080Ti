@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #define MCHECK(cond, msg)                                                                   \
@@ -303,8 +304,440 @@ int ftq_test_metal_interop(void) {
         MCHECK(std::sqrt(perr / (pnorm + 1e-30)) < 1e-4, "Metal end-to-end rotated Prefill GEMM matches CPU GEMM");
 
         ftq_metal_tensor_destroy(mt_blob);
+
+        /* Verify 6: Fractional nc=36/40/44 parity (encode_gemv_f16, gemv_f32, decode_f16, dequant_i8) */
+        {
+            ftq::ThreadPool pool_f(8);
+            const uint16_t frac_rates[] = {18u, 20u, 22u, 26u, 28u, 36u, 44u};
+            const uint32_t shapes[][2] = {{128u, 128u}, {33u, 51u}};
+            for (const auto &sh : shapes) {
+                const uint32_t SR = sh[0], SC = sh[1];
+                std::vector<float> SW((size_t)SR * SC), SX(SC);
+                for (size_t i = 0; i < SW.size(); ++i) SW[i] = 0.25f * std::sin((float)(i * 17 + 3));
+                for (uint32_t c = 0; c < SC; ++c) SX[c] = 0.35f * std::cos((float)(c * 9 + 1));
+
+                id<MTLBuffer> s_bx16 = [dev newBufferWithLength:SC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> s_by16 = [dev newBufferWithLength:SR * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> s_bf16 = [dev newBufferWithLength:(size_t)SR * SC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> s_bq8 = [dev newBufferWithLength:(size_t)SR * SC options:MTLResourceStorageModeShared];
+                id<MTLBuffer> s_bsc = [dev newBufferWithLength:SR * sizeof(float) options:MTLResourceStorageModeShared];
+                std::vector<float> SX_f16(SC);
+                for (uint32_t c = 0; c < SC; ++c) {
+                    uint16_t h = f32_to_f16(SX[c]);
+                    ((uint16_t *)s_bx16.contents)[c] = h;
+                    SX_f16[c] = f16_to_f32(h);
+                }
+
+                for (uint16_t q3 : frac_rates) {
+                    ftq::OwnedTensor enc = ftq::encode_f32(SW.data(), SR, SC, q3, 0u, FTQ_QUALITY_FAST,
+                                                           &pool_f, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+                    auto tv_f = enc.view();
+                    ftq_metal_tensor *mt_f = nullptr;
+                    MCHECK(ftq_metal_tensor_create(ctx, &tv_f, &mt_f) == FTQ_OK, "frac tensor_create");
+
+                    std::vector<float> g_y32(SR), c_y32(SR);
+                    MCHECK(ftq_metal_gemv_f32(ctx, mt_f, SX.data(), g_y32.data()) == FTQ_OK, "frac metal gemv_f32");
+                    MCHECK(ftq_gemv_f32(&tv_f, SX.data(), c_y32.data(), nullptr) == FTQ_OK, "frac cpu gemv_f32");
+                    for (uint32_t r = 0; r < SR; ++r)
+                        MCHECK(std::fabs(g_y32[r] - c_y32[r]) <= 1e-4f * (1.0f + std::fabs(c_y32[r])),
+                               "frac metal gemv_f32 matches CPU");
+
+                    id<MTLCommandBuffer> cbuf = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_gemv_f16(ctx, mt_f, (__bridge void *)cbuf,
+                                                     (__bridge void *)s_bx16, 0u,
+                                                     (__bridge void *)s_by16, 0u) == FTQ_OK, "frac encode_gemv_f16");
+                    MCHECK(ftq_metal_encode_decode_f16(ctx, mt_f, (__bridge void *)cbuf,
+                                                       (__bridge void *)s_bf16, 0u, (ptrdiff_t)(SC * sizeof(uint16_t)),
+                                                       FTQ_DECODE_DEFAULT) == FTQ_OK, "frac encode_decode_f16");
+                    MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_f, (__bridge void *)cbuf,
+                                                       (__bridge void *)s_bq8, 0u, (ptrdiff_t)SC,
+                                                       (__bridge void *)s_bsc, 0u, FTQ_DECODE_DEFAULT) == FTQ_OK,
+                           "frac encode_dequant_i8");
+                    [cbuf commit];
+                    [cbuf waitUntilCompleted];
+                    MCHECK(cbuf.status == MTLCommandBufferStatusCompleted, "frac cbuf completed");
+
+                    std::vector<float> c_yf16(SR);
+                    MCHECK(ftq_gemv_f32(&tv_f, SX_f16.data(), c_yf16.data(), nullptr) == FTQ_OK, "frac cpu gemv_f32 f16x");
+                    for (uint32_t r = 0; r < SR; ++r) {
+                        float gy = f16_to_f32(((const uint16_t *)s_by16.contents)[r]);
+                        MCHECK(std::fabs(gy - c_yf16[r]) <= 3e-3f * (1.0f + std::fabs(c_yf16[r])),
+                               "frac metal encode_gemv_f16 matches CPU");
+                    }
+
+                    std::vector<uint16_t> c_f16((size_t)SR * SC);
+                    MCHECK(ftq_decode_f16(&tv_f, 0, 0, c_f16.data(), (ptrdiff_t)(SC * sizeof(uint16_t)),
+                                          FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "frac cpu decode_f16");
+                    MCHECK(std::memcmp(c_f16.data(), s_bf16.contents, c_f16.size() * sizeof(uint16_t)) == 0,
+                           "frac metal encode_decode_f16 bit-exact to CPU");
+
+                    std::vector<int8_t> c_q8((size_t)SR * SC);
+                    std::vector<float> c_sc(SR);
+                    MCHECK(ftq_dequant_i8(&tv_f, 0, 0, c_q8.data(), (ptrdiff_t)SC, c_sc.data(),
+                                          FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "frac cpu dequant_i8");
+                    MCHECK(std::memcmp(c_q8.data(), s_bq8.contents, c_q8.size()) == 0,
+                           "frac metal encode_dequant_i8 bit-exact to CPU");
+                    for (uint32_t r = 0; r < SR; ++r)
+                        MCHECK(std::fabs(c_sc[r] - ((const float *)s_bsc.contents)[r]) <= 1e-6f * (1.0f + std::fabs(c_sc[r])),
+                               "frac metal dequant_i8 scales match CPU");
+
+                    ftq_metal_tensor_destroy(mt_f);
+                }
+            }
+        }
+
+        /* Verify 7: Odd-shape 17x19 rotated encode_gemv_f16 + x=10000.0f FP16 accumulation overflow test */
+        {
+            const uint32_t OR = 17u, OC = 19u;
+            std::vector<float> OW((size_t)OR * OC);
+            for (size_t i = 0; i < OW.size(); ++i) OW[i] = 1e-3f * std::sin((float)(i * 13 + 7));
+            std::vector<float> OX(OC, 10000.0f);
+            OX[0] = -10000.0f;
+            OX[OC - 1u] = 10000.0f;
+
+            id<MTLBuffer> obx = [dev newBufferWithLength:OC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> oby = [dev newBufferWithLength:OR * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            std::vector<float> OX_f16(OC);
+            for (uint32_t c = 0; c < OC; ++c) {
+                uint16_t h = f32_to_f16(OX[c]);
+                ((uint16_t *)obx.contents)[c] = h;
+                OX_f16[c] = f16_to_f32(h);
+            }
+
+            const uint32_t rot_cases[] = {FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, FTQ_F_ROT_BOTH_128};
+            for (uint32_t rf : rot_cases) {
+                ftq::OwnedTensor enc = ftq::encode_f32(OW.data(), OR, OC, 32u, rf, FTQ_QUALITY_FAST,
+                                                       nullptr, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                auto tv_o = enc.view();
+                ftq_metal_tensor *mt_o = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_o, &mt_o) == FTQ_OK, "odd rot tensor_create");
+
+                id<MTLCommandBuffer> cbuf = [q commandBuffer];
+                MCHECK(ftq_metal_encode_gemv_f16(ctx, mt_o, (__bridge void *)cbuf,
+                                                 (__bridge void *)obx, 0u, (__bridge void *)oby, 0u) == FTQ_OK,
+                       "odd rot encode_gemv_f16");
+                [cbuf commit];
+                [cbuf waitUntilCompleted];
+                MCHECK(cbuf.status == MTLCommandBufferStatusCompleted, "odd rot cbuf completed");
+
+                std::vector<float> c_y(OR);
+                MCHECK(ftq_gemv_f32(&tv_o, OX_f16.data(), c_y.data(), nullptr) == FTQ_OK, "odd rot cpu gemv");
+                for (uint32_t r = 0; r < OR; ++r) {
+                    float gy = f16_to_f32(((const uint16_t *)oby.contents)[r]);
+                    MCHECK(std::isfinite(gy) &&
+                           std::fabs(gy - c_y[r]) <= 5e-3f * (1.0f + std::fabs(c_y[r])),
+                           "odd 17x19 rotated x=10000 encode_gemv_f16 overflow-safe & matches CPU");
+                }
+                ftq_metal_tensor_destroy(mt_o);
+            }
+        }
+
+        /* Verify 8: Metal encode_dequant_i8 FP16_1024, fine_delta=4 overflow, VAR_RATE & concurrent reuse */
+        {
+            const uint32_t DR = 33u, DC = 131u;
+            const uint32_t DPR = 128u, DPC = 256u;
+            std::vector<float> DW((size_t)DR * DC);
+            for (size_t i = 0; i < DW.size(); ++i) DW[i] = 0.6f * std::cos((float)(i * 23 + 11));
+
+            auto check_dequant_parity = [&](const ftq::OwnedTensor &enc, uint32_t dflags, const char *label) -> int {
+                auto tv_d = enc.view();
+                const uint32_t out_r = (dflags & FTQ_DECODE_PADDED) ? DPR : DR;
+                const uint32_t out_c = (dflags & FTQ_DECODE_PADDED) ? DPC : DC;
+                ftq_metal_tensor *mt_d = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_d, &mt_d) == FTQ_OK, label);
+
+                id<MTLBuffer> bq = [dev newBufferWithLength:(size_t)out_r * out_c options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bs = [dev newBufferWithLength:(size_t)out_r * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cbuf = [q commandBuffer];
+                MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_d, (__bridge void *)cbuf,
+                                                   (__bridge void *)bq, 0u, (ptrdiff_t)out_c,
+                                                   (__bridge void *)bs, 0u, dflags) == FTQ_OK, label);
+                [cbuf commit];
+                [cbuf waitUntilCompleted];
+                MCHECK(cbuf.status == MTLCommandBufferStatusCompleted, label);
+
+                std::vector<int8_t> cq((size_t)out_r * out_c);
+                std::vector<float> cs(out_r);
+                MCHECK(ftq_dequant_i8(&tv_d, 0, 0, cq.data(), (ptrdiff_t)out_c, cs.data(), dflags, nullptr) == FTQ_OK, label);
+                for (uint32_t r = 0; r < out_r; ++r) {
+                    float ms = ((const float *)bs.contents)[r];
+                    MCHECK(std::fabs(cs[r] - ms) <= 1e-5f * (1.0f + std::fabs(cs[r])), label);
+                    const int8_t *mq = (const int8_t *)bq.contents + (size_t)r * out_c;
+                    for (uint32_t c = 0; c < out_c; ++c) {
+                        if (std::abs((int)cq[(size_t)r * out_c + c] - (int)mq[c]) > 1) {
+                            std::fprintf(stderr, "FAIL [%s] r=%u c=%u cpu=%d metal=%d\n",
+                                         label, r, c, (int)cq[(size_t)r * out_c + c], (int)mq[c]);
+                            ftq_metal_tensor_destroy(mt_d);
+                            return 1;
+                        }
+                    }
+                }
+                ftq_metal_tensor_destroy(mt_d);
+                return 0;
+            };
+
+            /* 8a: FP16_1024 + ROT_BOTH_128 + non-multiple dims */
+            ftq::OwnedTensor enc_f16 = ftq::encode_f32(DW.data(), DR, DC, 32u, FTQ_F_ROT_BOTH_128,
+                                                       FTQ_QUALITY_FAST, nullptr, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+            if (check_dequant_parity(enc_f16, FTQ_DECODE_DEFAULT, "Metal dq_i8 FP16_1024 DEFAULT") != 0) return 1;
+            if (check_dequant_parity(enc_f16, FTQ_DECODE_PADDED, "Metal dq_i8 FP16_1024 PADDED") != 0) return 1;
+
+            /* 8b: INT8_1024 with fine_delta=4.0f causing grid overflow -> absmax fallback */
+            ftq::OwnedTensor enc_ov = ftq::encode_f32(DW.data(), DR, DC, 24u, 0u,
+                                                      FTQ_QUALITY_FAST, nullptr, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            enc_ov.fmt.fine_delta = 4.0f;
+            if (check_dequant_parity(enc_ov, FTQ_DECODE_DEFAULT, "Metal dq_i8 fine_delta=4 overflow") != 0) return 1;
+
+            /* 8c: Mixed FTQ_F_VAR_RATE tile rows (nc=32/40/32 + fb=0/1/4) */
+            ftq_encode_opts vopts{};
+            ftq_encode_opts_init(&vopts);
+            vopts.quality = FTQ_QUALITY_FAST;
+            const uint16_t r_rates[8] = {16u, 20u, 28u, 48u, 16u, 20u, 28u, 48u}; /* DPR/16 = 8 tile rows */
+            vopts.row_rates_q3 = r_rates;
+            ftq::OwnedTensor enc_vr = ftq::encode_f32(DW.data(), DR, DC, 28u, FTQ_F_VAR_RATE,
+                                                      FTQ_QUALITY_FAST, nullptr, &vopts, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            if (check_dequant_parity(enc_vr, FTQ_DECODE_DEFAULT, "Metal dq_i8 VAR_RATE") != 0) return 1;
+
+            /* 8d: Concurrent multi-threaded encode_dequant_i8 on shared ftq_metal_tensor */
+            auto tv_c = enc_f16.view();
+            ftq_metal_tensor *mt_shared = nullptr;
+            MCHECK(ftq_metal_tensor_create(ctx, &tv_c, &mt_shared) == FTQ_OK, "concurrent mt_shared");
+            std::vector<int8_t> ref_def((size_t)DR * DC), ref_pad((size_t)DPR * DPC);
+            std::vector<float> sc_def(DR), sc_pad(DPR);
+            MCHECK(ftq_dequant_i8(&tv_c, 0, 0, ref_def.data(), (ptrdiff_t)DC, sc_def.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "ref def");
+            MCHECK(ftq_dequant_i8(&tv_c, 0, 0, ref_pad.data(), (ptrdiff_t)DPC, sc_pad.data(), FTQ_DECODE_PADDED, nullptr) == FTQ_OK, "ref pad");
+
+            std::atomic<int> mt_fail{0};
+            std::vector<std::thread> workers;
+            for (int tid = 0; tid < 4; ++tid) {
+                workers.emplace_back([&, tid] {
+                    const uint32_t df = (tid % 2 == 0) ? FTQ_DECODE_DEFAULT : FTQ_DECODE_PADDED;
+                    const uint32_t orows = (df & FTQ_DECODE_PADDED) ? DPR : DR;
+                    const uint32_t ocols = (df & FTQ_DECODE_PADDED) ? DPC : DC;
+                    id<MTLBuffer> tbq = [dev newBufferWithLength:(size_t)orows * ocols options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> tbs = [dev newBufferWithLength:(size_t)orows * sizeof(float) options:MTLResourceStorageModeShared];
+                    id<MTLCommandBuffer> tcmd = [q commandBuffer];
+                    if (ftq_metal_encode_dequant_i8(ctx, mt_shared, (__bridge void *)tcmd,
+                                                    (__bridge void *)tbq, 0u, (ptrdiff_t)ocols,
+                                                    (__bridge void *)tbs, 0u, df) != FTQ_OK) {
+                        mt_fail.store(1);
+                        return;
+                    }
+                    [tcmd commit];
+                    [tcmd waitUntilCompleted];
+                    if (tcmd.status != MTLCommandBufferStatusCompleted) {
+                        mt_fail.store(1);
+                        return;
+                    }
+                    const auto &rq = (df & FTQ_DECODE_PADDED) ? ref_pad : ref_def;
+                    const auto &rs = (df & FTQ_DECODE_PADDED) ? sc_pad : sc_def;
+                    for (uint32_t r = 0; r < orows; ++r) {
+                        if (std::fabs(rs[r] - ((const float *)tbs.contents)[r]) > 1e-5f * (1.0f + std::fabs(rs[r])))
+                            mt_fail.store(1);
+                        const int8_t *mq = (const int8_t *)tbq.contents + (size_t)r * ocols;
+                        for (uint32_t c = 0; c < ocols; ++c) {
+                            if (std::abs((int)rq[(size_t)r * ocols + c] - (int)mq[c]) > 1) mt_fail.store(1);
+                        }
+                    }
+                });
+            }
+            for (auto &w : workers) w.join();
+            /* 8e: Deterministic steady-state reuse & two encode_dequant_i8 ops in one MTLCommandBuffer */
+            {
+                id<MTLBuffer> rq1 = [dev newBufferWithLength:(size_t)DR * DC options:MTLResourceStorageModeShared];
+                id<MTLBuffer> rs1 = [dev newBufferWithLength:DR * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> rq2 = [dev newBufferWithLength:(size_t)DR * DC options:MTLResourceStorageModeShared];
+                id<MTLBuffer> rs2 = [dev newBufferWithLength:DR * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cmd_r = [q commandBuffer];
+                MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_shared, (__bridge void *)cmd_r,
+                                                   (__bridge void *)rq1, 0u, (ptrdiff_t)DC,
+                                                   (__bridge void *)rs1, 0u, FTQ_DECODE_DEFAULT) == FTQ_OK, "steady 1");
+                MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_shared, (__bridge void *)cmd_r,
+                                                   (__bridge void *)rq2, 0u, (ptrdiff_t)DC,
+                                                   (__bridge void *)rs2, 0u, FTQ_DECODE_DEFAULT) == FTQ_OK, "steady 2");
+                [cmd_r commit];
+                [cmd_r waitUntilCompleted];
+                MCHECK(cmd_r.status == MTLCommandBufferStatusCompleted, "steady double dequant completed");
+                MCHECK(std::memcmp(rq1.contents, rq2.contents, (size_t)DR * DC) == 0,
+                       "Steady-state double dequant_i8 in one command buffer matches bit-for-bit");
+                for (uint32_t r = 0; r < DR; ++r) {
+                    MCHECK(((const float *)rs1.contents)[r] == ((const float *)rs2.contents)[r],
+                           "Steady-state double dequant_i8 scales identical");
+                    MCHECK(std::fabs(sc_def[r] - ((const float *)rs1.contents)[r]) <= 1e-5f * (1.0f + std::fabs(sc_def[r])),
+                           "Steady-state dequant_i8 scale matches CPU");
+                }
+            }
+            ftq_metal_tensor_destroy(mt_shared);
+            MCHECK(mt_fail.load() == 0, "Concurrent multi-threaded encode_dequant_i8 shared tensor parity");
+        }
+
+        /* Verify 9 (H1): Untested Metal decode kernels across ALL 3 rotations (ROT_IN, ROT_OUT, ROT_BOTH)
+         * Covering decode_f16_rot_in, decode_f32_stored_T + fwht128_batch_cols_from_T_to_f16,
+         * decode_f32_rot_in, and fwht128_cols_f32 on 145x147 and non-128-multiple ROT_OUT 129x131. */
+        {
+            ftq::ThreadPool pool_r(8);
+            struct RotDecSpec { uint32_t R, C, flags; uint16_t q3; };
+            const RotDecSpec rspecs[] = {
+                {145u, 147u, FTQ_F_ROT_IN_128,   32u},
+                {145u, 147u, FTQ_F_ROT_OUT_128,  32u},
+                {145u, 147u, FTQ_F_ROT_BOTH_128, 32u},
+                {129u, 131u, FTQ_F_ROT_OUT_128,  40u}, /* pc=144, padded width not multiple of 128 */
+                {129u, 131u, FTQ_F_ROT_IN_128,   28u}, /* nc=40 fractional rotated */
+            };
+            for (const auto &rs : rspecs) {
+                std::vector<float> RW((size_t)rs.R * rs.C);
+                for (size_t i = 0; i < RW.size(); ++i) RW[i] = 0.5f * std::sin((float)(i * 19 + 5));
+                ftq::OwnedTensor enc = ftq::encode_f32(RW.data(), rs.R, rs.C, rs.q3, rs.flags, FTQ_QUALITY_FAST,
+                                                       &pool_r, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                auto tv_r = enc.view();
+                ftq_metal_tensor *mt_r = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_r, &mt_r) == FTQ_OK, "rot dec tensor_create");
+
+                std::vector<float> c_f32((size_t)rs.R * rs.C), m_f32((size_t)rs.R * rs.C);
+                MCHECK(ftq_decode_f32(&tv_r, 0, 0, c_f32.data(), (ptrdiff_t)(rs.C * sizeof(float)),
+                                      FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu rot decode_f32");
+                MCHECK(ftq_metal_decode_f32(ctx, mt_r, m_f32.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
+                       "metal rot decode_f32 DEFAULT");
+                for (size_t i = 0; i < c_f32.size(); ++i)
+                    MCHECK(std::fabs(c_f32[i] - m_f32[i]) <= 2e-5f * (1.0f + std::fabs(c_f32[i])),
+                           "Metal decode_f32 DEFAULT matches CPU across all rotation modes");
+
+                id<MTLBuffer> bf16 = [dev newBufferWithLength:(size_t)rs.R * rs.C * sizeof(uint16_t)
+                                                      options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cbuf = [q commandBuffer];
+                MCHECK(ftq_metal_encode_decode_f16(ctx, mt_r, (__bridge void *)cbuf,
+                                                   (__bridge void *)bf16, 0u, (ptrdiff_t)(rs.C * sizeof(uint16_t)),
+                                                   FTQ_DECODE_DEFAULT) == FTQ_OK,
+                       "metal rot encode_decode_f16 DEFAULT");
+                [cbuf commit];
+                [cbuf waitUntilCompleted];
+                MCHECK(cbuf.status == MTLCommandBufferStatusCompleted, "rot decode_f16 cbuf completed");
+
+                std::vector<uint16_t> c_f16((size_t)rs.R * rs.C);
+                MCHECK(ftq_decode_f16(&tv_r, 0, 0, c_f16.data(), (ptrdiff_t)(rs.C * sizeof(uint16_t)),
+                                      FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu rot decode_f16 DEFAULT");
+                for (size_t i = 0; i < c_f16.size(); ++i)
+                    MCHECK(std::fabs(f16_to_f32(c_f16[i]) - f16_to_f32(((const uint16_t *)bf16.contents)[i])) <= 2e-3f,
+                           "Metal encode_decode_f16 DEFAULT matches CPU across all rotation modes");
+
+                ftq_metal_tensor_destroy(mt_r);
+            }
+        }
+
+        /* Verify 10 (N1 + N2): Concurrent ScratchPool stress test & unrotated nc=32/36/40/44 x=10000 overflow test */
+        {
+            ftq::ThreadPool pool_c(8);
+            /* N1: Concurrent threads sharing ScratchPool across rotated encode_gemv_f16 and ROT_BOTH decode_f16 */
+            const uint32_t CR = 145u, CC = 147u;
+            std::vector<float> CW((size_t)CR * CC), CX(CC);
+            for (size_t i = 0; i < CW.size(); ++i) CW[i] = 0.3f * std::sin((float)(i * 29 + 1));
+            for (uint32_t c = 0; c < CC; ++c) CX[c] = 0.4f * std::cos((float)(c * 13 + 7));
+            ftq::OwnedTensor enc_s = ftq::encode_f32(CW.data(), CR, CC, 32u, FTQ_F_ROT_BOTH_128,
+                                                     FTQ_QUALITY_FAST, &pool_c, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            auto tv_s = enc_s.view();
+            ftq_metal_tensor *mt_s = nullptr;
+            MCHECK(ftq_metal_tensor_create(ctx, &tv_s, &mt_s) == FTQ_OK, "scratch pool concurrent tensor");
+
+            std::vector<float> CX_f16(CC);
+            std::vector<uint16_t> CX_h16(CC);
+            for (uint32_t c = 0; c < CC; ++c) {
+                CX_h16[c] = f32_to_f16(CX[c]);
+                CX_f16[c] = f16_to_f32(CX_h16[c]);
+            }
+            std::vector<float> cy_ref(CR);
+            std::vector<uint16_t> cf16_ref((size_t)CR * CC);
+            MCHECK(ftq_gemv_f32(&tv_s, CX_f16.data(), cy_ref.data(), nullptr) == FTQ_OK, "sp ref gemv");
+            MCHECK(ftq_decode_f16(&tv_s, 0, 0, cf16_ref.data(), (ptrdiff_t)(CC * sizeof(uint16_t)),
+                                  FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "sp ref dec_f16");
+
+            std::atomic<int> sp_fail{0};
+            std::vector<std::thread> sp_workers;
+            for (int tid = 0; tid < 4; ++tid) {
+                sp_workers.emplace_back([&, tid] {
+                    id<MTLBuffer> bx = [dev newBufferWithBytes:CX_h16.data() length:CC * sizeof(uint16_t)
+                                                       options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> by = [dev newBufferWithLength:CR * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> bf = [dev newBufferWithLength:(size_t)CR * CC * sizeof(uint16_t)
+                                                       options:MTLResourceStorageModeShared];
+                    for (int iter = 0; iter < 3; ++iter) {
+                        id<MTLCommandBuffer> cbuf = [q commandBuffer];
+                        if ((tid + iter) % 2 == 0) {
+                            if (ftq_metal_encode_gemv_f16(ctx, mt_s, (__bridge void *)cbuf,
+                                                          (__bridge void *)bx, 0u, (__bridge void *)by, 0u) != FTQ_OK)
+                                sp_fail.store(1);
+                        } else {
+                            if (ftq_metal_encode_decode_f16(ctx, mt_s, (__bridge void *)cbuf,
+                                                            (__bridge void *)bf, 0u, (ptrdiff_t)(CC * sizeof(uint16_t)),
+                                                            FTQ_DECODE_DEFAULT) != FTQ_OK)
+                                sp_fail.store(1);
+                        }
+                        [cbuf commit];
+                        [cbuf waitUntilCompleted];
+                        if (cbuf.status != MTLCommandBufferStatusCompleted) {
+                            sp_fail.store(1);
+                            continue;
+                        }
+                        if ((tid + iter) % 2 == 0) {
+                            for (uint32_t r = 0; r < CR; ++r) {
+                                float gy = f16_to_f32(((const uint16_t *)by.contents)[r]);
+                                if (std::fabs(gy - cy_ref[r]) > 3e-3f * (1.0f + std::fabs(cy_ref[r]))) sp_fail.store(1);
+                            }
+                        } else {
+                            for (size_t i = 0; i < cf16_ref.size(); ++i) {
+                                if (std::fabs(f16_to_f32(cf16_ref[i]) - f16_to_f32(((const uint16_t *)bf.contents)[i])) > 2e-3f)
+                                    sp_fail.store(1);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto &w : sp_workers) w.join();
+            ftq_metal_tensor_destroy(mt_s);
+            MCHECK(sp_fail.load() == 0, "Concurrent ScratchPool rotated gemv_f16 & decode_f16 parity");
+
+            /* N2: Unrotated 128x128 x=10000.0f overflow-safety test across nc=32/36/40/44 */
+            const uint32_t UR = 128u, UC = 128u;
+            std::vector<float> UW((size_t)UR * UC);
+            for (size_t i = 0; i < UW.size(); ++i) UW[i] = 1e-3f * std::cos((float)(i * 7 + 3));
+            std::vector<float> UX(UC, 10000.0f);
+            for (uint32_t c = 0; c < UC; c += 2u) UX[c] = -10000.0f;
+            id<MTLBuffer> ubx = [dev newBufferWithLength:UC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> uby = [dev newBufferWithLength:UR * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            std::vector<float> UX_f16(UC);
+            for (uint32_t c = 0; c < UC; ++c) {
+                uint16_t h = f32_to_f16(UX[c]);
+                ((uint16_t *)ubx.contents)[c] = h;
+                UX_f16[c] = f16_to_f32(h);
+            }
+            const uint16_t u_rates[] = {16u, 18u, 20u, 22u, 28u, 32u, 44u};
+            for (uint16_t q3 : u_rates) {
+                ftq::OwnedTensor enc_u = ftq::encode_f32(UW.data(), UR, UC, q3, 0u, FTQ_QUALITY_FAST,
+                                                         &pool_c, nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
+                auto tv_u = enc_u.view();
+                ftq_metal_tensor *mt_u = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_u, &mt_u) == FTQ_OK, "unrot 128x128 fast gemv create");
+                id<MTLCommandBuffer> ucmd = [q commandBuffer];
+                MCHECK(ftq_metal_encode_gemv_f16(ctx, mt_u, (__bridge void *)ucmd,
+                                                 (__bridge void *)ubx, 0u, (__bridge void *)uby, 0u) == FTQ_OK,
+                       "unrot 128x128 fast encode_gemv_f16");
+                [ucmd commit];
+                [ucmd waitUntilCompleted];
+                MCHECK(ucmd.status == MTLCommandBufferStatusCompleted, "unrot 128x128 cmd completed");
+
+                std::vector<float> cy_u(UR);
+                MCHECK(ftq_gemv_f32(&tv_u, UX_f16.data(), cy_u.data(), nullptr) == FTQ_OK, "unrot cpu gemv");
+                for (uint32_t r = 0; r < UR; ++r) {
+                    float gy = f16_to_f32(((const uint16_t *)uby.contents)[r]);
+                    MCHECK(std::isfinite(gy) &&
+                           std::fabs(gy - cy_u[r]) <= 5e-3f * (1.0f + std::fabs(cy_u[r])),
+                           "unrotated 128x128 fast encode_gemv_f16 nc=32/36/40/44 overflow-safe & matches CPU");
+                }
+                ftq_metal_tensor_destroy(mt_u);
+            }
+        }
+
         ftq_metal_destroy(ctx);
-        std::printf("[PASS] 6b. Metal zero-copy interop (create_with_device, from_blob_buffer@+256, async encode gemv/dq_i8/dq_f16/fwht128_batch, rotated prefill GEMM) verified\n");
+        std::printf("[PASS] 6b. Metal zero-copy interop & regression suite (frac nc36/40/44, all rot decode, ScratchPool/dequant concurrency, overflow) verified\n");
         return 0;
     }
 }

@@ -198,10 +198,11 @@ static inline uint16_t ftq_extract_state_tb(const uint32_t *coarse_words, uint32
     return (uint16_t)(((w0 << (bi - 16u)) | (w1 >> (48u - bi))) & 0xFFFFu);
 }
 
-/* Resolved pair LUT for CPU/SIMD execution (non-negative magnitudes in a[], b[]). */
+/* Resolved pair LUT for CPU/SIMD execution (non-negative magnitudes in a[], b[], interleaved ab[]). */
 struct PairLutF32 {
     float    a[FTQ_LUT_MAX_ENTRIES];
     float    b[FTQ_LUT_MAX_ENTRIES];
+    alignas(16) float ab[FTQ_LUT_MAX_ENTRIES * 2];
     uint32_t shift;    /* 21 for 1024 entries, 22 for 512 entries */
     uint32_t mask;     /* 1023 or 511 */
     uint32_t entries;  /* 1024 or 512 */
@@ -357,6 +358,13 @@ static inline I8GridClass classify_tile_row_i8_grid(uint8_t lut_kind, uint8_t fi
                                                             : I8GridClass::grid_may_overflow;
 }
 
+static inline void populate_lut_ab(PairLutF32 &lut) {
+    for (uint32_t m = 0; m < lut.entries; m++) {
+        lut.ab[2u * m + 0u] = lut.a[m];
+        lut.ab[2u * m + 1u] = lut.b[m];
+    }
+}
+
 /* Resolve PairLutF32 (CPU/SIMD/GPU), exact INT8 LUT (single-pass dequant_i8), or packed half2 (Metal/CUDA).
  * Implemented inline using public ftq_builtin_lut_resolve() so GPU backends link cleanly against libftq shared. */
 static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out) {
@@ -374,6 +382,7 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
             out.a[m] = (float)qa * FTQ_INT8_DYADIC_SCALE;
             out.b[m] = (float)qb * FTQ_INT8_DYADIC_SCALE;
         }
+        populate_lut_ab(out);
         return;
     }
     const uint8_t *raw = static_cast<const uint8_t *>(src);
@@ -381,6 +390,7 @@ static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_pt
         out.a[m] = std::fabs(fp16_to_fp32(load_le16(raw + 4u * m + 0u)));
         out.b[m] = std::fabs(fp16_to_fp32(load_le16(raw + 4u * m + 2u)));
     }
+    populate_lut_ab(out);
 }
 
 static inline void resolve_lut_f32(const ftq_tensor *t, PairLutF32 &out_lut) {
@@ -545,6 +555,19 @@ struct KernelTable {
                               const PairLutF32 &lut, const float row_scales[16],
                               const float *x, float y_out[16], uint32_t valid_rows);
     void (*fwht128_f32)(float *data, size_t n_blocks, const uint8_t *packed_signs, int pre_sign);
+    /* Optional SIMD fast paths (null-safe fallback to scalar when unset on x86/generic targets). */
+    void (*f32_to_f16_row)(const float *src, uint16_t *dst, uint32_t count);
+    void (*dequant_i8_tile_row_grid)(const uint8_t *tile_row_bytes, uint32_t tiles_per_row,
+                                     uint32_t nc, uint32_t fb, int half_step,
+                                     const int8_t lut_a[FTQ_LUT_MAX_ENTRIES],
+                                     const int8_t lut_b[FTQ_LUT_MAX_ENTRIES],
+                                     uint32_t i8_shift, uint32_t i8_mask,
+                                     int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
+                                     uint32_t valid_rows, uint32_t valid_cols,
+                                     uint16_t *out_absmax_mask);
+    void (*quantize_row_absmax_i8)(const float *src, int8_t *dst, uint32_t cols, float *out_scale);
+    void (*fwht128_cols_f32)(float *data, uint32_t n_row_blocks, uint32_t col_begin, uint32_t col_end,
+                             size_t row_stride_floats, const uint8_t *packed_signs, int pre_sign);
 };
 
 const KernelTable &get_kernels();

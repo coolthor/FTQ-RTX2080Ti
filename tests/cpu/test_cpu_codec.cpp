@@ -211,6 +211,168 @@ int ftq_test_cpu_codec(void) {
                100.0 * (1.0 - werr_c / werr_g));
     }
 
+    /* 9. Multi-threaded CPU/NEON decode_f16 & dequant_i8 parity (rot, odd shapes, nc36/40/44, use_i16 vs !use_i16) */
+    {
+        ftq::ThreadPool pool8(8);
+        std::vector<uint8_t> ws8(16ull << 20);
+        ftq_exec ex8{};
+        ex8.ws = ws8.data();
+        ex8.ws_bytes = ws8.size();
+        ex8.pfor = ftq_pool_parallel_for;
+        ex8.pfor_ctx = pool8.raw();
+        ex8.n_workers = 8u;
+
+        auto fp16_to_f32_ref = [](uint16_t h) -> float {
+            uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+            uint32_t e = (h >> 10) & 0x1Fu;
+            uint32_t m = h & 0x3FFu;
+            uint32_t bits = 0u;
+            if (e == 0u) {
+                if (m == 0u) bits = s;
+                else {
+                    e = 113u;
+                    while ((m & 0x400u) == 0u) { m <<= 1; --e; }
+                    m &= 0x3FFu;
+                    bits = s | (e << 23) | (m << 13);
+                }
+            } else if (e == 31u) {
+                bits = s | 0x7F800000u | (m << 13);
+            } else {
+                bits = s | ((e + 112u) << 23) | (m << 13);
+            }
+            float out;
+            std::memcpy(&out, &bits, sizeof(out));
+            return out;
+        };
+
+        struct CpuDecCase { uint32_t r, c; uint16_t q3; uint32_t flags; uint32_t df; };
+        const CpuDecCase cases[] = {
+            {17u, 19u, 18u, 0u, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 32u, FTQ_F_ROT_IN_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 32u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 40u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 44u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
+            {129u, 131u, 40u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT}, /* pc=144 (not multiple of 128) */
+            {145u, 147u, 18u, 0u, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 20u, FTQ_F_ROT_IN_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 22u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 32u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 44u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
+        };
+        for (const auto &cs : cases) {
+            std::vector<float> W((size_t)cs.r * cs.c);
+            for (float &v : W) v = rng.grand();
+            ftq::OwnedTensor enc = ftq::encode_f32(W.data(), cs.r, cs.c, cs.q3, cs.flags, FTQ_QUALITY_FAST, &pool8);
+            auto tv = enc.view();
+            ftq_buffer_sizes sz{};
+            CHECK(ftq_encode_sizes(&tv.fmt, nullptr, &sz) == FTQ_OK, "mt decode_f16 sizes");
+            const uint32_t out_r = (cs.df & FTQ_DECODE_PADDED) ? sz.padded_rows : cs.r;
+            const uint32_t out_c = (cs.df & FTQ_DECODE_PADDED) ? sz.padded_cols : cs.c;
+
+            std::vector<uint16_t> s_f16((size_t)out_r * out_c), m_f16((size_t)out_r * out_c);
+            std::vector<float> s_f32((size_t)out_r * out_c), m_f32((size_t)out_r * out_c);
+            CHECK(ftq_decode_f16(&tv, 0, 0, s_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, nullptr) == FTQ_OK, "st f16");
+            CHECK(ftq_decode_f16(&tv, 0, 0, m_f16.data(), (ptrdiff_t)(out_c * sizeof(uint16_t)), cs.df, &ex8) == FTQ_OK, "mt f16");
+            CHECK(ftq_decode_f32(&tv, 0, 0, s_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, nullptr) == FTQ_OK, "st f32");
+            CHECK(ftq_decode_f32(&tv, 0, 0, m_f32.data(), (ptrdiff_t)(out_c * sizeof(float)), cs.df, &ex8) == FTQ_OK, "mt f32");
+            CHECK(std::memcmp(s_f16.data(), m_f16.data(), s_f16.size() * sizeof(uint16_t)) == 0,
+                  "MT decode_f16 bit-identical to single-thread");
+            for (size_t i = 0; i < s_f32.size(); ++i) {
+                CHECK(std::fabs(s_f32[i] - m_f32[i]) <= 1e-6f * (1.0f + std::fabs(s_f32[i])),
+                      "MT decode_f32 matches single-thread");
+                CHECK(std::fabs(fp16_to_f32_ref(m_f16[i]) - m_f32[i]) <= 2e-3f * (1.0f + std::fabs(m_f32[i])),
+                      "MT decode_f16 matches decode_f32 within FP16 precision");
+            }
+        }
+
+        /* MT dequant_i8 parity: normal use_i16 (abs(half_step)<=128) and large half_step (>128 fallback + independent ref) */
+        const uint16_t dq_rates[] = {16u, 18u, 20u, 22u, 24u, 28u, 32u};
+        const uint32_t Rq = 145u, Cq = 147u;
+        std::vector<float> Wq((size_t)Rq * Cq);
+        for (float &v : Wq) v = rng.grand();
+        for (uint16_t q3 : dq_rates) {
+            ftq::OwnedTensor enc = ftq::encode_f32(Wq.data(), Rq, Cq, q3, FTQ_F_ROT_BOTH_128,
+                                                   FTQ_QUALITY_FAST, &pool8, nullptr,
+                                                   FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            /* fine_delta=4.25f gives half_step=136 (>128, exercises int32 NEON path) */
+            const float deltas[2] = {0.0f, 4.25f};
+            const unsigned nd = (q3 >= 24u) ? 2u : 1u;
+            for (unsigned di = 0; di < nd; ++di) {
+                if (deltas[di] > 0.0f) enc.fmt.fine_delta = deltas[di];
+                auto tv = enc.view();
+                for (uint32_t df : {FTQ_DECODE_DEFAULT, FTQ_DECODE_PADDED}) {
+                    ftq_buffer_sizes sz{};
+                    CHECK(ftq_encode_sizes(&tv.fmt, nullptr, &sz) == FTQ_OK, "mt dq sizes");
+                    const uint32_t out_r = (df & FTQ_DECODE_PADDED) ? sz.padded_rows : Rq;
+                    const uint32_t out_c = (df & FTQ_DECODE_PADDED) ? sz.padded_cols : Cq;
+                    std::vector<int8_t> sq((size_t)out_r * out_c), mq((size_t)out_r * out_c);
+                    std::vector<float> ssc(out_r), msc(out_r);
+                    CHECK(ftq_dequant_i8(&tv, 0, 0, sq.data(), (ptrdiff_t)out_c, ssc.data(), df, nullptr) == FTQ_OK, "st dq");
+                    CHECK(ftq_dequant_i8(&tv, 0, 0, mq.data(), (ptrdiff_t)out_c, msc.data(), df, &ex8) == FTQ_OK, "mt dq");
+                    CHECK(std::memcmp(sq.data(), mq.data(), sq.size()) == 0, "MT dequant_i8 codes bit-identical to ST");
+                    for (uint32_t r = 0; r < out_r; ++r)
+                        CHECK(ssc[r] == msc[r], "MT dequant_i8 scales bit-identical to ST");
+                }
+            }
+        }
+        /* N3: Independent dequant_i8 parity across half_step=136 (>128, fallback to absmax & scalar ref) */
+        {
+            const uint32_t GR = 33u, GC = 51u;
+            std::vector<float> GW((size_t)GR * GC);
+            for (size_t i = 0; i < GW.size(); ++i) GW[i] = ((i % 2u) == 0u) ? -0.1f : 0.1f;
+            ftq::OwnedTensor enc_g = ftq::encode_f32(GW.data(), GR, GC, 24u, 0u, FTQ_QUALITY_FAST,
+                                                     &pool8, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            enc_g.fmt.fine_delta = 4.25f; /* half_step = 136 (>128); exercises int32 path + absmax requant */
+            auto tv_g = enc_g.view();
+            std::vector<int8_t> sq((size_t)GR * GC), mq((size_t)GR * GC);
+            std::vector<float> ssc(GR), msc(GR), dec32((size_t)GR * GC);
+            CHECK(ftq_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
+                                 FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
+            CHECK(ftq_dequant_i8(&tv_g, 0, 0, sq.data(), (ptrdiff_t)GC, ssc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "grid st dq");
+            CHECK(ftq_dequant_i8(&tv_g, 0, 0, mq.data(), (ptrdiff_t)GC, msc.data(), FTQ_DECODE_DEFAULT, &ex8) == FTQ_OK, "grid mt dq");
+            CHECK(std::memcmp(sq.data(), mq.data(), sq.size()) == 0, "N3 half_step>128 mt==st");
+            for (uint32_t r = 0; r < GR; ++r) {
+                CHECK(ssc[r] == msc[r], "N3 half_step>128 scale mt==st");
+                for (uint32_t c = 0; c < GC; ++c) {
+                    float qf = (float)mq[(size_t)r * GC + c] * msc[r];
+                    CHECK(std::fabs(qf - dec32[(size_t)r * GC + c]) <= 1e-2f * (1.0f + std::fabs(dec32[(size_t)r * GC + c])),
+                          "N3 half_step>128 reconstructed value matches independent f32 decode");
+                }
+            }
+        }
+        /* Ring-plan sweep q3 = 8..31 covering all even nc=16..46 (incl. 18,20,22,26,28,30,34,38,42,46) */
+        {
+            const uint32_t RR = 17u, RC = 19u;
+            std::vector<float> RW((size_t)RR * RC), RX(RC, 0.3f);
+            for (float &v : RW) v = rng.grand();
+            for (uint16_t q3 = 8u; q3 <= 31u; ++q3) {
+                ftq::OwnedTensor enc_r = ftq::encode_f32(RW.data(), RR, RC, q3, 0u, FTQ_QUALITY_FAST, &pool8);
+                auto tv_r = enc_r.view();
+                std::vector<float> df32((size_t)RR * RC), y(RR);
+                std::vector<uint16_t> df16((size_t)RR * RC);
+                std::vector<int8_t> dq((size_t)RR * RC);
+                std::vector<float> dsc(RR);
+                CHECK(ftq_decode_f32(&tv_r, 0, 0, df32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK, "ring dec f32");
+                CHECK(ftq_decode_f16(&tv_r, 0, 0, df16.data(), (ptrdiff_t)(RC * sizeof(uint16_t)), 0u, &ex8) == FTQ_OK, "ring dec f16");
+                CHECK(ftq_dequant_i8(&tv_r, 0, 0, dq.data(), (ptrdiff_t)RC, dsc.data(), 0u, &ex8) == FTQ_OK, "ring dq i8");
+                CHECK(ftq_gemv_f32(&tv_r, RX.data(), y.data(), &ex8) == FTQ_OK, "ring gemv");
+                for (uint32_t r = 0; r < RR; ++r) {
+                    double dot = 0.0;
+                    for (uint32_t c = 0; c < RC; ++c) dot += (double)df32[(size_t)r * RC + c] * RX[c];
+                    CHECK(std::fabs(dot - y[r]) <= 1e-4 * (1.0 + std::fabs(dot)), "ring GEMV matches decode_f32 dot");
+                }
+            }
+            /* ROT_OUT partial tile-row alignment check: 8-aligned succeeds, unaligned fails FTQ_E_INVALID_ARG */
+            ftq::OwnedTensor enc_p = ftq::encode_f32(RW.data(), RR, RC, 32u, FTQ_F_ROT_OUT_128, FTQ_QUALITY_FAST, &pool8);
+            auto tv_p = enc_p.view();
+            std::vector<float> pf32((size_t)128u * RC);
+            CHECK(ftq_decode_f32(&tv_p, 1u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_E_INVALID_ARG,
+                  "ROT_OUT partial unaligned tile_row_begin rejected");
+            CHECK(ftq_decode_f32(&tv_p, 0u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK,
+                  "ROT_OUT partial 8-aligned range succeeds");
+        }
+        printf("[PASS] 9. Multi-threaded CPU/NEON decode_f16 & dequant_i8 parity (frac nc, odd shapes, half_step>128) verified\n");
+    }
 
     return 0;
 }
