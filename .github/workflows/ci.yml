@@ -87,15 +87,25 @@ jobs:
         shell: pwsh
         run: echo "${{ github.workspace }}\${{ matrix.lib_dir }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Run Rust Workspace Tests
+      - name: Run Rust Workspace Tests (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         env:
           FTQ_LIB_DIR: ${{ github.workspace }}/${{ matrix.lib_dir }}
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
             export DYLD_LIBRARY_PATH="$FTQ_LIB_DIR:$DYLD_LIBRARY_PATH"
-          elif [ "$RUNNER_OS" = "Linux" ]; then
+          else
             export LD_LIBRARY_PATH="$FTQ_LIB_DIR:$LD_LIBRARY_PATH"
           fi
           cd bindings/rust
+          cargo test --workspace
+
+      - name: Run Rust Workspace Tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FTQ_LIB_DIR: ${{ github.workspace }}\${{ matrix.lib_dir }}
+        run: |
+          Set-Location bindings/rust
           cargo test --workspace
