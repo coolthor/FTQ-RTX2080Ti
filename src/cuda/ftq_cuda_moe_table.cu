@@ -16,7 +16,7 @@ __global__ void convert_moe_fp16_scales_kernel(
     const unsigned pr = d_src_pr[idx];
     float *dst = d_all_scales + d_dst_offs[idx];
     bool bad = false;
-    for (unsigned r = threadIdx.x; r < pr; r += blockDim.x) {
+    for (size_t r = threadIdx.x; r < size_t(pr); r += blockDim.x) {
         float v = read_value(src[r]);
         if (!isfinite(v) || v < 0.0f) bad = true;
         else dst[r] = v;

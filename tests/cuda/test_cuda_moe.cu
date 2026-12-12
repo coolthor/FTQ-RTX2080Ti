@@ -6,9 +6,6 @@
 using namespace ftq_cuda_test;
 
 int ftq_test_cuda_moe(void) {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 0;
-
     ftq_cuda_ctx *ctx = nullptr;
     CCHECK(ftq_cuda_create(0, &ctx) == FTQ_OK && ctx != nullptr, "moe cuda_create");
     cudaStream_t stream = nullptr;
@@ -577,6 +574,136 @@ int ftq_test_cuda_moe(void) {
                 cudaFree(d_y_ex); cudaFree(d_x_ex); cudaFree(d_ids_ex);
                 ftq_cuda_moe_table_destroy(tbl_rex);
                 cudaFree(d_rex);
+            }
+            /* Mixed-bucket (bucket 2 F32 + bucket 1 FP16 + bucket 0 W8A8) extreme-magnitude isolation test */
+            {
+                const uint32_t ME = 3u, MR = 32u, MC = 256u, MB = 18u, MK = 2u;
+                std::vector<float> Wm((size_t)MR * MC);
+                std::vector<ftq::OwnedTensor> em;
+                std::vector<ftq_tensor> vm(ME);
+                std::vector<std::vector<uint8_t>> mblobs(ME);
+                std::vector<uint8_t> mheaders(size_t(ME) * 64u);
+                size_t mmax = 0u;
+                /* Slot 0: F32 expert (3 pairs < 5 -> bucket 2), exact 0 in block 0 [0..127] and ~2^40 in block 1 [128..255];
+                 * Slot 1: FP16 expert (7 pairs >= 5 -> bucket 1, FP16 LUT forces bucket 1, scale ~1e-4);
+                 * Slot 2: W8A8 expert (26 pairs >= 16 -> bucket 0, INT8 LUT). */
+                std::vector<int8_t> z_lut(1024u * 2u, 64);
+                z_lut[0] = 0; z_lut[1] = 0;
+                std::vector<uint8_t> z_pl((MR / 16u) * (MC / 16u) * 64u, 0u);
+                for (uint32_t tr = 0u; tr < MR / 16u; ++tr) {
+                    for (uint32_t tc = 8u; tc < MC / 16u; ++tc) {
+                        uint8_t *tp = z_pl.data() + ((size_t)tr * (MC / 16u) + tc) * 64u;
+                        for (uint32_t b = 0u; b < 64u; ++b) tp[b] = uint8_t(((tr + tc + b) & 127u) | 1u);
+                    }
+                }
+                std::vector<float> z_scales(MR, std::ldexp(1.0f, 40));
+                std::vector<uint8_t> z_si(MC / 8u, 0x5Au);
+                ftq_format z_fmt{};
+                ftq_format_init(&z_fmt, MR, MC, 16u);
+                z_fmt.flags = FTQ_F_ROT_IN_128 | FTQ_F_CUSTOM_LUT;
+                z_fmt.lut_kind = FTQ_LUT_INT8_1024;
+                z_fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+                z_fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+                z_fmt.scale_kind = FTQ_SCALE_FP32;
+                ftq_tensor tv0{};
+                tv0.fmt = z_fmt;
+                tv0.payload = z_pl.data(); tv0.payload_bytes = z_pl.size();
+                tv0.scales = z_scales.data(); tv0.scales_bytes = z_scales.size() * sizeof(float);
+                tv0.lut = z_lut.data();
+                tv0.signs_in = z_si.data();
+                vm[0] = tv0;
+                if (serialize_blob(vm[0], mblobs[0]) != 0) return 1;
+                std::memcpy(mheaders.data(), mblobs[0].data(), 64u);
+                mmax = std::max(mmax, mblobs[0].size());
+
+                for (uint32_t e = 1u; e < ME; ++e) {
+                    for (float &v : Wm) v = 1e-4f * nd_m(rng_m);
+                    uint8_t lk = (e == 1u) ? FTQ_LUT_FP16_1024 : FTQ_LUT_INT8_1024;
+                    em.push_back(ftq::encode_f32(Wm.data(), MR, MC, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo, lk, FTQ_SCALE_FP32));
+                    vm[e] = em.back().view();
+                    if (serialize_blob(vm[e], mblobs[e]) != 0) return 1;
+                    std::memcpy(mheaders.data() + size_t(e) * 64u, mblobs[e].data(), 64u);
+                    mmax = std::max(mmax, mblobs[e].size());
+                }
+                const uint64_t mstride = (uint64_t(mmax) + 63ull) & ~63ull;
+                std::vector<uint8_t> h_mb(size_t(ME) * size_t(mstride), 0u);
+                for (uint32_t e = 0; e < ME; ++e) std::memcpy(h_mb.data() + size_t(e) * size_t(mstride), mblobs[e].data(), mblobs[e].size());
+                uint8_t *d_mb = nullptr;
+                CCHECK(cudaMalloc(&d_mb, h_mb.size()) == cudaSuccess, "mix bucket malloc");
+                CCHECK(cudaMemcpyAsync(d_mb, h_mb.data(), h_mb.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "mix bucket h2d");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "mix bucket sync");
+                ftq_cuda_moe_table *tbl_mb = nullptr;
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, ME, mheaders.data(), d_mb, mstride, &tbl_mb) == FTQ_OK, "mix bucket tbl");
+
+                std::vector<int32_t> h_ids((size_t)MB * MK);
+                for (uint32_t t = 0; t < MB; ++t) {
+                    /* Token 0..2 route slot 0 (3 pairs -> F32 bucket 2) and slot 1; Token 3..6 route slot 1 & slot 2;
+                     * Token 7..17 route slot 2 & slot 2 (slot 0: 3 pairs [F32], slot 1: 7 pairs [FP16], slot 2: 26 pairs [W8A8]). */
+                    h_ids[(size_t)t * MK + 0u] = (t < 3u) ? 0 : 2;
+                    h_ids[(size_t)t * MK + 1u] = (t < 7u) ? 1 : 2;
+                }
+                std::vector<float> h_x((size_t)MB * MC, 0.0f);
+                const float big = std::ldexp(1.0f, 122), small = std::ldexp(1.0f, -42);
+                for (uint32_t t = 0; t < MB; ++t) {
+                    const uint8_t *sg = vm[0].signs_in;
+                    for (uint32_t c = 0; c < MC; ++c) {
+                        bool neg = ((sg[c / 8u] >> (c & 7u)) & 1u) != 0u;
+                        if (t == 0u) {
+                            /* Mixed row: col 0 triggers f16_inv = 2^-110 if pre-scaled, which would flush 2^-42 in block 1 to 0! */
+                            h_x[(size_t)t * MC + c] = (c < 128u) ? ((c == 0u) ? big : 0.0f)
+                                                                 : ((neg ? -small : small) * (1.0f + 0.1f * float(c & 7u)));
+                        } else {
+                            float amp = (t & 1u) ? 0.5f : 0.25f;
+                            h_x[(size_t)t * MC + c] = (neg ? -amp : amp) * std::cos(float(c + t));
+                        }
+                    }
+                }
+                std::vector<float> ref_y((size_t)MB * MK * MR, 0.0f), gpu_y(ref_y.size(), 0.0f);
+                int32_t *d_ids_m = nullptr; float *d_x_m = nullptr, *d_y_m = nullptr, *d_ref_m = nullptr;
+                CCHECK(cudaMalloc(&d_ids_m, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "mix ids");
+                CCHECK(cudaMalloc(&d_x_m, h_x.size() * sizeof(float)) == cudaSuccess, "mix x");
+                CCHECK(cudaMalloc(&d_y_m, gpu_y.size() * sizeof(float)) == cudaSuccess, "mix y");
+                CCHECK(cudaMalloc(&d_ref_m, ref_y.size() * sizeof(float)) == cudaSuccess, "mix ref");
+                CCHECK(cudaMemcpyAsync(d_ids_m, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess, "mix h2d ids");
+                CCHECK(cudaMemcpyAsync(d_x_m, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "mix h2d x");
+
+                ftq_moe_gemm_desc d_m{};
+                d_m.struct_size = sizeof(d_m);
+                d_m.n_tokens = MB; d_m.top_k = MK; d_m.n_x_slots = 1u;
+                d_m.flags = FTQ_GEMM_DEFAULT;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_mb, &d_m, d_ids_m, nullptr, d_x_m, d_ref_m, stream) == FTQ_OK, "mix ref f32");
+                d_m.flags = FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_mb, &d_m, d_ids_m, nullptr, d_x_m, d_y_m, stream) == FTQ_OK, "mix 3bucket");
+                CCHECK(cudaMemcpyAsync(ref_y.data(), d_ref_m, ref_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "mix d2h ref");
+                CCHECK(cudaMemcpyAsync(gpu_y.data(), d_y_m, gpu_y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "mix d2h y");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "mix sync");
+
+                for (uint32_t t = 0; t < MB; ++t) {
+                    for (uint32_t s = 0; s < MK; ++s) {
+                        int32_t slot = h_ids[(size_t)t * MK + s];
+                        double err2 = 0.0, norm2 = 0.0;
+                        float max_abs = 0.0f;
+                        for (uint32_t r = 0; r < MR; ++r) {
+                            float rv = ref_y[((size_t)t * MK + s) * MR + r];
+                            float gv = gpu_y[((size_t)t * MK + s) * MR + r];
+                            CCHECK(std::isfinite(gv), "mix bucket finite");
+                            max_abs = std::max(max_abs, std::fabs(gv));
+                            double d = double(gv) - double(rv);
+                            err2 += d * d;
+                            norm2 += double(rv) * double(rv);
+                        }
+                        if (slot == 0) {
+                            /* Bucket 2 F32 route must match F32 reference accurately and NEVER underflow block 1 to zero! */
+                            CCHECK(max_abs > 1e-3f, "mix bucket F32 small-component must not underflow to 0");
+                            CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 1e-5, "mix bucket F32 exactness");
+                        } else {
+                            CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 2.5e-2, "mix bucket fp16/w8a8 rel_err");
+                        }
+                    }
+                }
+                cudaFree(d_ref_m); cudaFree(d_y_m); cudaFree(d_x_m); cudaFree(d_ids_m);
+                ftq_cuda_moe_table_destroy(tbl_mb);
+                cudaFree(d_mb);
             }
             ftq_cuda_moe_table_destroy(tbl_odd);
             cudaFree(d_odd);

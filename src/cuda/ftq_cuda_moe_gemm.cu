@@ -266,6 +266,7 @@ __global__ void __launch_bounds__(256) moe_plan_tiles_small_kernel(
     const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
     const uint8_t *d_slot_w8a8_ok, const uint8_t *d_slot_fp16_mma_ok,
     bool want_w8a8, bool allow_f16_mma,
+    uint8_t *d_slot_bucket,
     uint32_t *d_pair_ids, uint32_t *d_pair_slots,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid) {
     __shared__ uint32_t sm_counts[1024];
@@ -329,6 +330,7 @@ __global__ void __launch_bounds__(256) moe_plan_tiles_small_kernel(
     __syncthreads();
 
     for (uint32_t e = tid; e < max_slots; e += 256u) {
+        d_slot_bucket[e] = sm_bucket[e];
         uint32_t c = sm_counts[e];
         if (!c) continue;
         uint8_t b = sm_bucket[e];
@@ -363,6 +365,7 @@ __global__ void moe_scan_emit_large_kernel(
     const uint8_t *d_slot_w8a8_ok, const uint8_t *d_slot_fp16_mma_ok,
     bool want_w8a8, bool allow_f16_mma,
     uint32_t *d_offs, uint32_t *d_cursors,
+    uint8_t *d_slot_bucket,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid) {
     if (blockIdx.x != 0u || threadIdx.x != 0u) return;
     uint32_t bt[3] = {0u, 0u, 0u};
@@ -373,6 +376,7 @@ __global__ void moe_scan_emit_large_kernel(
         d_cursors[e] = p_acc;
         p_acc += c;
         uint8_t b = select_slot_bucket(e, c, want_w8a8, allow_f16_mma, d_slot_w8a8_ok, d_slot_fp16_mma_ok);
+        d_slot_bucket[e] = b;
         uint32_t tm = bucket_tile_m(b);
         bt[b] += c ? ((c + tm - 1u) / tm) : 0u;
     }
@@ -428,7 +432,7 @@ __global__ void moe_zero_skipped_f32_kernel(
                                         d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
         if (slot >= 0) continue;
         float *y_slot = d_y + ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride;
-        for (unsigned r = threadIdx.x; r < rows; r += blockDim.x) y_slot[r] = 0.0f;
+        for (size_t r = threadIdx.x; r < size_t(rows); r += blockDim.x) y_slot[r] = 0.0f;
     }
 }
 
@@ -576,12 +580,13 @@ __global__ void __launch_bounds__(256) moe_prep_unique_i8_kernel(
 }
 
 __global__ void moe_prep_sorted_rot_in_kernel(
-    const uint32_t *d_num_valid, const uint32_t *d_bucket_count, uint32_t top_k, uint32_t n_x_slots,
+    const uint32_t *d_num_valid, const uint32_t *d_bucket_count, const uint8_t *d_slot_bucket,
+    uint32_t top_k, uint32_t n_x_slots,
     const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     const uint8_t * const *d_signs_in, const Weights *d_experts,
     const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
     unsigned cols, unsigned pc_max,
-    const float *d_f16_scales, const float *d_f16_inv_scales, float *d_x_rot_f32, uint16_t *d_x_rot_f16) {
+    const float *d_f16_inv_scales, float *d_x_rot_f32, uint16_t *d_x_rot_f16) {
     uint32_t n_valid = *d_num_valid;
     const bool write_f32 = (d_x_rot_f32 != nullptr) && ((d_bucket_count[0] | d_bucket_count[2]) != 0u);
     const bool write_f16 = (d_x_rot_f16 != nullptr) && (d_bucket_count[1] != 0u);
@@ -595,6 +600,10 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         size_t sb = b - size_t(pos) * bpr;
         size_t col_base = sb * 128u;
         uint32_t slot = d_pair_slots[pos];
+        const uint8_t bucket = d_slot_bucket[slot];
+        const bool need_f32 = write_f32 && (bucket != 1u);
+        const bool need_f16 = write_f16 && (bucket == 1u);
+        if (!need_f32 && !need_f16) continue;
         const uint8_t *signs = d_signs_in[slot];
         unsigned target_pc = signs ? d_experts[slot].pc : ((cols + 15u) & ~15u);
         if (col_base >= target_pc) continue;
@@ -604,10 +613,8 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         uint32_t s = p - t * top_k;
         uint32_t sx = s % n_x_slots;
         const float *x_row = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(sx) * x_slot_stride;
-        const bool pre_scale = write_f16 && (d_f16_inv_scales != nullptr);
         const size_t xr_in = size_t(t) * n_x_slots + size_t(sx);
-        const float f16_inv = pre_scale ? d_f16_inv_scales[xr_in] : 1.0f;
-        const float f16_sc = pre_scale ? d_f16_scales[xr_in] : 1.0f;
+        const float f16_inv = (need_f16 && d_f16_inv_scales) ? d_f16_inv_scales[xr_in] : 1.0f;
         if (!signs) {
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -615,8 +622,8 @@ __global__ void moe_prep_sorted_rot_in_kernel(
                 size_t col = col_base + i;
                 if (col < target_pc) {
                     float v = (col < cols) ? x_row[col] : 0.0f;
-                    if (write_f32) d_x_rot_f32[size_t(pos) * pc_max + col] = v;
-                    if (write_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col, v * f16_inv);
+                    if (need_f32) d_x_rot_f32[size_t(pos) * pc_max + col] = v;
+                    if (need_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col, v * f16_inv);
                 }
             }
             continue;
@@ -645,14 +652,15 @@ __global__ void moe_prep_sorted_rot_in_kernel(
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             float val = a[k] * 0.08838834764831844f;
-            if (write_f32) d_x_rot_f32[size_t(pos) * pc_max + col_base + i] = val * f16_sc;
-            if (write_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col_base + i, val);
+            if (need_f32) d_x_rot_f32[size_t(pos) * pc_max + col_base + i] = val;
+            if (need_f16) write_value(d_x_rot_f16 + size_t(pos) * pc_max + col_base + i, val);
         }
     }
 }
 
 __global__ void __launch_bounds__(256) moe_quantize_sorted_i8_kernel(
-    const uint32_t *d_num_valid, const uint32_t *d_bucket_count, const uint32_t *d_pair_slots,
+    const uint32_t *d_num_valid, const uint32_t *d_bucket_count, const uint8_t *d_slot_bucket,
+    const uint32_t *d_pair_slots,
     const uint8_t * const *d_signs_in, const Weights *d_experts,
     const float *d_x_rot_f32, unsigned pc_max, unsigned cols, unsigned k_pad32,
     int8_t *q_x, float *x_scales) {
@@ -661,6 +669,7 @@ __global__ void __launch_bounds__(256) moe_quantize_sorted_i8_kernel(
     unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     for (uint64_t pos = blockIdx.x; pos < uint64_t(n_valid); pos += gridDim.x) {
         uint32_t slot = d_pair_slots[pos];
+        if (d_slot_bucket[slot] != 0u) continue;
         unsigned vcols = d_signs_in[slot] ? d_experts[slot].pc : cols;
         const float *x_row = d_x_rot_f32 + size_t(pos) * pc_max;
         float local_mx = 0.0f;
@@ -705,14 +714,14 @@ __global__ void __launch_bounds__(256) moe_quantize_sorted_i8_kernel(
         __syncthreads();
         const float inv = sm_has_nan ? 0.0f : sm_inv;
         int8_t *q_row = q_x + size_t(pos) * k_pad32;
-        for (unsigned c4 = tid * 4u; c4 < k_pad32; c4 += gemv_threads * 4u) {
+        for (size_t c4 = size_t(tid) * 4u; c4 < size_t(k_pad32); c4 += size_t(gemv_threads) * 4u) {
             uint32_t packed = 0u;
             if (!sm_has_nan) {
                 #pragma unroll
                 for (unsigned k = 0u; k < 4u; ++k) {
-                    unsigned col = c4 + k;
+                    size_t col = c4 + k;
                     int q = 0;
-                    if (col < vcols) {
+                    if (col < size_t(vcols)) {
                         q = __float2int_rn(x_row[col] * inv);
                         q = max(-127, min(127, q));
                     }
@@ -1170,7 +1179,8 @@ ftq_status run_moe_grouped_dispatch(
     float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
     bool want_w8a8, bool need_f16_mma, bool need_simt,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count,
-    const uint32_t *d_num_valid, const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
+    const uint32_t *d_num_valid, const uint8_t *d_slot_bucket,
+    const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     uint8_t *work_cursor, size_t x_pre_aligned, size_t qx_aligned, size_t xsc_aligned,
     size_t x16_aligned, size_t f16_sc_aligned, size_t f16_inv_aligned,
     size_t y_rot_aligned, unsigned k_pad32, cudaStream_t stream);
@@ -1187,7 +1197,8 @@ ftq_status run_moe_grouped_dispatch(
     float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
     bool want_w8a8, bool need_f16_mma, bool need_simt,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count,
-    const uint32_t *d_num_valid, const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
+    const uint32_t *d_num_valid, const uint8_t *d_slot_bucket,
+    const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     uint8_t *work_cursor, size_t x_pre_aligned, size_t qx_aligned, size_t xsc_aligned,
     size_t x16_aligned, size_t f16_sc_aligned, size_t f16_inv_aligned,
     size_t y_rot_aligned, unsigned k_pad32, cudaStream_t stream) {
@@ -1214,15 +1225,15 @@ ftq_status run_moe_grouped_dispatch(
     if (tbl->has_rot_in) {
         size_t total_blks = size_t(n_max_active) * size_t(tbl->pc_max / 128u);
         moe_prep_sorted_rot_in_kernel<<<grid((total_blks + 3u) / 4u), threads, 0, stream>>>(
-            d_num_valid, d_bucket_count, top_k, n_x_slots,
+            d_num_valid, d_bucket_count, d_slot_bucket, top_k, n_x_slots,
             d_pair_ids, d_pair_slots, tbl->d_signs_in.p, tbl->d_experts.p,
             d_x, x_slot_stride, x_token_stride, tbl->cols, tbl->pc_max,
-            d_f16_sc, d_f16_inv, d_x_rot_f32, d_x16);
+            d_f16_inv, d_x_rot_f32, d_x16);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         if (want_w8a8) {
             unsigned qblocks = std::min<unsigned>(n_max_active, 65535u);
             moe_quantize_sorted_i8_kernel<<<qblocks, gemv_threads, 0, stream>>>(
-                d_num_valid, d_bucket_count, d_pair_slots, tbl->d_signs_in.p, tbl->d_experts.p,
+                d_num_valid, d_bucket_count, d_slot_bucket, d_pair_slots, tbl->d_signs_in.p, tbl->d_experts.p,
                 d_x_rot_f32, tbl->pc_max, tbl->cols, k_pad32, d_qx, d_xsc);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
@@ -1468,10 +1479,11 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
         uint64_t(n_pairs / 16u) + uint64_t(std::min<uint32_t>(tbl->max_slots, n_pairs)));
     const uint32_t max_tiles = uint32_t(std::max<uint64_t>(1ull, max_tiles_u64));
 
-    size_t meta_aligned = 0u, pids_aligned = 0u, pslots_aligned = 0u, tiles_aligned = 0u, lg_aux_aligned = 0u;
+    size_t meta_aligned = 0u, slot_bucket_aligned = 0u, pids_aligned = 0u, pslots_aligned = 0u, tiles_aligned = 0u, lg_aux_aligned = 0u;
     size_t x_pre_aligned = 0u, qx_aligned = 0u, xsc_aligned = 0u, x16_aligned = 0u;
     size_t f16_sc_aligned = 0u, f16_inv_aligned = 0u, y_rot_aligned = 0u;
     if (!align256_size(8u * sizeof(uint32_t), &meta_aligned) ||
+        !align256_size(size_t(tbl->max_slots), &slot_bucket_aligned) ||
         !align256_size(size_t(n_pairs) * sizeof(uint32_t), &pids_aligned) ||
         !align256_size(size_t(n_pairs) * sizeof(uint32_t), &pslots_aligned) ||
         !align256_size(size_t(max_tiles) * sizeof(MoeTileDesc), &tiles_aligned)) {
@@ -1509,7 +1521,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     }
 
     size_t total_b = 0u;
-    size_t parts[] = {meta_aligned, pids_aligned, pslots_aligned, tiles_aligned, lg_aux_aligned,
+    size_t parts[] = {meta_aligned, slot_bucket_aligned, pids_aligned, pslots_aligned, tiles_aligned, lg_aux_aligned,
                       x_pre_aligned, qx_aligned, xsc_aligned, x16_aligned, f16_sc_aligned, f16_inv_aligned, y_rot_aligned};
     for (size_t sz : parts) {
         if (!ftq_internal::safe_add_size(total_b, sz, &total_b)) return FTQ_E_BAD_SHAPE;
@@ -1521,6 +1533,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     uint32_t *d_bucket_begin = d_meta;
     uint32_t *d_bucket_count = d_meta + 3;
     uint32_t *d_num_valid = d_meta + 6;
+    uint8_t *d_slot_bucket = cur; cur += slot_bucket_aligned;
     uint32_t *d_pair_ids = reinterpret_cast<uint32_t *>(cur); cur += pids_aligned;
     uint32_t *d_pair_slots = reinterpret_cast<uint32_t *>(cur); cur += pslots_aligned;
     MoeTileDesc *d_tiles = reinterpret_cast<MoeTileDesc *>(cur); cur += tiles_aligned;
@@ -1533,7 +1546,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
                 tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
                 want_w8a8, allow_f16_mma,
-                d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
+                d_slot_bucket, d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
         } else {
             uint32_t *d_cnt = d_lg_aux;
             uint32_t *d_offs = d_lg_aux + tbl->max_slots;
@@ -1544,7 +1557,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, d_cnt);
             moe_scan_emit_large_kernel<<<1u, 1u, 0, stream>>>(
                 tbl->max_slots, d_cnt, tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
-                want_w8a8, allow_f16_mma, d_offs, d_curs, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
+                want_w8a8, allow_f16_mma, d_offs, d_curs, d_slot_bucket, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
             moe_scatter_large_kernel<<<grid((size_t(n_pairs) + 255u) / 256u), 256u, 0, stream>>>(
                 n_pairs, top_k, tbl->max_slots, n_logical_experts,
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, d_curs, d_pair_ids, d_pair_slots);
@@ -1555,7 +1568,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
             ctx, tbl, n_pairs, max_tiles, top_k, n_x_slots, n_tokens, overlap,
             d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s,
             want_w8a8, need_f16_mma, need_simt, d_tiles, d_bucket_begin, d_bucket_count,
-            d_num_valid, d_pair_ids, d_pair_slots,
+            d_num_valid, d_slot_bucket, d_pair_ids, d_pair_slots,
             cur, x_pre_aligned, qx_aligned, xsc_aligned, x16_aligned, f16_sc_aligned, f16_inv_aligned,
             y_rot_aligned, k_pad32, stream));
 

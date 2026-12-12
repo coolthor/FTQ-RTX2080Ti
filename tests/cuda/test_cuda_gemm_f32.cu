@@ -6,9 +6,6 @@
 using namespace ftq_cuda_test;
 
 int ftq_test_cuda_gemm_f32(void) {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 0;
-
     ftq_cuda_ctx *ctx = nullptr;
     CCHECK(ftq_cuda_create(0, &ctx) == FTQ_OK && ctx != nullptr, "s2 cuda_create");
     cudaStream_t stream = nullptr;

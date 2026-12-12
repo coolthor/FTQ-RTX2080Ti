@@ -241,6 +241,7 @@ if(FTQ_BUILD_TESTS)
     function(ftq_add_test_suite_obj obj_target)
         add_library(${obj_target} OBJECT ${ARGN})
         ftq_apply_warn_flags(${obj_target})
+        target_link_libraries(${obj_target} PRIVATE ${FTQ_LINK_TARGET})
         target_include_directories(${obj_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/common
@@ -283,6 +284,11 @@ if(FTQ_BUILD_TESTS)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_matrix_obj tests/cuda/test_cuda_gemm_matrix.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_f32_obj tests/cuda/test_cuda_gemm_f32.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
+        foreach(cuda_obj IN ITEMS
+                ftq_test_cuda_core_obj ftq_test_cuda_gemm_matrix_obj
+                ftq_test_cuda_gemm_f32_obj ftq_test_cuda_moe_obj)
+            target_link_libraries(${cuda_obj} PRIVATE ftq_cuda)
+        endforeach()
         ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_matrix ftq_test_cuda_gemm_matrix ftq_test_cuda_gemm_matrix_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_f32 ftq_test_cuda_gemm_f32 ftq_test_cuda_gemm_f32_obj ftq_cuda)

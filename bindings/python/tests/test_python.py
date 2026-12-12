@@ -231,8 +231,15 @@ class BindingSafetyTests(unittest.TestCase):
         t_bi2 = ftq.encode(W1, bpw=3.0, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
         self.assertEqual(bytes(t_bi2.lut), orig_lut_bytes)
 
-        # 2. Externally supplied custom_lut= (INT8)
+        # 2. Externally supplied custom_lut= (INT8) + memoryview blob_size parity
         ext_i8 = np.linspace(0, 127, 1024 * 2, dtype=np.float32).round().astype(np.int8).reshape(1024, 2)
+        lut_i8_512 = np.linspace(0, 127, 512 * 2, dtype=np.float32).round().astype(np.int8).reshape(512, 2)
+        lut_f16_1024 = np.linspace(0.0, 2.0, 1024 * 2, dtype=np.float16).reshape(1024, 2)
+        for rq_mv, lut_arr in ((44, lut_i8_512), (16, lut_f16_1024)):
+            mv = memoryview(lut_arr)
+            pred_sz = ftq.blob_size_for_format(16, 16, rate_q3=rq_mv, hadamard=False, custom_lut=mv)
+            enc_sz = len(ftq.encode(W2[:16, :16], rate_q3=rq_mv, hadamard=False, custom_lut=mv, quality=ftq.FTQ_QUALITY_FAST).to_bytes())
+            self.assertEqual(pred_sz, enc_sz)
         t_ext = ftq.encode(W2, bpw=3.0, hadamard=False, lut_kind=ftq.FTQ_LUT_INT8_1024,
                            custom_lut=ext_i8, quality=ftq.FTQ_QUALITY_FAST)
         self.assertEqual(t_ext.lut_id, ftq.FTQ_LUT_ID_CUSTOM)
