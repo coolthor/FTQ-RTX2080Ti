@@ -112,7 +112,7 @@ static __device__ __forceinline__ unsigned fine_code(Planes v, unsigned fb, unsi
     return code;
 }
 
-// 1-warp-per-tile 合并访存与解包辅助函数（要求同 warp 全 32 通道均到达 shuffle）。
+// Coalesced 1-warp-per-tile load and unpack helpers (all 32 warp lanes must reach warp shuffles uniformly).
 static __device__ __forceinline__ uint32_t load_coarse_word_warp(const uint32_t *words, unsigned n_coarse, unsigned lane) {
     return (lane < n_coarse) ? words[lane] : 0u;
 }
@@ -210,7 +210,7 @@ static __device__ __forceinline__ void load_lut_h2_smem(uint32_t *lut_sm, const 
     __syncthreads();
 }
 
-// 编译期特化 1-warp-per-tile 解包与向量写回辅助函数（全 warp 32 lane 必须同步进入 shuffle）。
+// Compile-time specialized 1-warp-per-tile unpack and vectorized store helpers (all 32 warp lanes must enter shuffles uniformly).
 template<int NC_STATIC>
 static __device__ __forceinline__ uint32_t load_coarse_word_warp_t(const uint32_t *words, unsigned n_coarse, unsigned lane) {
     const unsigned n = (NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : n_coarse;
@@ -285,7 +285,7 @@ static __device__ __forceinline__ void unpack_fine_pair_warp_t(
         cb |= ((one_r >> (2u * i + 1u)) & 1u) << (fb & 6u);
     }
 }
-// 合并 4 字节对齐 INT8 写入（lane ^ 1 交换相邻两对后由偶数 i 发射 STG.U32）。
+// Coalesced 4B-aligned INT8 stores (exchange adjacent pairs across lane ^ 1, emit STG.U32 on even i).
 static __device__ __forceinline__ void write_i8x4_warp(
     int8_t *dst_r, unsigned col0, unsigned cols, unsigned i, int8_t ca8, int8_t cb8, bool active_row) {
     uint32_t pair16 = uint32_t(uint8_t(ca8)) | (uint32_t(uint8_t(cb8)) << 8);
@@ -463,8 +463,8 @@ static __device__ __forceinline__ void dot_tile(
     }
 }
 
-// 半 warp (16 线程) 合并加载并使用 4 字循环窗口 + __funnelshift_r 一次提取全部 8 个粗码状态；
-// 对奇数 tail tile，越界半 warp 加载 0 但仍全掩码参与 shuffle。
+// Half-warp (16-thread) coalesced load using a 4-word sliding window + __funnelshift_r to extract all 8 coarse states;
+// for an odd tail tile, the out-of-bounds half-warp loads 0 while still participating in full-mask shuffles.
 template<int NC_STATIC, bool FullTile>
 static __device__ __forceinline__ void load_states_halfwarp(
     const uint32_t *base, unsigned tw, unsigned first, unsigned tiles,
@@ -509,7 +509,7 @@ static __device__ __forceinline__ void load_states_halfwarp(
     uint32_t w1 = fetch(idx1);
     uint32_t w2 = fetch(idx2);
     if constexpr (NC_STATIC == 40 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
-        // nc <= 36 与 nc == 40 时单行跨度 <= 1 个字跳变 (d 只可能为 0 或 1)，省去 w3。
+        // For nc <= 36 and nc == 40, one row spans at most 1 word boundary (d is only 0 or 1), omitting w3.
         #pragma unroll
         for (unsigned i = 0; i < 8u; ++i) {
             unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
@@ -534,7 +534,7 @@ static __device__ __forceinline__ void load_states_halfwarp(
 }
 
 
-// 一次解码并重建整条 16-col tile 权重 (FP32)，供多 token 小 batch 融合 GEMM 复用 LUT 与位解包开销。
+// Decode and reconstruct a full 16-col weight tile (FP32) once to amortize LUT/bit-unpack overhead across multi-token fused GEMM.
 static __device__ __forceinline__ void decode_weight_tile_f32(
     const uint32_t *lut, const FineTables &ft,
     const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
@@ -731,7 +731,7 @@ static __device__ __forceinline__ void write_f16x2(uint16_t *p, float a, float b
         write_value(p + 1, b);
     }
 }
-// 合并 8 字节对齐 FP16 写入（lane ^ 1 交换相邻对后由偶数 i 发射 STG.E.64）。
+// Coalesced 8B-aligned FP16 stores (exchange adjacent pairs across lane ^ 1, emit STG.E.64 on even i).
 static __device__ __forceinline__ void write_f16x4_warp(
     uint16_t *dst_r, unsigned col0, unsigned cols, unsigned i, float va, float vb, bool active_row) {
     uint32_t pair32 = pack_pair(va, vb);
@@ -756,7 +756,7 @@ inline dim3 grid2d_tiles(unsigned tpr_or_valid, unsigned total_tr) {
     return dim3(unsigned(std::min<unsigned>((tpr_or_valid + 3u) / 4u, 65535u)),
                 unsigned(std::min<unsigned>(total_tr, 65535u)));
 }
-// 持久 2D 网格（约 8 CTA/SM），优先消去外层 tr 尾波。
+// Persistent 2D grid (~8 CTAs/SM) to trim outer tile-row tail waves.
 inline dim3 grid2d_persistent(unsigned tpr_valid, unsigned total_tr, unsigned sm_count) {
     unsigned gx_full = std::max(1u, (tpr_valid + 3u) / 4u);
     unsigned tr_safe = std::max(1u, total_tr);

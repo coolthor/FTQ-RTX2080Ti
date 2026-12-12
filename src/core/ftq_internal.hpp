@@ -324,7 +324,7 @@ enum class I8GridClass : uint8_t {
     grid_may_overflow = 2u,
 };
 
-/* 返回 INT8 LUT 中绝对值最大的码字；非 INT8 LUT 或无法解析时保守返回 127。 */
+/* Return max absolute magnitude in an INT8 LUT; conservatively returns 127 if non-INT8 or unresolvable. */
 static inline uint32_t max_lut_abs_i8_from_raw(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                                                const void *custom_lut) {
     if (!is_lut_int8(lut_kind)) return 127u;
@@ -342,7 +342,7 @@ static inline uint32_t max_lut_abs_i8_from_raw(uint8_t lut_kind, uint32_t lut_id
     return mx;
 }
 
-/* 判定某 tile-row 在 INT8 网格路径下的溢出风险：仅当 max_lut_abs_i8 + max_fine <= 127 时可省去溢出检查。 */
+/* Classify INT8 grid overflow risk per tile-row: overflow checks can be skipped only when max_lut_abs_i8 + max_fine <= 127. */
 static inline I8GridClass classify_tile_row_i8_grid(uint8_t lut_kind, uint8_t fine_bits,
                                                     float fine_delta, uint32_t max_lut_abs_i8) {
     int half_step = 0;

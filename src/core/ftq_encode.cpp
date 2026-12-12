@@ -75,7 +75,7 @@ static void build_state_table(const ftq_internal::PairLutF32 &lut, bool use_i8_l
     st.max_abs = mx > 0.0f ? mx : (use_i8_lut ? (127.0f * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 3.2f);
 }
 
-/* 将步长对齐到网格；具体细码的范围约束在 quant_fine_one。 */
+/* Snap step size to grid; fine code range clamping is handled in quant_fine_one. */
 static inline float snap_int8_fine_delta(float d_dyadic) {
     float d_i8 = d_dyadic * 64.0f;
     int half_step = (int)std::lrintf(d_i8 * 0.5f);

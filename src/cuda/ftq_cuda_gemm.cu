@@ -998,7 +998,7 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap)
         return launch_gemv(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream);
 
-    // 仅 signs_in（常见于 MLP down/o_proj 或仅输入旋转）且无重叠时，融合 2 次 launch 且无需中间 FP32 缓冲。
+    // signs_in only (common for MLP down/o_proj or input-rotated weights) without overlap: 2 launches, no intermediate FP32 buffer.
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         uint16_t *packed = nullptr;
         FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(uint16_t), stream));
@@ -1013,7 +1013,7 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         return result == FTQ_OK ? cleanup : result;
     }
 
-    // 其余情形（signs_out 或 x/y 重叠）：单次 stream-ordered 分配 + 融合 pre/post FWHT。
+    // Remaining cases (signs_out or x/y overlap): single stream-ordered scratch allocation + fused pre/post FWHT.
     void *tmp_raw = nullptr;
     size_t out_bytes = size_t(w->pr) * sizeof(float);
     size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(uint16_t) : 0u;

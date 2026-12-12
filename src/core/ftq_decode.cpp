@@ -711,7 +711,7 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
     bool need_row_absmax_scratch = false;
     for (uint32_t tr = tile_row_begin; tr < tile_row_end; tr++) {
         TileRowInfo ri = get_tile_row_info(t, tr, tiles_per_row);
-        /* 仅当 tile-row 非 grid_safe（off_grid 或存在 [-127, 127] 溢出风险）时才预分配工作区 scratch。 */
+        /* Preallocate scratch workspace only when a tile-row is not grid_safe (off_grid or potential [-127, 127] overflow). */
         if (ftq_internal::classify_tile_row_i8_grid(
                 t->fmt.lut_kind, ri.fine_bits, ri.fine_delta, max_lut_abs_i8) !=
             ftq_internal::I8GridClass::grid_safe) {

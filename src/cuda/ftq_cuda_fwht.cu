@@ -7,7 +7,7 @@ using namespace ftq_cuda_internal;
 
 namespace {
 
-// 在线 per-token 对称 INT8 激活量化（k_pad32 须为 32 的倍数，尾部严格填零；传播行内 NaN 到 x_scales）。
+// Online per-token symmetric INT8 activation quantization (k_pad32 must be a multiple of 32 with zeroed tail; propagates intra-row NaN to x_scales).
 template<class X>
 __device__ __forceinline__ void quantize_rows_to_i8_impl(
     const X *x, ptrdiff_t ld_x, unsigned valid_cols, unsigned k_pad32,
@@ -201,7 +201,7 @@ __global__ void fwht_f16_rows(uint16_t *data, size_t blocks, size_t sign_blocks,
     }
 }
 
-// 融合零填充 + pre-sign + FWHT-128 + FP16 打包，消除旋转 GEMV 前向的三次 kernel 启动与中间 FP32 缓冲。
+// Fused zero-pad + pre-sign + FWHT-128 + FP16 pack, eliminating three kernel launches and intermediate FP32 buffers for rotated GEMV forward.
 __global__ void fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, uint16_t *dst_f16,
                                       size_t blocks, size_t sign_blocks, const uint8_t *signs) {
     unsigned lane = threadIdx.x & 31u;
@@ -237,7 +237,7 @@ __global__ void fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, ui
     }
 }
 
-// 融合 post-sign + FWHT-128 + 逻辑行裁剪写回 FP16，消除旋转 GEMV 后向的两次 kernel 启动。
+// Fused post-sign + FWHT-128 + logical row crop to FP16, eliminating two kernel launches for rotated GEMV backward.
 __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsigned valid_rows,
                                      size_t blocks, size_t sign_blocks, const uint8_t *signs) {
     unsigned lane = threadIdx.x & 31u;
@@ -275,7 +275,7 @@ __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsi
     }
 }
 
-// 批量旋转 GEMM 的前向 / 后向辅助核：支持任意步长 ld_x / ld_y 并消除 padding/slice 额外启动。
+// Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
 __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                             uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
                                             const uint8_t *signs) {

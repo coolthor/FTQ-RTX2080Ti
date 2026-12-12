@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(256) check_i8_actual_overflow_kernel(
     }
 }
 
-// Tensor Core (mma.sync.m16n8k32.s32.s8.s8.s32) 融合 W8A8 GEMM：寄存器内解包 INT8 权重并复用 N_CHUNKS 个 8-token 片段。
+// Tensor Core (mma.sync.m16n8k32.s32.s8.s8.s32) fused W8A8 GEMM: unpack INT8 weights in registers and reuse N_CHUNKS 8-token slices.
 
 } // namespace
 

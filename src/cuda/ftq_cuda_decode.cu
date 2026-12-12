@@ -53,7 +53,7 @@ __global__ void decode_f32_stored(Weights w, unsigned total_tr, unsigned tpr, fl
     }
 }
 
-// 在 tensor 创建阶段一次性预计算 INT8 反量化行级 scale 与 inv（inv < 0 表示命中无溢出 INT8 网格）。
+// One-shot INT8 dequantization row scale/inv precomputation during tensor creation (inv < 0 marks overflow-free INT8-grid rows).
 __global__ void __launch_bounds__(256) precompute_i8_row_params(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
     float *out_scales, float *out_inv, bool fused, uint8_t i8_grid_mode,
@@ -147,8 +147,8 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
     }
 }
 
-// 基于静态预计算参数（scales / inv）的单遍 2D 持久 SMEM-LUT INT8 反量化内核：
-// inv < 0 走无溢出 1/64 网格路径，inv >= 0 走逐位一致 absmax 量化，彻底消除两遍读取与行属主波次瓶颈。
+// Single-pass 2D persistent SMEM-LUT INT8 dequantization kernel using precomputed static (scales / inv):
+// inv < 0 takes the overflow-free 1/64 grid path; inv >= 0 takes bit-exact absmax quantization, avoiding two-pass reads and row-owner waves.
 template<int NC_STATIC, int FB_STATIC>
 __global__ void decode_i8_cached_t(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
@@ -239,7 +239,7 @@ __global__ void decode_i8_cached_t(
     }
 }
 
-// 零溢出风险 INT8 网格解码路径（grid_safe）：SMEM LUT + 模板特化 + 持久 2D 无除法网格 + STG.U32。
+// Overflow-free INT8 grid decode path (grid_safe): SMEM LUT + template specialization + persistent 2D div-free grid + STG.U32.
 template<int NC_STATIC, int FB_STATIC>
 __global__ void decode_i8_grid_codes_t(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
@@ -320,7 +320,7 @@ __global__ void decode_i8_grid_codes_t(
     }
 }
 
-// 借用设备指针（from_device_ptrs / from_device_blob）无预计算缓存时的动态行属主 INT8 网格解码内核。
+// Dynamic row-owned INT8 grid decode kernel for borrowed device pointers (from_device_ptrs / from_device_blob) without precomputed cache.
 template<int NC_STATIC, int FB_STATIC>
 __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
@@ -489,7 +489,7 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
     }
 }
 
-// 借用设备指针（from_device_ptrs / from_device_blob）无预计算缓存时的动态行属主 absmax 回退内核。
+// Dynamic row-owned absmax fallback kernel for borrowed device pointers (from_device_ptrs / from_device_blob) without precomputed cache.
 template<int NC_STATIC, int FB_STATIC>
 __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
@@ -562,7 +562,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
                             b = apply_fine_delta(b, fine_delta, float(cb) - half_range, fused);
                         }
                     }
-                    // 利用 rscale >= 0 时 IEEE RN 乘法的单调性，在寄存器先归约 |a|, |b|，循环外只乘一次 rscale。
+                    // Use monotonicity of IEEE RN multiplication for rscale >= 0: reduce |a|, |b| in registers and multiply rscale once outside the loop.
                     unsigned col0 = tc * 16u + 2u * i;
                     if (col0 < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(a));
                     if (col0 + 1u < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(b));
@@ -636,7 +636,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
     }
 }
 
-// 直接存储域解码至 FP16 [rows, cols]：SMEM LUT + 模板特化 + 持久 2D 无除法网格 + STG.E.64 向量写回。
+// Direct stored-domain decode to FP16 [rows, cols]: SMEM LUT + template specialization + persistent 2D div-free grid + STG.E.64 vectorized stores.
 template<int NC_STATIC, int FB_STATIC>
 __global__ void decode_f16_stored_t(Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows,
                                     unsigned cols, uint16_t *dst, ptrdiff_t dst_stride_elems, bool fused) {
@@ -760,7 +760,7 @@ ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     return m.release();
 }
 
-// 统一 (NC, FB) 模板分派宏（覆盖主流 nc=32 全部 fine_bits 与 nc=40 全部 fine_bits，其余/变码率走通用路径）。
+// Unified (NC, FB) template dispatch macro covering all nc=32 and nc=40 fine_bits variants, with a generic fallback for others/var-rate.
 #define FTQ_DISPATCH_DECODE_KERNEL(KERNEL, GRID, BLOCK, STREAM, W_TENSOR, ...)                                 \
     do {                                                                                                       \
         if ((W_TENSOR)->rates.p) {                                                                             \
