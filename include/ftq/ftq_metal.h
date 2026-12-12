@@ -54,9 +54,15 @@ FTQ_API ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor
  * commandBufferWithUnretainedReferences) because rotated/fallback paths allocate temporary scratch.
  *   - ftq_metal_encode_gemv_f16: FP16 [cols] -> FP16 [rows] in caller MTLBuffers (validates bounds,
  *     alignment, device match, and overlap including offset 0; handles rotation automatically).
+ *   - ftq_metal_encode_gemv_f32: FP32 [cols] -> FP32 [rows] in caller MTLBuffers (overflow-safe true
+ *     FP32 accumulation without FP16 I/O staging/clamping; handles rotation automatically).
  *   - ftq_metal_encode_dequant_i8: INT8 [out_rows, out_cols] + FP32 scales [out_rows] into MTLBuffers.
  *   - ftq_metal_encode_decode_f16: FP16 [out_rows, out_cols] into MTLBuffer. */
 FTQ_API ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
+                                             void *mtl_cmd_buf,
+                                             void *mtl_buf_x, size_t off_x,
+                                             void *mtl_buf_y, size_t off_y);
+FTQ_API ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
                                              void *mtl_buf_y, size_t off_y);

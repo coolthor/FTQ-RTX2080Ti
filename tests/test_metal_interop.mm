@@ -620,6 +620,54 @@ int ftq_test_metal_interop(void) {
                     MCHECK(std::fabs(f16_to_f32(c_f16[i]) - f16_to_f32(((const uint16_t *)bf16.contents)[i])) <= 2e-3f,
                            "Metal encode_decode_f16 DEFAULT matches CPU across all rotation modes");
 
+                /* Also verify ftq_metal_encode_gemv_f32 across all rotation modes & large dynamic range */
+                std::vector<float> rx(rs.C), cy32(rs.R), my32(rs.R);
+                for (uint32_t c = 0; c < rs.C; ++c) rx[c] = (c % 17u == 0u) ? 70000.0f : (0.4f * std::sin((float)(c * 5 + 3)));
+                MCHECK(ftq_gemv_f32(&tv_r, rx.data(), cy32.data(), nullptr) == FTQ_OK, "cpu gemv_f32 for encode_gemv_f32");
+                MCHECK(ftq_metal_gemv_f32(ctx, mt_r, rx.data(), my32.data()) == FTQ_OK, "metal sync gemv_f32 for encode_gemv_f32");
+                id<MTLBuffer> bx32 = [dev newBufferWithBytes:rx.data() length:rs.C * sizeof(float)
+                                                   options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by32 = [dev newBufferWithLength:rs.R * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_xy = [dev newBufferWithLength:std::max(rs.R, rs.C) * sizeof(float) + 4u
+                                                   options:MTLResourceStorageModeShared];
+                std::memcpy(b_xy.contents, rx.data(), rs.C * sizeof(float));
+
+                id<MTLCommandBuffer> cbuf32 = [q commandBuffer];
+                MCHECK(ftq_metal_encode_gemv_f32(ctx, mt_r, (__bridge void *)cbuf32,
+                                                 (__bridge void *)bx32, 0u, (__bridge void *)by32, 0u) == FTQ_OK,
+                       "encode_gemv_f32 normal");
+                MCHECK(ftq_metal_encode_gemv_f32(ctx, mt_r, (__bridge void *)cbuf32,
+                                                 (__bridge void *)b_xy, 0u, (__bridge void *)b_xy, 0u) == FTQ_OK,
+                       "encode_gemv_f32 overlap");
+                /* Misaligned and out-of-bounds error checks must not taint cbuf32 */
+                MCHECK(ftq_metal_encode_gemv_f32(ctx, mt_r, (__bridge void *)cbuf32,
+                                                 (__bridge void *)b_xy, 2u, (__bridge void *)by32, 0u) == FTQ_E_BAD_ALIGNMENT,
+                       "encode_gemv_f32 rejects unaligned off_x");
+                MCHECK(ftq_metal_encode_gemv_f32(ctx, mt_r, (__bridge void *)cbuf32,
+                                                 (__bridge void *)bx32, 4u, (__bridge void *)by32, 0u) == FTQ_E_BUFFER_TOO_SMALL,
+                       "encode_gemv_f32 rejects oob off_x");
+                [cbuf32 commit];
+                [cbuf32 waitUntilCompleted];
+                MCHECK(cbuf32.status == MTLCommandBufferStatusCompleted, "encode_gemv_f32 cbuf completed");
+                double err32 = 0.0, err_ov = 0.0, norm32 = 0.0;
+                for (uint32_t r = 0; r < rs.R; ++r) {
+                    float gy = ((const float *)by32.contents)[r];
+                    float goy = ((const float *)b_xy.contents)[r];
+                    MCHECK(std::isfinite(gy) && gy == my32[r],
+                           "encode_gemv_f32 bit-exact with ftq_metal_gemv_f32 without FP16 clamping");
+                    MCHECK(std::isfinite(goy) && goy == my32[r],
+                           "encode_gemv_f32 overlap bit-exact with ftq_metal_gemv_f32");
+                    double d1 = (double)gy - cy32[r];
+                    double d2 = (double)goy - cy32[r];
+                    err32 += d1 * d1;
+                    err_ov += d2 * d2;
+                    norm32 += (double)cy32[r] * cy32[r];
+                }
+                MCHECK(std::sqrt(err32 / (norm32 + 1e-30)) < 1e-5,
+                       "encode_gemv_f32 matches CPU gemv_f32 L2 rel_err < 1e-5");
+                MCHECK(std::sqrt(err_ov / (norm32 + 1e-30)) < 1e-5,
+                       "encode_gemv_f32 overlap matches CPU gemv_f32 L2 rel_err < 1e-5");
+
                 ftq_metal_tensor_destroy(mt_r);
             }
         }
@@ -703,6 +751,9 @@ int ftq_test_metal_interop(void) {
             for (uint32_t c = 0; c < UC; c += 2u) UX[c] = -10000.0f;
             id<MTLBuffer> ubx = [dev newBufferWithLength:UC * sizeof(uint16_t) options:MTLResourceStorageModeShared];
             id<MTLBuffer> uby = [dev newBufferWithLength:UR * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ubx32 = [dev newBufferWithLength:(UC + 8u) * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> uby32 = [dev newBufferWithLength:(UR + 8u) * sizeof(float) options:MTLResourceStorageModeShared];
+            std::memcpy((uint8_t *)ubx32.contents + 16u, UX.data(), UC * sizeof(float));
             std::vector<float> UX_f16(UC);
             for (uint32_t c = 0; c < UC; ++c) {
                 uint16_t h = f32_to_f16(UX[c]);
@@ -720,17 +771,26 @@ int ftq_test_metal_interop(void) {
                 MCHECK(ftq_metal_encode_gemv_f16(ctx, mt_u, (__bridge void *)ucmd,
                                                  (__bridge void *)ubx, 0u, (__bridge void *)uby, 0u) == FTQ_OK,
                        "unrot 128x128 fast encode_gemv_f16");
+                MCHECK(ftq_metal_encode_gemv_f32(ctx, mt_u, (__bridge void *)ucmd,
+                                                 (__bridge void *)ubx32, 16u, (__bridge void *)uby32, 0u) == FTQ_OK,
+                       "unrot 128x128 direct zero-scratch encode_gemv_f32");
                 [ucmd commit];
                 [ucmd waitUntilCompleted];
                 MCHECK(ucmd.status == MTLCommandBufferStatusCompleted, "unrot 128x128 cmd completed");
 
-                std::vector<float> cy_u(UR);
+                std::vector<float> cy_u(UR), cy_u32(UR), my_u32(UR);
                 MCHECK(ftq_gemv_f32(&tv_u, UX_f16.data(), cy_u.data(), nullptr) == FTQ_OK, "unrot cpu gemv");
+                MCHECK(ftq_gemv_f32(&tv_u, UX.data(), cy_u32.data(), nullptr) == FTQ_OK, "unrot cpu gemv f32");
+                MCHECK(ftq_metal_gemv_f32(ctx, mt_u, UX.data(), my_u32.data()) == FTQ_OK, "unrot metal gemv f32");
                 for (uint32_t r = 0; r < UR; ++r) {
                     float gy = f16_to_f32(((const uint16_t *)uby.contents)[r]);
+                    float gy32 = ((const float *)uby32.contents)[r];
                     MCHECK(std::isfinite(gy) &&
                            std::fabs(gy - cy_u[r]) <= 5e-3f * (1.0f + std::fabs(cy_u[r])),
                            "unrotated 128x128 fast encode_gemv_f16 nc=32/36/40/44 overflow-safe & matches CPU");
+                    MCHECK(std::isfinite(gy32) && gy32 == my_u32[r] &&
+                           std::fabs(gy32 - cy_u32[r]) <= 1e-4f * (1.0f + std::fabs(cy_u32[r])),
+                           "unrotated 128x128 direct encode_gemv_f32 matches Metal/CPU gemv_f32");
                 }
                 ftq_metal_tensor_destroy(mt_u);
             }

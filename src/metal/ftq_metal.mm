@@ -1054,6 +1054,51 @@ kernel void f16_to_f32_pad(device const half *src [[buffer(0)]], device float *d
     // cfg = {valid_n, padded_n}
     if (gid < cfg.y) dst[gid] = gid < cfg.x ? float(src[gid]) : 0.0f;
 }
+
+// Fused f32 input pad + optional preSign + FWHT128 for GEMV activation vector (batch=1).
+kernel void f32_pad_fwht(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                         device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v, sign = load_fwht128_signs(signs, bx * 128u, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        v[j] = (i < cfg.x) ? src[i] : 0.0f;
+    }
+    v = fwht128_step_f32(v * sign, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) dst[index + 32u * j] = v[j];
+}
+
+kernel void f32_pad(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                    constant uint2 &cfg [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    // cfg = {valid_n, padded_n}
+    if (gid < cfg.y) dst[gid] = gid < cfg.x ? src[gid] : 0.0f;
+}
+
+// Fused postSign FWHT128 + crop for FP32 GEMV output vector (batch=1).
+kernel void fwht128_f32_crop(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                             device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v(src[index], src[index + 32u], src[index + 64u], src[index + 96u]);
+    float4 sign = load_fwht128_signs(signs, bx * 128u, lane);
+    v = fwht128_step_f32(v, lane) * sign;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (i < cfg.x) dst[i] = v[j];
+    }
+}
 )FTQ";
 } // namespace
 
@@ -1129,7 +1174,8 @@ struct ftq_metal_ctx {
     id<MTLCommandQueue> queue;
     id<MTLLibrary> librarySafe, libraryFast;
     NSString *name;
-    Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16;
+    Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16,
+             f32Pad, f32PadFwht, fwht128F32Crop;
     NSMutableDictionary<NSNumber *, NSArray *> *cache;
     std::mutex lock;
     std::shared_ptr<ScratchPool> scratch_pool;
@@ -1445,15 +1491,21 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->f16ToF32Pad = pipeline(c.get(), c->librarySafe, @"f16_to_f32_pad");
         c->f16ToF32PadFwht = pipeline(c.get(), c->librarySafe, @"f16_to_f32_pad_fwht");
         c->fwht128F32ToF16 = pipeline(c.get(), c->librarySafe, @"fwht128_f32_to_f16");
+        c->f32Pad = pipeline(c.get(), c->librarySafe, @"f32_pad");
+        c->f32PadFwht = pipeline(c.get(), c->librarySafe, @"f32_pad_fwht");
+        c->fwht128F32Crop = pipeline(c.get(), c->librarySafe, @"fwht128_f32_crop");
         if (!c->queue || !c->fwht || !c->fwht16 || !c->fwhtColsF32 ||
-            !c->fwhtColsFromTToF16 || !c->f16ToF32Pad || !c->f16ToF32PadFwht || !c->fwht128F32ToF16)
+            !c->fwhtColsFromTToF16 || !c->f16ToF32Pad || !c->f16ToF32PadFwht || !c->fwht128F32ToF16 ||
+            !c->f32Pad || !c->f32PadFwht || !c->fwht128F32Crop)
             return FTQ_E_BACKEND;
         if (c->fwht.threadExecutionWidth != 32 || c->fwht.maxTotalThreadsPerThreadgroup < 256 ||
             c->fwht16.threadExecutionWidth != 32 || c->fwht16.maxTotalThreadsPerThreadgroup < 256 ||
             c->fwhtColsF32.threadExecutionWidth != 32 || c->fwhtColsF32.maxTotalThreadsPerThreadgroup < 128 ||
             c->fwhtColsFromTToF16.threadExecutionWidth != 32 || c->fwhtColsFromTToF16.maxTotalThreadsPerThreadgroup < 128 ||
             c->f16ToF32PadFwht.threadExecutionWidth != 32 || c->f16ToF32PadFwht.maxTotalThreadsPerThreadgroup < 256 ||
-            c->fwht128F32ToF16.threadExecutionWidth != 32 || c->fwht128F32ToF16.maxTotalThreadsPerThreadgroup < 256)
+            c->fwht128F32ToF16.threadExecutionWidth != 32 || c->fwht128F32ToF16.maxTotalThreadsPerThreadgroup < 256 ||
+            c->f32PadFwht.threadExecutionWidth != 32 || c->f32PadFwht.maxTotalThreadsPerThreadgroup < 256 ||
+            c->fwht128F32Crop.threadExecutionWidth != 32 || c->fwht128F32Crop.maxTotalThreadsPerThreadgroup < 256)
             return FTQ_E_UNSUPPORTED;
         *out = c.release();
         return FTQ_OK;
@@ -1849,6 +1901,131 @@ ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w
             if (!e) return FTQ_E_BACKEND;
             uint32_t ocfg[2] = {w->fmt.rows, w->pr};
             [e setComputePipelineState:c->fwht128F32ToF16];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+            [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+            dispatch(e, (w->pr / 128u + 7u) / 8u, 1u, 256u);
+        }
+        return FTQ_OK;
+    }
+}
+
+ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                     void *mtl_cmd_buf,
+                                     void *mtl_buf_x, size_t off_x,
+                                     void *mtl_buf_y, size_t off_y) {
+    if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
+        return FTQ_E_INVALID_ARG;
+    size_t x_bytes = 0, y_bytes = 0;
+    if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(float), &x_bytes) ||
+        !ftq_internal::safe_mul_size((size_t)w->fmt.rows, sizeof(float), &y_bytes))
+        return FTQ_E_BAD_SHAPE;
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLBuffer> bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        id<MTLBuffer> by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        if (cmd.device != c->device || bx.device != c->device || by.device != c->device)
+            return FTQ_E_INVALID_ARG;
+        if ((off_x & 3u) != 0u || (off_y & 3u) != 0u)
+            return FTQ_E_BAD_ALIGNMENT;
+        if (!check_mtl_span(bx, c->device, off_x, x_bytes, 4u) ||
+            !check_mtl_span(by, c->device, off_y, y_bytes, 4u))
+            return FTQ_E_BUFFER_TOO_SMALL;
+        const bool overlap = (bx == by) &&
+                             ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_bytes,
+                                                               (uint64_t)off_y, (uint64_t)y_bytes);
+        const bool aligned_x16 = (off_x & 15u) == 0u;
+        const uint32_t cfg[2] = {w->pc / 16u, w->outSigns ? w->pr : w->fmt.rows};
+
+        // Fast direct path: consume bx directly without extra padding/rotation when 16B aligned and non-overlapping.
+        if (!w->inSigns && !overlap && w->pc == w->fmt.cols && aligned_x16 &&
+            check_mtl_span(bx, c->device, off_x, size_t(w->pc) * sizeof(float), 16u)) {
+            if (!w->outSigns) {
+                Encoder e = [cmd computeCommandEncoder];
+                if (!e) return FTQ_E_BACKEND;
+                [e setComputePipelineState:w->gemv_f32_precise];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:bx offset:off_x atIndex:4];
+                [e setBuffer:by offset:off_y atIndex:5];
+                [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+                [e setBuffer:w->lut32 offset:0 atIndex:7];
+                dispatch(e, w->pr / 16u, 1u, 256u);
+                return FTQ_OK;
+            }
+            Buffer yf = checkout_scratch(c, cmd, size_t(w->pr) * sizeof(float));
+            if (!yf) return FTQ_E_OUT_OF_MEMORY;
+            {
+                Encoder e = [cmd computeCommandEncoder];
+                if (!e) return FTQ_E_BACKEND;
+                [e setComputePipelineState:w->gemv_f32_precise];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:bx offset:off_x atIndex:4];
+                [e setBuffer:yf offset:0 atIndex:5];
+                [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+                [e setBuffer:w->lut32 offset:0 atIndex:7];
+                dispatch(e, w->pr / 16u, 1u, 256u);
+            }
+            {
+                Encoder e = [cmd computeCommandEncoder];
+                if (!e) return FTQ_E_BACKEND;
+                uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+                [e setComputePipelineState:c->fwht128F32Crop];
+                [e setBuffer:yf offset:0 atIndex:0];
+                [e setBuffer:by offset:off_y atIndex:1];
+                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                dispatch(e, (w->pr / 128u + 7u) / 8u, 1u, 256u);
+            }
+            return FTQ_OK;
+        }
+
+        // Stage/rotate x into 16B-aligned scratch when padding, input rotation, or x/y aliasing is present.
+        Buffer xf = checkout_scratch(c, cmd, size_t(w->pc) * sizeof(float));
+        if (!xf) return FTQ_E_OUT_OF_MEMORY;
+        Buffer yf = w->outSigns ? checkout_scratch(c, cmd, size_t(w->pr) * sizeof(float)) : nil;
+        if (w->outSigns && !yf) return FTQ_E_OUT_OF_MEMORY;
+        {
+            Encoder e = [cmd computeCommandEncoder];
+            if (!e) return FTQ_E_BACKEND;
+            uint32_t xcfg[2] = {w->fmt.cols, w->pc};
+            if (w->inSigns) {
+                [e setComputePipelineState:c->f32PadFwht];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:2];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+                dispatch(e, (w->pc / 128u + 7u) / 8u, 1u, 256u);
+            } else {
+                [e setComputePipelineState:c->f32Pad];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:2];
+                dispatch(e, (w->pc + 255u) / 256u, 1u, 256u);
+            }
+        }
+        {
+            Encoder e = [cmd computeCommandEncoder];
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:w->gemv_f32_precise];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:xf offset:0 atIndex:4];
+            [e setBuffer:(w->outSigns ? yf : by) offset:(w->outSigns ? 0 : off_y) atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e setBuffer:w->lut32 offset:0 atIndex:7];
+            dispatch(e, w->pr / 16u, 1u, 256u);
+        }
+        if (w->outSigns) {
+            Encoder e = [cmd computeCommandEncoder];
+            if (!e) return FTQ_E_BACKEND;
+            uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+            [e setComputePipelineState:c->fwht128F32Crop];
             [e setBuffer:yf offset:0 atIndex:0];
             [e setBuffer:by offset:off_y atIndex:1];
             [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
