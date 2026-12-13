@@ -5523,11 +5523,13 @@ id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which) 
     switch (which) {
         case CtxPipe::f32_strided_pad_fwht_batch: return c->f32StridedPadFwhtBatch;
         case CtxPipe::f32_strided_pad_fwht_scale_f16_batch: return c->f32StridedPadFwhtScaleF16Batch;
+        case CtxPipe::f32_strided_pad_scale_f16_batch: return c->f32StridedPadScaleF16Batch;
         case CtxPipe::moe_zero_u32: return c->moeZeroU32;
         case CtxPipe::moe_hist_pairs: return c->moeHistPairs;
         case CtxPipe::moe_scan_emit_tiles: return c->moeScanEmitTiles;
         case CtxPipe::moe_scatter_pairs: return c->moeScatterPairs;
         case CtxPipe::moe_prep_sorted_f16: return c->moePrepSortedF16;
+        case CtxPipe::moe_prep_sorted_f16_norot: return c->moePrepSortedF16Norot;
         case CtxPipe::moe_zero_missing_f32: return c->moeZeroMissingF32;
     }
     return nil;

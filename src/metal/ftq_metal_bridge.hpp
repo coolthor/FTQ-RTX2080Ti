@@ -38,11 +38,13 @@ struct MoeTableView {
 enum class CtxPipe : uint32_t {
     f32_strided_pad_fwht_batch = 0,
     f32_strided_pad_fwht_scale_f16_batch,
+    f32_strided_pad_scale_f16_batch,
     moe_zero_u32,
     moe_hist_pairs,
     moe_scan_emit_tiles,
     moe_scatter_pairs,
     moe_prep_sorted_f16,
+    moe_prep_sorted_f16_norot,
     moe_zero_missing_f32,
 };
 

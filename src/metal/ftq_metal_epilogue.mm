@@ -1807,7 +1807,9 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
                 return FTQ_E_BAD_SHAPE;
             Buffer x_f16 = br::checkout_scratch(ctx, cmd, xb_bytes);
             Buffer x_scales = br::checkout_scratch(ctx, cmd, xs_bytes);
-            Pipeline prep = br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_f16_batch);
+            const bool prep_norot = !wa.in_signs && wa.pc <= 4096u;
+            Pipeline prep = prep_norot ? br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_scale_f16_batch) : nil;
+            if (!prep) prep = br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_f16_batch);
             if (!x_f16 || !x_scales) return FTQ_E_OUT_OF_MEMORY;
             if (!prep) return FTQ_E_BACKEND;
             bool owned = true, conc = false;
@@ -2222,7 +2224,9 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             Pipeline p_hist = br::ctx_pipeline(ctx, br::CtxPipe::moe_hist_pairs);
             Pipeline p_scan = br::ctx_pipeline(ctx, br::CtxPipe::moe_scan_emit_tiles);
             Pipeline p_scatter = br::ctx_pipeline(ctx, br::CtxPipe::moe_scatter_pairs);
-            Pipeline p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16);
+            const bool prep_norot = !ta.has_rot_in && ta.pc_max <= 4096u;
+            Pipeline p_prep = prep_norot ? br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16_norot) : nil;
+            if (!p_prep) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16);
             Pipeline p_zero_missing = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_missing_f32);
             if (!p_zero || !p_hist || !p_scan || !p_scatter || !p_prep || !p_zero_missing) return FTQ_E_BACKEND;
 
