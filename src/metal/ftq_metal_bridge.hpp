@@ -46,6 +46,9 @@ enum class CtxPipe : uint32_t {
     moe_prep_sorted_f16,
     moe_prep_sorted_f16_norot,
     moe_zero_missing_f32,
+    /* Single-TG fused zero + hist + scan_emit + scatter (same buffers/totals as the 4-kernel path). Valid when
+     * n_slots <= 256; dispatch 1 TG of 256..1024 threads (multiple of 32, 1024 measured best). */
+    moe_route_map_tiles,
 };
 
 enum class ShaderPart : uint32_t { common = 0, main, tensor };
