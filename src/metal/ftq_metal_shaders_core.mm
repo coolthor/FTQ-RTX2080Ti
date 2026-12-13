@@ -1,0 +1,1540 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+// FTQ Apple Metal backend shader sources, part 1: the common MSL prelude (argument mirrors, function constants,
+// ring trellis state helpers) and the core library (dense GEMV, stored / rotated decode, i8 dequant, FWHT).
+// The shaders are embedded so clients need no bundle resources. ftq_metal_context.mm compiles
+// kShaderCommon + "\n" + kShaderCore + kShaderGemmMoe; kShaderCore and kShaderGemmMoe are one contiguous
+// MSL source split across two translation units, so keep them byte-adjacent (no separator).
+#include "ftq_metal_internal.hpp"
+
+namespace ftq_metal_internal {
+
+const char kShaderCommon[] = R"FTQ(
+#include <metal_stdlib>
+using namespace metal;
+constant ushort static_nc [[function_constant(0)]];
+constant ushort static_fine_bits [[function_constant(1)]];
+constant bool variable_rate [[function_constant(2)]];
+struct TileRowRate { ulong word_offset; float fine_delta; ushort nc, fine_bits; };
+struct I8RowParam { float dst_scale; float rscale; float inv; uint is_grid; };
+struct MetalMoeSlot {
+    ulong payload_off_words;
+    ulong scales_off_elems;
+    ulong row_rates_off_elems;
+    ulong lut_off_elems;
+    ulong lut_half2_off_elems;
+    ulong signs_in_off_bytes;
+    ulong signs_out_off_bytes;
+    uint  pr;
+    uint  pc;
+    uint  flags;
+    uint  lut_shift;
+    uint  lut_mask;
+    ushort nc;
+    ushort fine_bits;
+    uchar is_var;
+    uchar valid;
+    ushort pad0;
+    uint  pad1;
+};
+struct MetalMoeTile {
+    uint slot;
+    uint pos_start;
+    uint m_len;
+    uint pad;
+};
+struct MetalMoeArgs {
+    uint  n_pairs;
+    uint  top_k;
+    uint  n_x_slots;
+    uint  n_slots;
+    uint  n_logical_experts;
+    uint  valid_rows;
+    uint  valid_cols;
+    uint  flags;
+    ulong ids_slot_s;
+    ulong ids_tok_s;
+    ulong x_slot_s;
+    ulong x_tok_s;
+    ulong y_slot_s;
+    ulong y_tok_s;
+    uint  x_is_rot_buf;
+    uint  y_is_rot_buf;
+    uint  pc_max;
+    uint  pr_max;
+    uint  max_m_tiles;
+    uint  pad2;
+};
+constant uint lut_shift [[function_constant(3)]];
+constant uint lut_mask [[function_constant(4)]];
+constant uint tiles_per_row [[function_constant(5)]];
+
+
+inline uint state32(uint curr, uint prev, uint p) {
+    uint shift = 28 - 4*p;
+    return ushort(p < 3 ? (prev << (4 + 4*p)) | (curr >> shift) : curr >> shift);
+}
+
+inline uint ring_state(device const uint *tile, uint r, uint p, uint nc) {
+    uint last = (((8*r+p+1)*nc) >> 3) - 1;
+    uint wi = last >> 5, shift = 31 - (last & 31);
+    uint v = tile[wi] >> shift;
+    if (shift > 16) v |= tile[wi ? wi-1 : nc/2-1] << (32-shift);
+    return ushort(v);
+}
+
+// Row r owns ring bits [r*nc, (r+1)*nc) of a 16*nc-bit tile ring. Since ((8r+p+1)*nc)>>3 == r*nc + (((p+1)*nc)>>3),
+// all 8 states of a row live in one (16 + nc)-bit window starting at bit r*nc - 16, at lane-independent offsets.
+struct RingRowPlan {
+    uchar w0_idx, w1_idx, w2_idx, shift;
+};
+
+inline RingRowPlan make_ring_row_plan(uint r, uint nc) {
+    RingRowPlan p{};
+    uint words = nc >> 1;
+    uint ring_bits = 16u * nc;
+    uint start = r * nc + ring_bits - 16u;
+    if (start >= ring_bits) start -= ring_bits;
+    uint w0 = start >> 5;
+    uint w1 = w0 + 1u; if (w1 >= words) w1 -= words;
+    uint w2 = w1 + 1u; if (w2 >= words) w2 -= words;
+    p.w0_idx = uchar(w0);
+    p.w1_idx = uchar(w1);
+    p.w2_idx = uchar(w2);
+    p.shift = uchar(start & 31u);
+    return p;
+}
+
+// Extract window bits [s, s + 16) counted from the MSB of hi:lo (s <= 48).
+inline uint window_extract16(uint hi, uint lo, uint s) {
+    if (s <= 16u) return (hi >> (16u - s)) & 0xFFFFu;
+    if (s >= 32u) return (lo >> (48u - s)) & 0xFFFFu;
+    return ((hi << (s - 16u)) | (lo >> (48u - s))) & 0xFFFFu;
+}
+
+inline void ring_window_states(uint w0, uint w1, uint w2, uint b, uint nc, thread uint st[8]) {
+    // Shift-safe funnel: (w >> 1) >> (31 - b) is 0 when b == 0.
+    uint hi = (w0 << b) | ((w1 >> 1u) >> (31u - b));
+    uint lo = (w1 << b) | ((w2 >> 1u) >> (31u - b));
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) st[p] = window_extract16(hi, lo, ((p + 1u) * nc) >> 3);
+}
+
+inline void load_tile_row_states_planned(device const uint *tile, uint r, uint half_base, uint prev_lane, uint nc,
+                                         thread const RingRowPlan &rp, thread uint st[8]) {
+    if (nc == 32u) {
+        uint curr = tile[r];
+        uint prev = simd_shuffle(curr, prev_lane);
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) st[p] = state32(curr, prev, p);
+    } else if (nc < 32u) {
+        uint words = nc >> 1;
+        uint my_w0 = (r < words) ? tile[r] : 0u;
+        uint w0 = simd_shuffle(my_w0, half_base | uint(rp.w0_idx));
+        uint w1 = simd_shuffle(my_w0, half_base | uint(rp.w1_idx));
+        uint w2 = simd_shuffle(my_w0, half_base | uint(rp.w2_idx));
+        ring_window_states(w0, w1, w2, rp.shift, nc, st);
+    } else if (nc <= 48u) {
+        ring_window_states(tile[rp.w0_idx], tile[rp.w1_idx], tile[rp.w2_idx], rp.shift, nc, st);
+    } else {
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) st[p] = ring_state(tile, r, p, nc);
+    }
+}
+
+inline void decode_tile_to_half_sm(device const uint *tile, uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, float delta,
+                                   thread const RingRowPlan &rp, threadgroup const uint *lut_tg,
+                                   uint lshift, uint lmask, threadgroup uint *w_tg_u32) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    device const uint *plane = tile + nc / 2u;
+    if (fb & 4u) {
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+    }
+    if (fb & 2u) {
+        f2_w = plane[r];
+        plane += 16;
+    }
+    if (fb & 1u) {
+        f1_m = ((device const ushort *)plane)[r];
+    }
+    float bias = float((1u << fb) - 1u) * 0.5f;
+    uint outw[8];
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        uint v_packed = lut_tg[(h >> lshift) & lmask] ^ (h & 0x80008000u);
+        if (fb) {
+            float2 v = float2(as_type<half2>(v_packed));
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w, w >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w = f2_w >> (4u * p);
+                u |= (uint2(w, w >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w = f1_m >> (2u * p);
+                u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
+            }
+            v += (float2(u) - bias) * float2(delta);
+            outw[p] = as_type<uint>(half2(v));
+        } else {
+            outw[p] = v_packed;
+        }
+    }
+    // Two 16 B stores per lane (w_tg_u32 is 16 B aligned) instead of eight 4 B stores at a 64 B row stride.
+    threadgroup uint4 *w4 = (threadgroup uint4 *)w_tg_u32;
+    w4[0] = uint4(outw[0], outw[1], outw[2], outw[3]);
+    w4[1] = uint4(outw[4], outw[5], outw[6], outw[7]);
+}
+)FTQ";
+
+const char kShaderCore[] = R"FTQ(
+#include <metal_simdgroup_matrix>
+
+inline void load_tile_row_states(device const uint *tile, uint r, uint prev_lane, uint nc, thread uint st[8]) {
+    if (nc == 32u) {
+        uint curr = tile[r];
+        uint prev = simd_shuffle(curr, prev_lane);
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) st[p] = state32(curr, prev, p);
+    } else if (nc <= 48u) {
+        RingRowPlan rp = make_ring_row_plan(r, nc);
+        load_tile_row_states_planned(tile, r, prev_lane & 16u, prev_lane, nc, rp, st);
+    } else {
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) st[p] = ring_state(tile, r, p, nc);
+    }
+}
+
+// Extract two adjacent centered fine codes from each plane, low-order planes first.
+inline float2 unpack_centered_fine_code_pair(device const uint *a, uint r, uint p, uint fb) {
+    uint2 u(0);
+    if (fb & 4) {
+        uint v = a[16*(p/4)+r] >> (8*(p%4));
+        u = uint2(v, v >> 4) & 15u;
+        a += 32;
+    }
+    if (fb & 2) {
+        uint v = a[r] >> (4*p);
+        u |= (uint2(v, v >> 2) & 3u) << (fb & 4);
+        a += 16;
+    }
+    if (fb & 1) {
+        uint v = ((device const ushort *)a)[r] >> (2*p);
+        u |= (uint2(v, v >> 1) & 1u) << (fb & 6);
+    }
+    return float2(u) - float((1u << fb)-1)*0.5f;
+}
+
+inline void decode_row_pairs_from_words(device const float2 *lut, thread const uint st[8],
+                                        device const uint *plane, uint r, uint fb, float delta,
+                                        thread float2 pairs[8]) {
+    #pragma clang fp contract(off)
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb & 4u) {
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+    }
+    if (fb & 2u) {
+        f2_w = plane[r];
+        plane += 16;
+    }
+    if (fb & 1u) {
+        f1_m = ((device const ushort *)plane)[r];
+    }
+    float bias = float((1u << fb) - 1u) * 0.5f;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        uint2 signs = uint2(h << 16, h) & 0x80000000u;
+        float2 v = as_type<float2>(as_type<uint2>(lut[(h >> lut_shift) & lut_mask]) ^ signs);
+        if (fb) {
+            uint2 u(0);
+            if (fb & 4u) {
+                uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w, w >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w = f2_w >> (4u * p);
+                u |= (uint2(w, w >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w = f1_m >> (2u * p);
+                u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
+            }
+            v += (float2(u) - bias) * float2(delta);
+        }
+        pairs[p] = v;
+    }
+}
+
+inline float2 decode_pair(device const float2 *lut, uint state, device const uint *plane,
+                          uint r, uint p, uint fb, float delta) {
+    #pragma clang fp contract(off)
+    uint h = state * 0x61C88647u;
+    uint2 signs = uint2(h << 16, h) & 0x80000000u;
+    float2 v = as_type<float2>(as_type<uint2>(lut[(h >> lut_shift) & lut_mask]) ^ signs);
+    return fb ? v + unpack_centered_fine_code_pair(plane,r,p,fb) * float2(delta) : v;
+}
+
+inline float2 decode_pair_tg(threadgroup const float2 *lut, uint state, device const uint *plane,
+                             uint r, uint p, uint fb, float delta) {
+    #pragma clang fp contract(off)
+    uint h = state * 0x61C88647u;
+    uint2 signs = uint2(h << 16, h) & 0x80000000u;
+    float2 v = as_type<float2>(as_type<uint2>(lut[(h >> lut_shift) & lut_mask]) ^ signs);
+    return fb ? v + unpack_centered_fine_code_pair(plane,r,p,fb) * float2(delta) : v;
+}
+
+inline float2 fine_1b_f2(uint m, half4 xv0, half4 xv1, half4 xv2, half4 xv3,
+                         threadgroup const half4 *f1_tg4) {
+    float4 acc = fma(float4(f1_tg4[m & 15u]), float4(xv0), float4(0.0f));
+    acc = fma(float4(f1_tg4[(m >> 4) & 15u]), float4(xv1), acc);
+    acc = fma(float4(f1_tg4[(m >> 8) & 15u]), float4(xv2), acc);
+    acc = fma(float4(f1_tg4[(m >> 12) & 15u]), float4(xv3), acc);
+    return acc.xy + acc.zw;
+}
+
+inline float2 fine_2b_f2(uint w, thread const half2 xh[8], threadgroup const half2 *f2_tg) {
+    float2 acc = float2(0.0f);
+    for (uint p = 0; p < 8u; p++) {
+        acc = fma(float2(f2_tg[(w >> (4u * p)) & 15u]), float2(xh[p]), acc);
+    }
+    return acc;
+}
+
+inline float2 fine_4b_f2(uint lo, uint hi, thread const half2 xh[8]) {
+    float2 acc = float2(0.0f);
+    for (uint p = 0; p < 4u; ++p) {
+        uint b = lo >> (8u * p);
+        acc = fma(float2(uint2(b, b >> 4u) & 15u) - 7.5f, float2(xh[p]), acc);
+    }
+    for (uint p = 0; p < 4u; ++p) {
+        uint b = hi >> (8u * p);
+        acc = fma(float2(uint2(b, b >> 4u) & 15u) - 7.5f, float2(xh[4u + p]), acc);
+    }
+    return acc;
+}
+
+// Each half SIMD-group owns one tile, with one lane per row.
+// Accumulates in FP32 to prevent pre-scale half overflow on high-magnitude inputs.
+template<typename X, typename Y>
+inline void fast_gemv(device const uint *payload, device const TileRowRate *tile_row_rates, device const uint4 *lut_buf,
+                      device const float *stored_row_scales, device const X *x, device Y *y,
+                      uint group, uint sg, uint lane, threadgroup uint4 *table, threadgroup half4 *f1_tg4,
+                      threadgroup half2 *f2_tg, threadgroup float partial[16][16]) {
+    uint tid = 32*sg + lane, r = lane & 15;
+    uint fb = static_fine_bits, nc = static_nc;
+    uint stride_words = nc/2 + 8*fb;
+    device const uint *base = payload + ulong(group)*tiles_per_row*stride_words;
+    if (tid <= lut_mask/4) table[tid] = lut_buf[tid];
+    if ((fb & 1) && tid < 16)
+        f1_tg4[tid] = half4(uint4(tid, tid>>1, tid>>2, tid>>3) & 1u) - 0.5h;
+    if ((fb & 2) && tid < 16)
+        f2_tg[tid] = half2(uint2(tid, tid>>2) & 3u) - 1.5h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uint *lut2 = (threadgroup const uint *)table;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r-1) & 15);
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    float coarse = 0, lo = 0, hi = 0;
+    for (uint k = 2*sg + lane/16; k < tiles_per_row; k += 32) {
+        device const uint *tile = base + ulong(k)*stride_words;
+        device const uint *plane = tile + nc/2;
+        uint st[8];
+        load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+        device const X *xp = x + 4*k;
+        half4 a = half4(xp[0]), b = half4(xp[1]), c = half4(xp[2]), d = half4(xp[3]);
+        half2 xh[8] = {a.xy,a.zw,b.xy,b.zw,c.xy,c.zw,d.xy,d.zw};
+        float2 hc(0);
+        #pragma unroll
+        for (uint p = 0; p < 8; ++p) {
+            uint h = st[p] * 0x61C88647u;
+            uint v = lut2[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+            hc = fma(float2(as_type<half2>(v)), float2(xh[p]), hc);
+        }
+        coarse += hc.x + hc.y;
+        if (fb & 4) {
+            float2 v = fine_4b_f2(plane[r], plane[16+r], xh);
+            lo += v.x + v.y;
+            plane += 32;
+        }
+        if (fb & 2) {
+            float2 v = fine_2b_f2(plane[r], xh, f2_tg);
+            if (fb == 6) hi += v.x + v.y;
+            else lo += v.x + v.y;
+            plane += 16;
+        }
+        if (fb & 1) {
+            uint m = ((device const ushort *)plane)[r];
+            float2 v = fine_1b_f2(m,a,b,c,d,f1_tg4);
+            if (fb == 1) lo += v.x + v.y;
+            else hi += v.x + v.y;
+        }
+    }
+    float total = coarse;
+    if (fb) total += tile_row_rates[group].fine_delta * (lo + (fb == 3 ? 4.f : 16.f)*hi);
+    total += simd_shuffle_xor(total, 16);
+    if (lane < 16) partial[sg][r] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 16) {
+        float sum = 0;
+        for (uint i = 0; i < 16; ++i) sum += partial[i][r];
+        y[16*group+r] = Y(sum*stored_row_scales[16*group+r]);
+    }
+}
+
+kernel void gemv_f32_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                          device const uint4 *lut_buf [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                          device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 table[256];
+    threadgroup half4 f1_tg4[16];
+    threadgroup half2 f2_tg[16];
+    threadgroup float partial[16][16];
+    fast_gemv(payload, tile_row_rates, lut_buf, stored_row_scales, x, y, group, sg, lane, table, f1_tg4, f2_tg, partial);
+}
+
+kernel void gemv_f16_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                          device const uint4 *lut_buf [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                          device const half4 *x [[buffer(4)]], device half *y [[buffer(5)]],
+                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 table[256];
+    threadgroup half4 f1_tg4[16];
+    threadgroup half2 f2_tg[16];
+    threadgroup float partial[16][16];
+    fast_gemv(payload, tile_row_rates, lut_buf, stored_row_scales, x, y, group, sg, lane, table, f1_tg4, f2_tg, partial);
+}
+
+inline void decode_row_pairs_from_words_dyn_tg(threadgroup const float2 *lut,
+                                                   uint shift, uint mask,
+                                                   thread const uint st[8],
+                                                   device const uint *plane, uint r, uint fb, float delta,
+                                                   thread float2 pairs[8]) {
+    #pragma clang fp contract(off)
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb & 4u) {
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+    }
+    if (fb & 2u) {
+        f2_w = plane[r];
+        plane += 16;
+    }
+    if (fb & 1u) {
+        f1_m = ((device const ushort *)plane)[r];
+    }
+    float bias = float((1u << fb) - 1u) * 0.5f;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        uint2 signs = uint2(h << 16, h) & 0x80000000u;
+        float2 v = as_type<float2>(as_type<uint2>(lut[(h >> shift) & mask]) ^ signs);
+        if (fb) {
+            uint2 u(0);
+            if (fb & 4u) {
+                uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w, w >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w = f2_w >> (4u * p);
+                u |= (uint2(w, w >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w = f1_m >> (2u * p);
+                u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
+            }
+            v += (float2(u) - bias) * float2(delta);
+        }
+        pairs[p] = v;
+    }
+}
+
+inline void decode_row_pairs_from_words_tg(threadgroup const float2 *lut, thread const uint st[8],
+                                           device const uint *plane, uint r, uint fb, float delta,
+                                           thread float2 pairs[8]) {
+    decode_row_pairs_from_words_dyn_tg(lut, lut_shift, lut_mask, st, plane, r, fb, delta, pairs);
+}
+
+template<typename X, typename Y>
+inline void precise_gemv(device const uint *payload, device const TileRowRate *tile_row_rates,
+                         device const float *stored_row_scales, device const X *x, device Y *y,
+                         uint2 cfg, device const float2 *lut32,
+                         uint group, uint sg, uint lane,
+                         threadgroup float2 *lut_tg, threadgroup float partial[8][16]) {
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 256u) lut_tg[i] = lut32[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint r = lane & 15u;
+    TileRowRate row = tile_row_rates[group];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    float total = 0.0f;
+    for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 16u) {
+        device const uint *tile = payload + row.word_offset + ulong(k) * stride_words;
+        uint st[8];
+        load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+        float2 pairs[8];
+        decode_row_pairs_from_words_tg(lut_tg, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+        device const X *xp = x + 4u * k;
+        float4 a = float4(xp[0]), b = float4(xp[1]), c = float4(xp[2]), d = float4(xp[3]);
+        total += dot(a.xy, pairs[0]) + dot(a.zw, pairs[1]) + dot(b.xy, pairs[2]) + dot(b.zw, pairs[3])
+               + dot(c.xy, pairs[4]) + dot(c.zw, pairs[5]) + dot(d.xy, pairs[6]) + dot(d.zw, pairs[7]);
+    }
+    total += simd_shuffle_xor(total, 16);
+    if (lane < 16u) partial[sg][r] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u) {
+        uint outRow = 16u * group + r;
+        if (outRow < cfg.y) {
+            float sum = 0.0f;
+            for (uint i = 0; i < 8u; ++i) sum += partial[i][r];
+            y[outRow] = Y(sum * stored_row_scales[outRow]);
+        }
+    }
+}
+
+kernel void gemv_f32_precise(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                             device const float *stored_row_scales [[buffer(3)]],
+                             device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                             constant uint2 &cfg [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
+                             uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 lut_tg[1024];
+    threadgroup float partial[8][16];
+    precise_gemv(payload, tile_row_rates, stored_row_scales, x, y, cfg, lut32, group, sg, lane, lut_tg, partial);
+}
+
+kernel void gemv_f32_precise_f32_to_f16(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                        device const float *stored_row_scales [[buffer(3)]],
+                                        device const float4 *x [[buffer(4)]], device half *y [[buffer(5)]],
+                                        constant uint2 &cfg [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
+                                        uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 lut_tg[1024];
+    threadgroup float partial[8][16];
+    precise_gemv(payload, tile_row_rates, stored_row_scales, x, y, cfg, lut32, group, sg, lane, lut_tg, partial);
+}
+
+kernel void gemv_f32_precise_f16_to_f32(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                        device const float *stored_row_scales [[buffer(3)]],
+                                        device const half4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                                        constant uint2 &cfg [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
+                                        uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 lut_tg[1024];
+    threadgroup float partial[8][16];
+    precise_gemv(payload, tile_row_rates, stored_row_scales, x, y, cfg, lut32, group, sg, lane, lut_tg, partial);
+}
+
+kernel void gemv_f32_precise_f16_io(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                    device const float *stored_row_scales [[buffer(3)]],
+                                    device const half4 *x [[buffer(4)]], device half *y [[buffer(5)]],
+                                    constant uint2 &cfg [[buffer(6)]], device const float2 *lut32 [[buffer(7)]],
+                                    uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 lut_tg[1024];
+    threadgroup float partial[8][16];
+    precise_gemv(payload, tile_row_rates, stored_row_scales, x, y, cfg, lut32, group, sg, lane, lut_tg, partial);
+}
+
+// M=1 GEMV row accumulators. Within a tile row, fine_delta and the code bias are constant, so
+//   sum_k (coarse + fine_delta * (u - bias)) * x == sum_k coarse * x + fine_delta * sum_k (u * x - bias * x).
+// Compile-time fb == 1 / fb == 3 use this factored form: the tile's coarse dot and raw fine-code dots carry no
+// per-pair bias subtract, fine_delta multiply or multi-plane shift/OR assembly; the bias is folded once per tile
+// (bounded cancellation, FP32 error stays ~1e-7) and fine_delta once per K chain in gemv_row_acc_finish. 1-bit
+// planes accumulate the signed dot sum (2 * u1 - 1) * x, which needs no x sum. Other rates keep the fused per-pair
+// FMA, which measured faster on M5 Ultra (factored fb 2 / 4 / 6 were 0.5-3% slower: no ALU win, more live state).
+struct GemvRowAcc {
+    float c;   // coarse dot (plus the fused fine term on non-factored rates)
+    float f;   // factored centered fine-code dot (fine_delta not applied)
+};
+
+inline GemvRowAcc gemv_row_acc_zero() {
+    GemvRowAcc a;
+    a.c = 0.0f;
+    a.f = 0.0f;
+    return a;
+}
+
+inline bool gemv_fine_factored(uint fb, bool fb_static) {
+    return fb_static && (fb == 1u || fb == 3u);
+}
+
+inline float gemv_row_acc_finish(thread const GemvRowAcc &a, uint fb, bool fb_static, float fine_delta) {
+    return gemv_fine_factored(fb, fb_static) ? fma(fine_delta, a.f, a.c) : a.c;
+}
+
+inline float2 signed_bit_pair(uint m, float2 xp) {
+    return select(-xp, xp, bool2((m & 1u) != 0u, (m & 2u) != 0u));
+}
+
+// Accumulates one 16-col tile of row r into a (xv = the tile's 16 x values). fb_static marks a compile-time fine
+// rate (variable-rate rows use the fused generic path).
+template <typename LutPtr>
+inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
+                                  uint r, uint half_base, uint prev_lane,
+                                  uint nc, uint fb, bool fb_static, float fine_delta,
+                                  thread const RingRowPlan &rp,
+                                  uint lshift, uint lmask,
+                                  thread const float4 *xv, thread GemvRowAcc &a) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb) {
+        device const uint *plane = tile + (nc >> 1);
+        if (fb & 4u) {
+            f4_lo = plane[r];
+            f4_hi = plane[16u + r];
+            plane += 32;
+        }
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
+    bool factored = gemv_fine_factored(fb, fb_static);
+    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
+    // hf: fb == 3 2-bit plane dot; hs: 1-bit plane signed dot.
+    float2 hc(0.0f), hf(0.0f), hs(0.0f);
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        float2 w = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
+        float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+        if (factored && fb == 1u) {
+            hs += signed_bit_pair(f1_m >> (2u * p), xp);
+        } else if (fb && !factored) {
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(b, b >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w2 = f2_w >> (4u * p);
+                u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint m = f1_m >> (2u * p);
+                u |= (uint2(m, m >> 1u) & 1u) << (fb & 6u);
+            }
+            w = fma(float2(u) - bias, fine_delta, w);
+        }
+        hc = fma(w, xp, hc);
+    }
+    a.c += hc.x + hc.y;
+    if (factored) {
+        if (fb == 1u) {
+            a.f = fma(0.5f, hs.x + hs.y, a.f);
+        } else {
+            // fb == 3 measured faster with its plane dots in a second pass (fb == 1 inside the coarse pass).
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                uint w2 = f2_w >> (4u * p);
+                hf = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf);
+                hs += signed_bit_pair(f1_m >> (2u * p), xp);
+            }
+            float4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]);
+            float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            a.f += fma(-1.5f, xs, hf.x + hf.y) + 2.0f * (hs.x + hs.y);
+        }
+    }
+}
+
+template <typename LutPtr, typename XPtr>
+inline void eval_tile_row_xptr_acc(device const uint *tile, LutPtr lut2,
+                                   uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, bool fb_static, float fine_delta,
+                                   thread const RingRowPlan &rp,
+                                   uint lshift, uint lmask,
+                                   XPtr xp, thread GemvRowAcc &a) {
+    float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
+}
+
+template <typename LutPtr>
+inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
+                                   uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, bool fb_static, float fine_delta,
+                                   thread const RingRowPlan &rp,
+                                   uint lshift, uint lmask,
+                                   device const float *x_src, uint c0, uint x_limit, thread GemvRowAcc &a) {
+    float4 xv[4];
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint base = c0 + 4u * j;
+        xv[j] = float4((base + 0u < x_limit) ? x_src[base + 0u] : 0.0f,
+                       (base + 1u < x_limit) ? x_src[base + 1u] : 0.0f,
+                       (base + 2u < x_limit) ? x_src[base + 2u] : 0.0f,
+                       (base + 3u < x_limit) ? x_src[base + 3u] : 0.0f);
+    }
+    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
+}
+
+// Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K (host sizes NSG so each half-SG walks a short
+// K chain, hiding DRAM latency), 4 KB half2 LUT, factored coarse + fine accumulation (GemvRowAcc).
+template <typename LutPtr>
+inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
+                              device const float *stored_row_scales, device const float4 *x, device float *y,
+                              constant uint2 &cfg, threadgroup float (*partial)[16],
+                              uint group, uint sg, uint lane, uint nsg) {
+    uint r = lane & 15u;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    uint total_nr = (cfg.y + 15u) / 16u;
+    if (group >= total_nr) return;
+
+    TileRowRate row = tile_row_rates[group];
+    uint nc = variable_rate ? row.nc : static_nc;
+    uint fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc / 2u + 8u * fb;
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+
+    GemvRowAcc ra = gemv_row_acc_zero();
+    for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 2u * nsg) {
+        device const uint *tile = payload + row.word_offset + ulong(k) * stride_words;
+        eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
+                               rp, lut_shift, lut_mask, x + 4u * k, ra);
+    }
+    float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
+    acc += simd_shuffle_xor(acc, 16u);
+    if (lane < 16u) partial[sg][r] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u) {
+        uint outRow = 16u * group + r;
+        if (outRow < cfg.y) {
+            float sum = 0.0f;
+            for (uint i = 0u; i < nsg; ++i) sum += partial[i][r];
+            y[outRow] = sum * stored_row_scales[outRow];
+        }
+    }
+}
+
+kernel void gemv_f32_opt(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                         device const uint4 *lut_half2 [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                         device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                         constant uint2 &cfg [[buffer(6)]],
+                         uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup uint4 table[256];
+    threadgroup float partial[16][16];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask / 4u; i += 32u * nsg) table[i] = lut_half2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    gemv_f32_opt_body(payload, tile_row_rates, (threadgroup const uint *)table, stored_row_scales, x, y, cfg, partial,
+                      group, sg, lane, nsg);
+}
+
+// Same GEMV reading the half2 LUT through the constant address space (no 4 KB threadgroup copy or startup barrier).
+// Host selects it for static-rate tensors with fine_bits <= 1, where it measured faster on M5 Ultra; with more fine
+// bits the threadgroup LUT stays faster.
+kernel void gemv_f32_opt_const_lut(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                   constant uint *lut_half2 [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                   device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                                   constant uint2 &cfg [[buffer(6)]],
+                                   uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[16][16];
+    gemv_f32_opt_body(payload, tile_row_rates, lut_half2, stored_row_scales, x, y, cfg, partial, group, sg, lane, nsg);
+}
+
+// Coalesced stored-domain decode: 128 threads/TG process 16 rows x 128 cols (8 tiles).
+kernel void decode_f32_stored(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device float *out [[buffer(4)]], constant uint &tiles [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 tg_lut[1024];
+    threadgroup float tg[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    if (tc < tiles) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        uint st[8];
+        load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+        float2 pairs[8];
+        decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+        uint outRow = group.y * 16u + r;
+        float rs = stored_row_scales[outRow];
+        uint cbase = 16u * t;
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) {
+            tg[r][cbase + 2u * p]      = pairs[p].x * rs;
+            tg[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pc = tiles * 16u;
+    uint col = group.x * 128u + tid;
+    if (col < pc) {
+        ulong base_col = ulong(group.y * 16u) * pc + col;
+        for (uint rr = 0; rr < 16u; ++rr) {
+            out[base_col + ulong(rr) * pc] = tg[rr][tid];
+        }
+    }
+}
+
+inline float4 fwht128_step_f32(float4 v, uint lane) {
+    float4 av = abs(v);
+    float bmax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+    bool extreme = (bmax > 1e34f);
+    if (extreme) v *= 0.00390625f;
+    for (ushort h = 1; h < 32; h <<= 1) {
+        float4 other = simd_shuffle_xor(v, h);
+        v = (lane & h) ? other - v : v + other;
+    }
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.xy + v.zw, v.xy - v.zw);
+    return v * (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
+}
+
+inline float4 load_fwht128_signs(device const uchar *signs, uint block_base, uint lane) {
+    float4 sign(1.0f);
+    uint index = block_base + lane;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
+    }
+    return sign;
+}
+
+// Fused FWHT128_in + F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs; each chunk rotates NSG 128-col blocks into X_sm
+// (one block per SG) and then all half-SGs consume the chunk's NSG*8 tiles.
+kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                device const uint4 *lut_half2 [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                device const float *x [[buffer(4)]], device const uchar *in_signs [[buffer(5)]],
+                                device float *y [[buffer(6)]], constant uint4 &cfg [[buffer(7)]],
+                                threadgroup float4 *x_sm4 [[threadgroup(0)]],
+                                uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    // cfg = {k_tiles, out_rows_lim, valid_cols, pc}; x_sm4 holds NSG rotated 128-col blocks (host-sized).
+    uint total_nr = (cfg.y + 15u) / 16u;
+    if (group >= total_nr) return;
+
+    threadgroup uint4 table[256];
+    threadgroup float partial[16][16];
+    threadgroup float *x_sm = (threadgroup float *)x_sm4;
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask / 4u; i += 32u * nsg) table[i] = lut_half2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uint *lut2 = (threadgroup const uint *)table;
+
+    uint r = lane & 15u;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    TileRowRate row = tile_row_rates[group];
+    uint nc = variable_rate ? row.nc : static_nc;
+    uint fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc / 2u + 8u * fb;
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+
+    device const uint *tile_base = payload + row.word_offset;
+    GemvRowAcc ra = gemv_row_acc_zero();
+    for (uint b0 = 0u, n_blocks = cfg.w >> 7; b0 < n_blocks; b0 += nsg) {
+        uint bx = b0 + sg;
+        if (bx < n_blocks) {
+            uint blk_off = bx * 128u;
+            uint index = blk_off + lane;
+            float4 v;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint i = index + 32u * j;
+                v[j] = (i < cfg.z) ? x[i] : 0.0f;
+            }
+            v = fwht128_step_f32(v * load_fwht128_signs(in_signs, blk_off, lane), lane);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                x_sm[sg * 128u + lane + 32u * j] = v[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_base = b0 * 8u;
+        uint k_end = min(k_base + 8u * nsg, cfg.x);
+        for (uint k = k_base + 2u * sg + (lane >> 4); k < k_end; k += 2u * nsg) {
+            device const uint *tile = tile_base + ulong(k) * stride_words;
+            eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
+                                   rp, lut_shift, lut_mask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u), ra);
+        }
+        if (b0 + nsg < n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
+    acc += simd_shuffle_xor(acc, 16u);
+    if (lane < 16u) partial[sg][r] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u) {
+        uint outRow = 16u * group + r;
+        if (outRow < cfg.y) {
+            float sum = 0.0f;
+            for (uint i = 0u; i < nsg; ++i) sum += partial[i][r];
+            y[outRow] = sum * stored_row_scales[outRow];
+        }
+    }
+}
+
+// Fused decode + inSigns row-FWHT outputting FP16 [out_rows, out_cols].
+kernel void decode_f16_rot_in(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device const uchar *in_signs [[buffer(4)]], device half *out [[buffer(5)]],
+                              constant uint4 &cfg [[buffer(6)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    // cfg = {tiles, out_rows, out_cols, dst_stride_elems}
+    threadgroup float2 tg_lut[1024];
+    threadgroup float tg[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+    uint st[8];
+    load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+    float2 pairs[8];
+    decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+    float rs = stored_row_scales[group.y * 16u + r];
+    uint cbase = 16u * t;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        tg[r][cbase + 2u * p]      = pairs[p].x * rs;
+        tg[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint blk_col = group.x * 128u;
+    float4 sign = load_fwht128_signs(in_signs, blk_col, lane);
+    #pragma unroll
+    for (uint k = 0; k < 4u; ++k) {
+        uint rr = 4u * sg + k;
+        uint outRow = group.y * 16u + rr;
+        if (outRow < cfg.y) {
+            float4 v(tg[rr][lane], tg[rr][lane + 32u], tg[rr][lane + 64u], tg[rr][lane + 96u]);
+            v = fwht128_step_f32(v, lane) * sign;
+            ulong row_base = ulong(outRow) * cfg.w;
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                uint col = blk_col + lane + 32u * j;
+                if (col < cfg.z) out[row_base + col] = half(v[j]);
+            }
+        }
+    }
+}
+
+// Fused decode + inSigns row-FWHT outputting transposed [pc, pr] FP32 for contiguous column-FWHT.
+kernel void decode_f32_rot_in_T(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                device const uchar *in_signs [[buffer(4)]], device float *out_T [[buffer(5)]],
+                                constant uint2 &dims [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    // dims = {tiles, pr}
+    threadgroup float2 tg_lut[1024];
+    threadgroup float tg[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+    uint st[8];
+    load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+    float2 pairs[8];
+    decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+    float rs = stored_row_scales[group.y * 16u + r];
+    uint cbase = 16u * t;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        tg[r][cbase + 2u * p]      = pairs[p].x * rs;
+        tg[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint blk_col = group.x * 128u;
+    float4 sign = load_fwht128_signs(in_signs, blk_col, lane);
+    #pragma unroll
+    for (uint k = 0; k < 4u; ++k) {
+        uint rr = 4u * sg + k;
+        float4 v(tg[rr][lane], tg[rr][lane + 32u], tg[rr][lane + 64u], tg[rr][lane + 96u]);
+        v = fwht128_step_f32(v, lane) * sign;
+        tg[rr][lane] = v.x; tg[rr][lane + 32u] = v.y; tg[rr][lane + 64u] = v.z; tg[rr][lane + 96u] = v.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pr = dims.y, row_base = group.y * 16u;
+    uint c_local = tid >> 2, r4 = (tid & 3u) * 4u;
+    #pragma unroll
+    for (uint pass = 0; pass < 4u; ++pass) {
+        uint c = pass * 32u + c_local;
+        uint col = blk_col + c;
+        ((device float4 *)(out_T + ulong(col) * pr + row_base + r4))[0] =
+            float4(tg[r4][c], tg[r4 + 1u][c], tg[r4 + 2u][c], tg[r4 + 3u][c]);
+    }
+}
+
+// Coalesced stored-domain decode outputting transposed [pc, pr] FP32 for contiguous column-FWHT.
+kernel void decode_f32_stored_T(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                device float *out_T [[buffer(4)]], constant uint2 &dims [[buffer(5)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    // dims = {tiles, pr}
+    threadgroup float2 tg_lut[1024];
+    threadgroup float tg[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    if (tc < dims.x) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        uint st[8];
+        load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+        float2 pairs[8];
+        decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+        float rs = stored_row_scales[group.y * 16u + r];
+        uint cbase = 16u * t;
+        #pragma unroll
+        for (uint p = 0; p < 8u; ++p) {
+            tg[r][cbase + 2u * p]      = pairs[p].x * rs;
+            tg[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pc = dims.x * 16u, pr = dims.y;
+    uint blk_col = group.x * 128u, row_base = group.y * 16u;
+    uint c_local = tid >> 2, r4 = (tid & 3u) * 4u;
+    #pragma unroll
+    for (uint pass = 0; pass < 4u; ++pass) {
+        uint c = pass * 32u + c_local;
+        uint col = blk_col + c;
+        if (col < pc) {
+            ((device float4 *)(out_T + ulong(col) * pr + row_base + r4))[0] =
+                float4(tg[r4][c], tg[r4 + 1u][c], tg[r4 + 2u][c], tg[r4 + 3u][c]);
+        }
+    }
+}
+
+// Contiguous-load FWHT128 over transposed [pc, pr] scratch -> fused coalesced FP16 output [out_rows, out_cols].
+kernel void fwht128_batch_cols_from_T_to_f16(device const float *data_T [[buffer(0)]], device const uchar *out_signs [[buffer(1)]],
+                                             device half *out [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
+                                             constant uint &pr [[buffer(4)]],
+                                             uint2 group [[threadgroup_position_in_grid]],
+                                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {pc, out_rows, out_cols, dst_stride_elems}
+    threadgroup half tg_h[128][34];
+    uint row_base = group.x * 128u, col_base = group.y * 32u;
+    float4 sign = load_fwht128_signs(out_signs, row_base, lane);
+    for (uint k = 0; k < 8u; ++k) {
+        uint c = 8u * sg + k;
+        if (col_base + c < cfg.x) {
+            device const float *src_c = data_T + ulong(col_base + c) * pr + row_base;
+            float4 v(src_c[lane], src_c[lane + 32u], src_c[lane + 64u], src_c[lane + 96u]);
+            v = fwht128_step_f32(v, lane) * sign;
+            tg_h[lane][c]        = half(v.x);
+            tg_h[lane + 32u][c]  = half(v.y);
+            tg_h[lane + 64u][c]  = half(v.z);
+            tg_h[lane + 96u][c]  = half(v.w);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = col_base + lane;
+    if (col < cfg.z) {
+        uint max_r = (cfg.y > row_base) ? min(128u, cfg.y - row_base) : 0u;
+        for (uint r = sg; r < max_r; r += 4u)
+            out[ulong(row_base + r) * cfg.w + col] = tg_h[r][lane];
+    }
+}
+
+// Fused decode + inSigns row-FWHT outputting full [pr, pc] FP32 for subsequent outSigns column-FWHT or CPU memcpy.
+kernel void decode_f32_rot_in(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device const uchar *in_signs [[buffer(4)]], device float *out [[buffer(5)]],
+                              constant uint &tiles [[buffer(6)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 tg_lut[1024];
+    threadgroup float tg[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+    uint st[8];
+    load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+    float2 pairs[8];
+    decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+    float rs = stored_row_scales[group.y * 16u + r];
+    uint cbase = 16u * t;
+    #pragma unroll
+    for (uint p = 0; p < 8u; ++p) {
+        tg[r][cbase + 2u * p]      = pairs[p].x * rs;
+        tg[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint pc = tiles * 16u;
+    uint blk_col = group.x * 128u;
+    float4 sign = load_fwht128_signs(in_signs, blk_col, lane);
+    #pragma unroll
+    for (uint k = 0; k < 4u; ++k) {
+        uint rr = 4u * sg + k;
+        uint outRow = group.y * 16u + rr;
+        float4 v(tg[rr][lane], tg[rr][lane + 32u], tg[rr][lane + 64u], tg[rr][lane + 96u]);
+        v = fwht128_step_f32(v, lane) * sign;
+        ulong row_base = ulong(outRow) * pc + blk_col + lane;
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) out[row_base + 32u * j] = v[j];
+    }
+}
+
+// Coalesced column-wise FWHT128 over 128 rows x 32 contiguous columns per TG -> out [pr, pc] float.
+kernel void fwht128_cols_f32(device float *data [[buffer(0)]], device const uchar *out_signs [[buffer(1)]],
+                             constant uint &pc [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tg[32][129];
+    uint row_base = group.x * 128u, col_base = group.y * 32u;
+    if (col_base + lane < pc) {
+        for (uint r = sg; r < 128u; r += 4u)
+            tg[lane][r] = data[ulong(row_base + r) * pc + col_base + lane];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 sign = load_fwht128_signs(out_signs, row_base, lane);
+    for (uint k = 0; k < 8u; ++k) {
+        uint c = 8u * sg + k;
+        if (col_base + c < pc) {
+            float4 v(tg[c][lane], tg[c][lane + 32u], tg[c][lane + 64u], tg[c][lane + 96u]);
+            v = fwht128_step_f32(v, lane) * sign;
+            tg[c][lane] = v.x; tg[c][lane + 32u] = v.y; tg[c][lane + 64u] = v.z; tg[c][lane + 96u] = v.w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (col_base + lane < pc) {
+        for (uint r = sg; r < 128u; r += 4u)
+            data[ulong(row_base + r) * pc + col_base + lane] = tg[lane][r];
+    }
+}
+
+// group.x selects a block along the transformed dimension (or batch/blocks with 8 simdgroups/TG).
+// cfg = {step, lineStride, preSign_and_hasSigns_flags (bit0: preSign, bit1: hasSigns), lines}, blocks_per_line.
+kernel void fwht128_f32(device float *data [[buffer(0)]], device const uchar *signs [[buffer(1)]],
+                        constant uint4 &cfg [[buffer(2)]], constant uint &blocks_per_line [[buffer(3)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint bx, by;
+    if (cfg.w == 1u) {
+        bx = group.x * 8u + sg; by = 0u;
+        if (bx >= blocks_per_line) return;
+    } else {
+        bx = group.x; by = group.y * 8u + sg;
+        if (by >= cfg.w) return;
+    }
+    uint index = bx * 128u + lane;
+    device float *a = data + ulong(by) * cfg.y + ulong(index) * cfg.x;
+    bool pre_sign = (cfg.z & 1u) != 0u, has_signs = (cfg.z & 2u) != 0u;
+    float4 v, sign = float4(1.0f);
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (has_signs) sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
+        v[j] = a[ulong(j) * 32u * cfg.x];
+    }
+    if (has_signs && pre_sign) v *= sign;
+    v = fwht128_step_f32(v, lane);
+    if (has_signs && !pre_sign) v *= sign;
+    for (uint j = 0; j < 4u; ++j) a[ulong(j) * 32u * cfg.x] = v[j];
+}
+
+kernel void fwht128_f16(device half *data [[buffer(0)]], device const uchar *signs [[buffer(1)]],
+                        constant uint4 &cfg [[buffer(2)]], constant uint &blocks_per_line [[buffer(3)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint bx, by;
+    if (cfg.w == 1u) {
+        bx = group.x * 8u + sg; by = 0u;
+        if (bx >= blocks_per_line) return;
+    } else {
+        bx = group.x; by = group.y * 8u + sg;
+        if (by >= cfg.w) return;
+    }
+    uint index = bx * 128u + lane;
+    device half *a = data + ulong(by) * cfg.y + ulong(index) * cfg.x;
+    bool pre_sign = (cfg.z & 1u) != 0u, has_signs = (cfg.z & 2u) != 0u;
+    float4 v, sign = float4(1.0f);
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (has_signs) sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
+        v[j] = float(a[ulong(j) * 32u * cfg.x]);
+    }
+    if (has_signs && pre_sign) v *= sign;
+    v = fwht128_step_f32(v, lane);
+    if (has_signs && !pre_sign) v *= sign;
+    for (uint j = 0; j < 4u; ++j) a[ulong(j) * 32u * cfg.x] = half(v[j]);
+}
+
+// Fused f16 input pad + preSign + FWHT128 for GEMV activation vector (batch=1).
+kernel void f16_to_f32_pad_fwht(device const half *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                                device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v, sign = load_fwht128_signs(signs, bx * 128u, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        v[j] = (i < cfg.x) ? float(src[i]) : 0.0f;
+    }
+    v = fwht128_step_f32(v * sign, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) dst[index + 32u * j] = v[j];
+}
+
+// Fused postSign FWHT128 + crop + f32->f16 conversion for GEMV output vector (batch=1).
+kernel void fwht128_f32_to_f16(device const float *src [[buffer(0)]], device half *dst [[buffer(1)]],
+                               device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v(src[index], src[index + 32u], src[index + 64u], src[index + 96u]);
+    float4 sign = load_fwht128_signs(signs, bx * 128u, lane);
+    v = fwht128_step_f32(v, lane) * sign;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (i < cfg.x) dst[i] = half(v[j]);
+    }
+}
+
+// Precompute per-row INT8 quantization params (run once per tensor per decode mode) so runtime dequant_i8 is 1-pass.
+kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                     device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                                     device const uchar *tile_row_i8_grid_eligible [[buffer(4)]],
+                                     device I8RowParam *out_params [[buffer(5)]],
+                                     constant uint4 &cfg [[buffer(6)]], constant uint2 &flags [[buffer(7)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {tiles, out_rows, out_cols, pad}; flags = {i8_grid_mode, may_have_overflow}
+    threadgroup float2 tg_lut[1024];
+    threadgroup float mx_tg[16][16];
+    threadgroup uint ovf_tg[16][16];
+    uint tid = 32u * sg + lane, r = lane & 15u;
+    uint outRow = group * 16u + r;
+    bool eligible = (flags.x != 0u) && (flags.x == 1u || tile_row_i8_grid_eligible[group] != 0u);
+    if (eligible && flags.y == 0u) {
+        if (sg == 0u && lane < 16u && outRow < cfg.y) {
+            float rs = stored_row_scales[outRow];
+            out_params[outRow] = I8RowParam{rs * 0.015625f, rs, 64.0f, 1u};
+        }
+        return;
+    }
+    for (uint i = tid; i <= lut_mask; i += 256u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint half_sg = 2u * sg + (lane >> 4), prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+    uint valid_tiles = (cfg.z + 15u) / 16u;
+    float rs = (outRow < cfg.y) ? stored_row_scales[outRow] : 0.0f;
+    float mx = 0.0f;
+    uint ovf = 0u;
+    for (uint tc = half_sg; tc < valid_tiles; tc += 16u) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        uint st[8];
+        load_tile_row_states(tile, r, prev_lane, nc, st);
+        if (outRow < cfg.y) {
+            float2 pairs[8];
+            decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+            uint col_base = tc * 16u;
+            #pragma unroll
+            for (uint p = 0; p < 8u; ++p) {
+                uint col0 = col_base + 2u * p;
+                if (col0 < cfg.z) {
+                    if (eligible) {
+                        float qx = rint(pairs[p].x * 64.0f);
+                        if (qx < -127.0f || qx > 127.0f) ovf = 1u;
+                    }
+                    mx = max(mx, abs(pairs[p].x * rs));
+                }
+                if (col0 + 1u < cfg.z) {
+                    if (eligible) {
+                        float qy = rint(pairs[p].y * 64.0f);
+                        if (qy < -127.0f || qy > 127.0f) ovf = 1u;
+                    }
+                    mx = max(mx, abs(pairs[p].y * rs));
+                }
+            }
+        }
+    }
+    mx_tg[half_sg][r] = mx;
+    ovf_tg[half_sg][r] = ovf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u && outRow < cfg.y) {
+        float m = 0.0f;
+        uint o = 0u;
+        for (uint i = 0; i < 16u; ++i) {
+            m = max(m, mx_tg[i][r]);
+            o |= ovf_tg[i][r];
+        }
+        if (eligible && o == 0u) {
+            out_params[outRow] = I8RowParam{rs * 0.015625f, rs, 64.0f, 1u};
+        } else {
+            float sc = m / 127.0f, inv = sc > 0.0f ? 127.0f / m : 0.0f;
+            out_params[outRow] = I8RowParam{sc, rs, inv, 0u};
+        }
+    }
+}
+
+// Single-pass coalesced INT8 dequant using precomputed per-row params (zero temp buffers, writes q8 + dst_row_scales).
+kernel void decode_i8_with_params(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                  device const float2 *lut [[buffer(2)]], device const I8RowParam *params [[buffer(3)]],
+                                  device char *out_q [[buffer(4)]], device float *dst_row_scales [[buffer(5)]],
+                                  constant uint4 &cfg [[buffer(6)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    // cfg = {tiles, out_rows, out_cols, dst_stride_bytes}
+    threadgroup float2 tg_lut[1024];
+    threadgroup char tg_q[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    if (tc < cfg.x) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        uint st[8];
+        load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+        uint outRow = group.y * 16u + r;
+        if (outRow < cfg.y) {
+            float2 pairs[8];
+            decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+            I8RowParam prm = params[outRow];
+            if (group.x == 0u && t == 0u) dst_row_scales[outRow] = prm.dst_scale;
+            uint cbase = 16u * t;
+            #pragma unroll
+            for (uint p = 0; p < 8u; ++p) {
+                float qx = prm.is_grid ? rint(pairs[p].x * 64.0f) : rint((pairs[p].x * prm.rscale) * prm.inv);
+                float qy = prm.is_grid ? rint(pairs[p].y * 64.0f) : rint((pairs[p].y * prm.rscale) * prm.inv);
+                tg_q[r][cbase + 2u * p]      = char(clamp(qx, -127.0f, 127.0f));
+                tg_q[r][cbase + 2u * p + 1u] = char(clamp(qy, -127.0f, 127.0f));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = group.x * 128u + tid;
+    if (col < cfg.z) {
+        uint max_r = (cfg.y > group.y * 16u) ? min(16u, cfg.y - group.y * 16u) : 0u;
+        ulong base_col = ulong(group.y * 16u) * cfg.w + col;
+        for (uint rr = 0; rr < max_r; ++rr) {
+            out_q[base_col + ulong(rr) * cfg.w] = tg_q[rr][tid];
+        }
+    }
+}
+
+// Coalesced single-pass stored-domain decode directly to FP16 [out_rows, out_cols] (8 tiles = 128 cols x 16 rows per TG).
+kernel void decode_f16_stored(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
+                              device const float2 *lut [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
+                              device half *out [[buffer(4)]], constant uint4 &cfg [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    // cfg = {tiles, out_rows, out_cols, dst_stride_elems}
+    threadgroup float2 tg_lut[1024];
+    threadgroup half tg_h[16][132];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask; i += 128u) tg_lut[i] = lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group.y];
+    uint nc = variable_rate ? row.nc : static_nc, fb = variable_rate ? row.fine_bits : static_fine_bits;
+    uint stride_words = nc/2 + 8*fb;
+    uint t = 2u * sg + (lane >> 4), r = lane & 15u;
+    uint tc = group.x * 8u + t;
+    if (tc < cfg.x) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        uint st[8];
+        load_tile_row_states(tile, r, (lane & 16u) | ((r - 1u) & 15u), nc, st);
+        uint outRow = group.y * 16u + r;
+        if (outRow < cfg.y) {
+            float2 pairs[8];
+            decode_row_pairs_from_words_tg(tg_lut, st, tile + nc/2, r, fb, row.fine_delta, pairs);
+            float rs = stored_row_scales[outRow];
+            uint cbase = 16u * t;
+            #pragma unroll
+            for (uint p = 0; p < 8u; ++p) {
+                tg_h[r][cbase + 2u * p]      = half(pairs[p].x * rs);
+                tg_h[r][cbase + 2u * p + 1u] = half(pairs[p].y * rs);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = group.x * 128u + tid;
+    if (col < cfg.z) {
+        uint max_r = (cfg.y > group.y * 16u) ? min(16u, cfg.y - group.y * 16u) : 0u;
+        ulong base_col = ulong(group.y * 16u) * cfg.w + col;
+        for (uint rr = 0; rr < max_r; ++rr) {
+            out[base_col + ulong(rr) * cfg.w] = tg_h[rr][tid];
+        }
+    }
+}
+
+kernel void f16_to_f32_pad(device const half *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                           constant uint2 &cfg [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    // cfg = {valid_n, padded_n}
+    if (gid < cfg.y) dst[gid] = gid < cfg.x ? float(src[gid]) : 0.0f;
+}
+
+// Fused f32 input pad + optional preSign + FWHT128 for GEMV activation vector (batch=1).
+kernel void f32_pad_fwht(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                         device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v, sign = load_fwht128_signs(signs, bx * 128u, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        v[j] = (i < cfg.x) ? src[i] : 0.0f;
+    }
+    v = fwht128_step_f32(v * sign, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) dst[index + 32u * j] = v[j];
+}
+
+kernel void f32_pad(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                    constant uint2 &cfg [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    // cfg = {valid_n, padded_n}
+    if (gid < cfg.y) dst[gid] = gid < cfg.x ? src[gid] : 0.0f;
+}
+
+// Fused postSign FWHT128 + crop for FP32 GEMV output vector (batch=1).
+kernel void fwht128_f32_crop(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                             device const uchar *signs [[buffer(2)]], constant uint2 &cfg [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_n, padded_n}
+    uint bx = group * 8u + sg;
+    if (bx >= (cfg.y >> 7)) return;
+    uint index = bx * 128u + lane;
+    float4 v(src[index], src[index + 32u], src[index + 64u], src[index + 96u]);
+    float4 sign = load_fwht128_signs(signs, bx * 128u, lane);
+    v = fwht128_step_f32(v, lane) * sign;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (i < cfg.x) dst[i] = v[j];
+    }
+}
+
+// Batched strided input pad + preSign + FWHT128 for GEMM_F32 (batch >= 2).
+kernel void f32_strided_pad_fwht_batch(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                                       device const uchar *signs [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
+                                       constant ulong &ld_src [[buffer(4)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_cols, pc, batch, pad}
+    uint bx = group.x;
+    uint b  = group.y * 8u + sg;
+    if (bx >= (cfg.y >> 7) || b >= cfg.z) return;
+    uint blk_off = bx * 128u;
+    uint index = blk_off + lane;
+    device const float *srow = src + ulong(b) * ld_src;
+    device float *drow = dst + ulong(b) * cfg.y;
+    float4 v, sign = load_fwht128_signs(signs, blk_off, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        v[j] = (i < cfg.x) ? srow[i] : 0.0f;
+    }
+    v = fwht128_step_f32(v * sign, lane);
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) drow[index + 32u * j] = v[j];
+}
+
+// Batched postSign FWHT128 + crop to strided FP32 output for GEMM_F32.
+kernel void fwht128_batch_f32_crop_strided(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                                           device const uchar *signs [[buffer(2)]], constant uint4 &cfg [[buffer(3)]],
+                                           constant ulong &ld_dst [[buffer(4)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {valid_rows, pr, batch, pad}
+    uint bx = group.x;
+    uint b  = group.y * 8u + sg;
+    if (bx >= (cfg.y >> 7) || b >= cfg.z) return;
+    uint blk_off = bx * 128u;
+    uint index = blk_off + lane;
+    device const float *srow = src + ulong(b) * cfg.y;
+    device float *drow = dst + ulong(b) * ld_dst;
+    float4 v(srow[index], srow[index + 32u], srow[index + 64u], srow[index + 96u]);
+    float4 sign = load_fwht128_signs(signs, blk_off, lane);
+    v = fwht128_step_f32(v, lane) * sign;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        if (i < cfg.x) drow[i] = v[j];
+    }
+}
+
+// 2D strided FP32 copy helper for overlapping src/dst in GEMM_F32.
+kernel void f32_copy_2d(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                        constant uint2 &dims [[buffer(2)]], constant ulong2 &strides [[buffer(3)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    // dims = {cols, rows}, strides = {ld_src, ld_dst}
+    if (gid.x < dims.x && gid.y < dims.y) {
+        dst[ulong(gid.y) * strides.y + gid.x] = src[ulong(gid.y) * strides.x + gid.x];
+    }
+}
+)FTQ";
+
+} // namespace ftq_metal_internal

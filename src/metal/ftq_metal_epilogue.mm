@@ -12,7 +12,7 @@
 
 #include "ftq/ftq_metal.h"
 #include "ftq_internal.hpp"
-#include "ftq_metal_bridge.hpp"
+#include "ftq_metal_internal.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -119,7 +119,7 @@ struct EpApplyArgs {
 };
 static_assert(sizeof(EpApplyArgs) == 112, "EpApplyArgs layout");
 
-/* Mirrors MetalMoeArgs in ftq_metal.mm / shader_common (consumed by the shared routing kernels). */
+/* Mirrors MetalMoeArgs in ftq_metal_internal.hpp / kShaderCommon (consumed by the shared routing kernels). */
 struct MoeArgsMirror {
     uint32_t n_pairs;
     uint32_t top_k;

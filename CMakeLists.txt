@@ -168,9 +168,19 @@ else()
 endif()
 
 # Optional Apple Metal Backend
-if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/ftq_metal.mm")
+set(FTQ_METAL_SOURCES
+    src/metal/ftq_metal_shaders_core.mm
+    src/metal/ftq_metal_shaders_gemm.mm
+    src/metal/ftq_metal_context.mm
+    src/metal/ftq_metal_gemm.mm
+    src/metal/ftq_metal_decode.mm
+    src/metal/ftq_metal_moe_table.mm
+    src/metal/ftq_metal_moe_gemm.mm
+    src/metal/ftq_metal_epilogue.mm
+)
+if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/ftq_metal_context.mm")
     enable_language(OBJCXX)
-    add_library(ftq_metal SHARED src/metal/ftq_metal.mm src/metal/ftq_metal_epilogue.mm)
+    add_library(ftq_metal SHARED ${FTQ_METAL_SOURCES})
     set_target_properties(ftq_metal PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION 1

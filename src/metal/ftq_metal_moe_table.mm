@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+// MoE tables over zero-copy expert blobs, and the uniform-rate MoE pipeline cache (function-constant
+// specialized decode GEMV / grouped MMA / grouped tensor kernels).
+#include "ftq_metal_internal.hpp"
+
+using namespace ftq_metal_internal;
+
+namespace {
+ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries,
+                          Pipeline *out_gemv, Pipeline *out_gemv_norot, Pipeline *out_mma, Pipeline *out_tensor) {
+    std::lock_guard<std::mutex> guard(c->lock);
+    uint32_t shift = lutEntries == 1024u ? 21u : 22u, mask = lutEntries - 1u;
+    bool var = false;
+    uint32_t tiles = 0u;
+    NSNumber *key = @((uint64_t(lutEntries) << 12) | (uint64_t(nc) << 4) | fb);
+    NSArray *pipelines = c->moeCache[key];
+    if (!pipelines) {
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        [v setConstantValue:&nc type:MTLDataTypeUShort atIndex:0];
+        [v setConstantValue:&fb type:MTLDataTypeUShort atIndex:1];
+        [v setConstantValue:&var type:MTLDataTypeBool atIndex:2];
+        [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
+        [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
+        [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
+        Pipeline moe_gemv_uniform = pipeline(c, c->librarySafe, @"moe_gemv_f32_uniform", v);
+        Pipeline moe_gemv_uniform_norot = pipeline(c, c->librarySafe, @"moe_gemv_f32_uniform_norot", v);
+        Pipeline moe_mma_uniform  = pipeline(c, c->libraryFast, @"moe_grouped_f16_mma_uniform", v);
+        Pipeline moe_tensor_uniform = (c->hasTensor && c->libraryTensor)
+                                          ? pipeline(c, c->libraryTensor, @"moe_grouped_f16_tensor_uniform", v)
+                                          : nil;
+        if (moe_tensor_uniform && (moe_tensor_uniform.threadExecutionWidth != 32 || moe_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
+            moe_tensor_uniform = nil;
+        if (!moe_gemv_uniform || !moe_gemv_uniform_norot || !moe_mma_uniform) return FTQ_E_BACKEND;
+        if (moe_gemv_uniform.threadExecutionWidth != 32 || moe_gemv_uniform.maxTotalThreadsPerThreadgroup < 128 ||
+            moe_gemv_uniform_norot.threadExecutionWidth != 32 || moe_gemv_uniform_norot.maxTotalThreadsPerThreadgroup < 128 ||
+            moe_mma_uniform.threadExecutionWidth != 32 || moe_mma_uniform.maxTotalThreadsPerThreadgroup < 128)
+            return FTQ_E_UNSUPPORTED;
+        pipelines = @[ moe_gemv_uniform, moe_mma_uniform, (moe_tensor_uniform ? (id)moe_tensor_uniform : (id)[NSNull null]),
+                       moe_gemv_uniform_norot ];
+        c->moeCache[key] = pipelines;
+    }
+    *out_gemv = pipelines[0];
+    *out_mma  = pipelines[1];
+    *out_tensor = (pipelines[2] != [NSNull null]) ? pipelines[2] : nil;
+    *out_gemv_norot = pipelines[3];
+    return FTQ_OK;
+}
+} // namespace
+
+ftq_status ftq_metal_moe_table_from_blob_buffer(
+    ftq_metal_ctx *c, uint32_t n_slots, const uint8_t *host_headers64,
+    void *mtl_buf, size_t base_byte_offset, uint64_t blob_stride_bytes,
+    ftq_metal_moe_table **out_table) {
+    if (!out_table) return FTQ_E_INVALID_ARG;
+    *out_table = nullptr;
+    if (!c || n_slots == 0u || !host_headers64 || !mtl_buf) return FTQ_E_INVALID_ARG;
+    if ((base_byte_offset & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (blob_stride_bytes != 0ull) {
+        if (blob_stride_bytes < 64ull) return FTQ_E_INVALID_ARG;
+        if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buf;
+        if (buf.device != c->device) return FTQ_E_INVALID_ARG;
+        if (buf.storageMode != MTLStorageModeShared) return FTQ_E_UNSUPPORTED;
+        const uint8_t *base_ptr = static_cast<const uint8_t *>(buf.contents);
+        if (!base_ptr) return FTQ_E_UNSUPPORTED;
+        if (base_byte_offset > buf.length) return FTQ_E_BUFFER_TOO_SMALL;
+
+        std::unique_ptr<ftq_metal_moe_table> tbl(new (std::nothrow) ftq_metal_moe_table{});
+        if (!tbl) return FTQ_E_OUT_OF_MEMORY;
+        tbl->owner = c;
+        tbl->max_slots = n_slots;
+        tbl->blob_buf = buf;
+
+        std::vector<MetalMoeSlot> h_slots(n_slots);
+        std::vector<TileRowRate> h_rates;
+        std::vector<float> h_scales;
+        std::vector<float> h_luts;
+        std::vector<uint32_t> h_luts_h2;
+        struct BuiltinLutKey {
+            uint8_t kind;
+            uint16_t id;
+            uint16_t version;
+            uint64_t off_elems;
+        };
+        std::vector<BuiltinLutKey> builtin_luts;
+        uint64_t running_off = 0ull;
+        bool uniform_rate = true;
+        uint16_t u_nc = 0u, u_fb = 0u;
+        uint32_t u_lut_entries = 0u;
+
+        for (uint32_t e = 0u; e < n_slots; ++e) {
+            ftq_blob_layout lay{};
+            ftq_status st = ftq_internal::parse_blob_header_bounded(
+                host_headers64 + size_t(e) * 64u, blob_stride_bytes, &lay);
+            if (st != FTQ_OK) return st;
+
+            uint64_t rel_off = 0ull;
+            if (blob_stride_bytes > 0ull) {
+                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_E_BAD_SHAPE;
+                rel_off = uint64_t(e) * blob_stride_bytes;
+            } else {
+                rel_off = running_off;
+                if (lay.blob_bytes > UINT64_MAX - running_off) return FTQ_E_BAD_SHAPE;
+                running_off += lay.blob_bytes;
+            }
+            if (rel_off > UINT64_MAX - base_byte_offset) return FTQ_E_BUFFER_TOO_SMALL;
+            const uint64_t end_base = base_byte_offset + rel_off;
+            if (end_base > buf.length || lay.blob_bytes > buf.length - end_base) {
+                return FTQ_E_BUFFER_TOO_SMALL;
+            }
+            const size_t blob_off = size_t(base_byte_offset + rel_off);
+            if ((blob_off & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+
+            const uint8_t *bp = base_ptr + blob_off;
+            ftq_section_spans sp{};
+            sp.payload = bp + lay.payload_offset;
+            sp.payload_bytes = lay.payload_bytes;
+            sp.scales = bp + lay.scales_offset;
+            sp.scales_bytes = lay.scales_bytes;
+            if (lay.lut_bytes) { sp.lut = bp + lay.lut_offset; sp.lut_bytes = lay.lut_bytes; }
+            if (lay.signs_in_bytes) { sp.signs_in = bp + lay.signs_in_offset; sp.signs_in_bytes = lay.signs_in_bytes; }
+            if (lay.signs_out_bytes) { sp.signs_out = bp + lay.signs_out_offset; sp.signs_out_bytes = lay.signs_out_bytes; }
+            if (lay.row_meta_bytes) { sp.row_meta = bp + lay.row_meta_offset; sp.row_meta_bytes = lay.row_meta_bytes; }
+            ftq_tensor tv{};
+            st = ftq_tensor_from_sections(&lay.fmt, &sp, &tv);
+            if (st != FTQ_OK) return st;
+
+            if (e == 0u) {
+                tbl->rows = tv.fmt.rows;
+                tbl->cols = tv.fmt.cols;
+            } else if (tv.fmt.rows != tbl->rows || tv.fmt.cols != tbl->cols) {
+                return FTQ_E_BAD_SHAPE;
+            }
+            const uint32_t pr = ftq_internal::padded_rows_for(tv.fmt);
+            const uint32_t pc = ftq_internal::padded_cols_for(tv.fmt);
+            if (pr < tv.fmt.rows || pc < tv.fmt.cols) return FTQ_E_BAD_SHAPE;
+            tbl->pr_max = std::max(tbl->pr_max, pr);
+            tbl->pc_max = std::max(tbl->pc_max, pc);
+            if (tv.fmt.flags & FTQ_F_ROT_IN_128) tbl->has_rot_in = true;
+            if (tv.fmt.flags & FTQ_F_ROT_OUT_128) tbl->has_rot_out = true;
+
+            const size_t scales_off_elems = h_scales.size();
+            h_scales.resize(scales_off_elems + size_t(pr));
+            for (uint32_t r = 0u; r < pr; ++r) {
+                float sv = ftq_internal::load_row_scale(&tv, r);
+                if (!std::isfinite(sv) || sv < 0.0f) return FTQ_E_CORRUPT;
+                h_scales[scales_off_elems + r] = sv;
+            }
+
+            const bool var = (tv.fmt.flags & FTQ_F_VAR_RATE) != 0u;
+            const size_t row_rates_off_elems = h_rates.size();
+            const uint32_t nr = pr / 16u;
+            h_rates.resize(row_rates_off_elems + size_t(nr));
+            ftq_rate_spec spec{};
+            if (!var) ftq_rate_info(tv.fmt.rate_q3, &spec);
+            uint64_t packed_payload = 0ull;
+            for (uint32_t i = 0u; i < nr; ++i) {
+                ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
+                float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
+                if (!std::isfinite(delta) || delta < 0.0f) return FTQ_E_CORRUPT;
+                float eff_delta = delta > 0.0f ? delta : spec.default_delta;
+                h_rates[row_rates_off_elems + i] = {packed_payload / 4ull, eff_delta, spec.nc, spec.fine_bits};
+                packed_payload += uint64_t(pc / 16u) * spec.tile_bytes;
+            }
+
+            uint64_t lut_off_elems = 0ull;
+            ftq_internal::PairLutF32 lut{};
+            ftq_internal::resolve_lut_f32(&tv, lut);
+            uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
+            uint32_t lut_h2_entries = 0u;
+            ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &lut_h2_entries);
+            const bool custom_lut = (tv.fmt.flags & FTQ_F_CUSTOM_LUT) != 0u;
+            bool found_builtin = false;
+            if (!custom_lut) {
+                for (const BuiltinLutKey &bk : builtin_luts) {
+                    if (bk.kind == tv.fmt.lut_kind && bk.id == tv.fmt.lut_id && bk.version == tv.fmt.lut_version) {
+                        lut_off_elems = bk.off_elems;
+                        found_builtin = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_builtin) {
+                lut_off_elems = uint64_t(h_luts.size() / 2u);
+                if (!custom_lut) {
+                    builtin_luts.push_back({tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, lut_off_elems});
+                }
+                const size_t old_sz = h_luts.size();
+                h_luts.resize(old_sz + size_t(lut.entries) * 2u);
+                for (uint32_t i = 0u; i < lut.entries; ++i) {
+                    h_luts[old_sz + 2u * i] = lut.a[i];
+                    h_luts[old_sz + 2u * i + 1u] = lut.b[i];
+                }
+                const size_t old_h2 = h_luts_h2.size();
+                h_luts_h2.resize(old_h2 + size_t(lut_h2_entries));
+                for (uint32_t i = 0u; i < lut_h2_entries; ++i) {
+                    h_luts_h2[old_h2 + i] = lut_h2[i];
+                }
+            }
+
+            if (var) {
+                uniform_rate = false;
+            } else if (e == 0u) {
+                u_nc = spec.nc;
+                u_fb = spec.fine_bits;
+                u_lut_entries = lut.entries;
+            } else if (spec.nc != u_nc || spec.fine_bits != u_fb || lut.entries != u_lut_entries) {
+                uniform_rate = false;
+            }
+
+            MetalMoeSlot sl{};
+            sl.payload_off_words = uint64_t(blob_off + size_t(lay.payload_offset)) / 4ull;
+            sl.scales_off_elems = uint64_t(scales_off_elems);
+            sl.row_rates_off_elems = uint64_t(row_rates_off_elems);
+            sl.lut_off_elems = lut_off_elems;
+            sl.lut_half2_off_elems = lut_off_elems;
+            sl.signs_in_off_bytes = lay.signs_in_bytes ? uint64_t(blob_off + size_t(lay.signs_in_offset)) : 0ull;
+            sl.signs_out_off_bytes = lay.signs_out_bytes ? uint64_t(blob_off + size_t(lay.signs_out_offset)) : 0ull;
+            sl.pr = pr;
+            sl.pc = pc;
+            sl.flags = tv.fmt.flags & FTQ_F_ROT_BOTH_128;
+            sl.lut_shift = (lut.entries == 1024u) ? 21u : 22u;
+            sl.lut_mask = lut.entries - 1u;
+            sl.nc = var ? 0u : spec.nc;
+            sl.fine_bits = var ? 0u : spec.fine_bits;
+            sl.is_var = var ? 1u : 0u;
+            sl.valid = 1u;
+            h_slots[e] = sl;
+        }
+
+        tbl->uniform_rate = uniform_rate;
+        if (uniform_rate) {
+            Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil;
+            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, &gemv_u, &gemv_u_norot, &mma_u, &tensor_u);
+            if (sp_st != FTQ_OK) return sp_st;
+            tbl->moe_gemv_uniform = gemv_u;
+            tbl->moe_gemv_uniform_norot = gemv_u_norot;
+            tbl->moe_grouped_mma_uniform = mma_u;
+            tbl->moe_grouped_tensor_uniform = tensor_u;
+        }
+
+        tbl->slots_buf = allocate(c, h_slots.size() * sizeof(MetalMoeSlot), h_slots.data());
+        tbl->row_rates_pool = allocate(c, h_rates.size() * sizeof(TileRowRate), h_rates.data());
+        tbl->scales_pool = allocate(c, h_scales.size() * sizeof(float), h_scales.data());
+        tbl->lut_pool = allocate(c, h_luts.size() * sizeof(float), h_luts.data());
+        tbl->lut_half2_pool = allocate(c, h_luts_h2.size() * sizeof(uint32_t), h_luts_h2.data());
+        if (!tbl->slots_buf || !tbl->row_rates_pool || !tbl->scales_pool ||
+            !tbl->lut_pool || !tbl->lut_half2_pool) {
+            return FTQ_E_OUT_OF_MEMORY;
+        }
+
+        *out_table = tbl.release();
+        return FTQ_OK;
+    }
+}
+
+void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl) { delete tbl; }
