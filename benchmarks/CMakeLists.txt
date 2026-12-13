@@ -42,37 +42,81 @@ foreach(_dir IN LISTS _ftq_child_dirs)
     endif()
 endforeach()
 
+set(FTQ_BENCH_BACKEND "AUTO" CACHE STRING "Benchmark GPU backend: AUTO, CUDA, or METAL")
+set_property(CACHE FTQ_BENCH_BACKEND PROPERTY STRINGS AUTO CUDA METAL)
+
 unset(FTQ_CUDA_LIBRARY CACHE)
+unset(FTQ_METAL_LIBRARY CACHE)
 unset(FTQ_LIBRARY CACHE)
 find_library(FTQ_CUDA_LIBRARY NAMES ftq_cuda HINTS ${_ftq_search_dirs} NO_DEFAULT_PATH)
-if(NOT FTQ_CUDA_LIBRARY)
-    message(FATAL_ERROR "Could not find libftq_cuda under FTQ_BUILD_DIR=${FTQ_BUILD_DIR}. Build FTQ with CUDA enabled or point -DFTQ_BUILD_DIR to the preset build directory.")
-endif()
-get_filename_component(_ftq_lib_dir "${FTQ_CUDA_LIBRARY}" DIRECTORY)
+find_library(FTQ_METAL_LIBRARY NAMES ftq_metal HINTS ${_ftq_search_dirs} NO_DEFAULT_PATH)
 
-find_library(FTQ_LIBRARY NAMES ftq HINTS "${_ftq_lib_dir}" ${_ftq_search_dirs} NO_DEFAULT_PATH)
-if(NOT FTQ_LIBRARY)
-    message(FATAL_ERROR "Could not find libftq under FTQ_BUILD_DIR=${FTQ_BUILD_DIR}.")
-endif()
-
+unset(GGML_CUDA_LIBRARY CACHE)
+unset(GGML_METAL_LIBRARY CACHE)
 set(_llama_search_dirs
     "${_llama_build_abs}/bin"
     "${_llama_build_abs}"
     "${_llama_build_abs}/ggml/src"
     "${_llama_build_abs}/bin/Release"
 )
-unset(GGML_CUDA_LIBRARY CACHE)
 find_library(GGML_CUDA_LIBRARY NAMES ggml-cuda HINTS ${_llama_search_dirs} NO_DEFAULT_PATH)
-if(NOT GGML_CUDA_LIBRARY)
-    message(FATAL_ERROR "Could not find libggml-cuda under LLAMA_BUILD_DIR=${LLAMA_BUILD_DIR}. Pass -DLLAMA_BUILD_DIR=/path/to/llama.cpp/build.")
-endif()
-get_filename_component(_llama_lib_dir "${GGML_CUDA_LIBRARY}" DIRECTORY)
+find_library(GGML_METAL_LIBRARY NAMES ggml-metal HINTS ${_llama_search_dirs} NO_DEFAULT_PATH)
 
-message(STATUS "FTQ libs: ${_ftq_lib_dir}")
+if(FTQ_BENCH_BACKEND STREQUAL "CUDA")
+    set(_use_cuda ON)
+    set(_use_metal OFF)
+elseif(FTQ_BENCH_BACKEND STREQUAL "METAL")
+    set(_use_cuda OFF)
+    set(_use_metal ON)
+elseif(FTQ_CUDA_LIBRARY AND GGML_CUDA_LIBRARY)
+    set(_use_cuda ON)
+    set(_use_metal OFF)
+elseif(APPLE AND FTQ_METAL_LIBRARY AND GGML_METAL_LIBRARY)
+    set(_use_cuda OFF)
+    set(_use_metal ON)
+else()
+    message(FATAL_ERROR
+        "Could not auto-detect GPU backend libraries (CUDA: ftq_cuda + ggml-cuda, or macOS Metal: ftq_metal + ggml-metal) "
+        "under FTQ_BUILD_DIR=${FTQ_BUILD_DIR} and LLAMA_BUILD_DIR=${LLAMA_BUILD_DIR}.")
+endif()
+
+if(_use_cuda)
+    if(NOT FTQ_CUDA_LIBRARY)
+        message(FATAL_ERROR "Could not find libftq_cuda under FTQ_BUILD_DIR=${FTQ_BUILD_DIR}.")
+    endif()
+    if(NOT GGML_CUDA_LIBRARY)
+        message(FATAL_ERROR "Could not find libggml-cuda under LLAMA_BUILD_DIR=${LLAMA_BUILD_DIR}.")
+    endif()
+    get_filename_component(_ftq_lib_dir "${FTQ_CUDA_LIBRARY}" DIRECTORY)
+    get_filename_component(_llama_lib_dir "${GGML_CUDA_LIBRARY}" DIRECTORY)
+    set(_ftq_gpu_lib "${FTQ_CUDA_LIBRARY}")
+    set(_ggml_gpu_lib ggml-cuda)
+    set(_bench_backend_def FTQ_BENCH_USE_CUDA=1)
+else()
+    if(NOT FTQ_METAL_LIBRARY)
+        message(FATAL_ERROR "Could not find libftq_metal under FTQ_BUILD_DIR=${FTQ_BUILD_DIR}.")
+    endif()
+    if(NOT GGML_METAL_LIBRARY)
+        message(FATAL_ERROR "Could not find libggml-metal under LLAMA_BUILD_DIR=${LLAMA_BUILD_DIR}.")
+    endif()
+    get_filename_component(_ftq_lib_dir "${FTQ_METAL_LIBRARY}" DIRECTORY)
+    get_filename_component(_llama_lib_dir "${GGML_METAL_LIBRARY}" DIRECTORY)
+    set(_ftq_gpu_lib "${FTQ_METAL_LIBRARY}")
+    set(_ggml_gpu_lib ggml-metal)
+    set(_bench_backend_def FTQ_BENCH_USE_METAL=1)
+endif()
+
+find_library(FTQ_LIBRARY NAMES ftq HINTS "${_ftq_lib_dir}" ${_ftq_search_dirs} NO_DEFAULT_PATH)
+if(NOT FTQ_LIBRARY)
+    message(FATAL_ERROR "Could not find libftq under FTQ_BUILD_DIR=${FTQ_BUILD_DIR}.")
+endif()
+
+message(STATUS "FTQ libs: ${_ftq_lib_dir} (backend=${_bench_backend_def})")
 message(STATUS "GGML libs: ${_llama_lib_dir}")
 
 add_executable(bench_vs_gguf bench_vs_gguf.cpp)
 target_compile_options(bench_vs_gguf PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(bench_vs_gguf PRIVATE ${_bench_backend_def})
 target_include_directories(bench_vs_gguf PRIVATE
     "${FTQ_ROOT_DIR}/include"
     "${LLAMA_CPP_DIR}/ggml/include"
@@ -82,12 +126,12 @@ target_link_directories(bench_vs_gguf PRIVATE
     "${_llama_lib_dir}"
 )
 target_link_libraries(bench_vs_gguf PRIVATE
-    ftq
-    ftq_cuda
+    "${FTQ_LIBRARY}"
+    "${_ftq_gpu_lib}"
     ggml
     ggml-base
     ggml-cpu
-    ggml-cuda
+    ${_ggml_gpu_lib}
 )
 set_target_properties(bench_vs_gguf PROPERTIES
     BUILD_RPATH "${_ftq_lib_dir};${_llama_lib_dir}"

@@ -2,7 +2,13 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ggml-backend.h"
+#ifdef FTQ_BENCH_USE_CUDA
 #include "ggml-cuda.h"
+#elif defined(FTQ_BENCH_USE_METAL)
+#include "ggml-metal.h"
+#else
+#error "Define FTQ_BENCH_USE_CUDA or FTQ_BENCH_USE_METAL"
+#endif
 #include "ggml.h"
 
 #include <ftq/ftq.h>
@@ -557,7 +563,17 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
                                const std::vector<int32_t> &ids_host, const std::vector<float> &probs_host,
                                const std::vector<float> *y_ref0, bool time_run) {
     size_t free_vram = 0, total_vram = 0;
+#ifdef FTQ_BENCH_USE_CUDA
     ggml_backend_cuda_get_device_memory(gpu, &free_vram, &total_vram);
+#else
+    (void)gpu;
+    if (ggml_backend_dev_t dev = ggml_backend_get_device(backend)) {
+        ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+    }
+    if (free_vram == 0) {
+        free_vram = size_t(32) << 30;
+    }
+#endif
 
     const size_t stored_per_copy = layer_stored_bytes(lw);
     const size_t active_per_copy = layer_active_bytes(lw, spec, batch_m);
@@ -594,7 +610,7 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
     ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
     ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, backend);
     if (!buf_w || !buf_c) {
-        std::fprintf(stderr, "CUDA buffer allocation failed (copies=%u, stored=%zu MB)\n",
+        std::fprintf(stderr, "GPU buffer allocation failed (copies=%u, stored=%zu MB)\n",
                      n_copies, stored_per_copy >> 20);
         std::exit(1);
     }
@@ -694,10 +710,18 @@ struct WeightedTotals {
 void print_model_table(const std::string &title, const char *gpu_desc, const Config &cfg,
                        const std::string &dist_label, bool w8_on, const std::vector<RowMetrics> &rows,
                        const std::string &note) {
+#ifdef FTQ_BENCH_USE_METAL
+    (void)w8_on;
+    std::printf("\nBenchmark: %s (Metal) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | FTQ_W8A8=N/A\n",
+                gpu_desc, title.c_str(), dist_label.c_str(),
+                cfg.blobs_dir.empty() ? (cfg.quality == FTQ_QUALITY_EXACT ? "cpu-exact" : (cfg.quality == FTQ_QUALITY_BALANCED ? "cpu-balanced" : "cpu-fast")) : "gpu-exact-blobs",
+                cfg.prefill);
+#else
     std::printf("\nBenchmark: %s (GPU %d) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | FTQ_W8A8=%s\n",
                 gpu_desc, cfg.gpu, title.c_str(), dist_label.c_str(),
                 cfg.blobs_dir.empty() ? (cfg.quality == FTQ_QUALITY_EXACT ? "cpu-exact" : (cfg.quality == FTQ_QUALITY_BALANCED ? "cpu-balanced" : "cpu-fast")) : "gpu-exact-blobs",
                 cfg.prefill, w8_on ? "ON" : "OFF");
+#endif
 
     const std::vector<ColSpec> cols = {
         {"GGUF", 7, true},
@@ -1096,6 +1120,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifdef FTQ_BENCH_USE_CUDA
     ggml_backend_t backend = ggml_backend_cuda_init(cfg.gpu);
     if (!backend) {
         std::fprintf(stderr, "Failed to initialize CUDA device %d\n", cfg.gpu);
@@ -1106,6 +1131,21 @@ int main(int argc, char **argv) {
 
     const char *w8_env = std::getenv("GGML_CUDA_FTQ_W8A8");
     const bool w8_on = (w8_env && std::string(w8_env) != "0" && std::string(w8_env) != "false");
+#else
+    ggml_backend_t backend = ggml_backend_metal_init();
+    if (!backend) {
+        std::fprintf(stderr, "Failed to initialize Metal backend\n");
+        return 1;
+    }
+    char gpu_desc[256] = {};
+    if (ggml_backend_dev_t dev = ggml_backend_get_device(backend)) {
+        const char *desc = ggml_backend_dev_description(dev);
+        std::snprintf(gpu_desc, sizeof(gpu_desc), "%s", (desc && *desc) ? desc : ggml_backend_name(backend));
+    } else {
+        std::snprintf(gpu_desc, sizeof(gpu_desc), "%s", ggml_backend_name(backend));
+    }
+    const bool w8_on = false;
+#endif
 
     std::string dist_label = cfg.outlier ? "outlier(1%x10)" : "gaussian";
     if (!cfg.blobs_dir.empty()) {
