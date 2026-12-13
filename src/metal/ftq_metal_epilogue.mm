@@ -347,6 +347,54 @@ inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut
     }
 }
 
+// Decode tile row r and accumulate its 16 weights against xv pair by pair (no materialised weight array).
+inline float2 ep_fma_row16(device const uint *tile, threadgroup const uint *lut2, uint r, uint half_base,
+                           uint prev_lane, uint nc, uint fb, float delta, thread const RingRowPlan &rp, uint lshift, uint lmask,
+                           thread const float4 *xv, float2 hc) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb) {
+        device const uint *plane = tile + (nc >> 1);
+        if (fb & 4u) {
+            f4_lo = plane[r];
+            f4_hi = plane[16u + r];
+            plane += 32;
+        }
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
+    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        float2 v = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
+        if (fb) {
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint w4 = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w4, w4 >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w2 = f2_w >> (4u * p);
+                u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w1 = f1_m >> (2u * p);
+                u |= (uint2(w1, w1 >> 1u) & 1u) << (fb & 6u);
+            }
+            v = fma(float2(u) - bias, delta, v);
+        }
+        hc = fma(v, (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy, hc);
+    }
+    return hc;
+}
+
 inline void ep_load_x16(device const float *xrow, uint c0, uint limit, thread float4 *xv) {
     if (c0 + 16u <= limit && (ulong(xrow + c0) & 15ull) == 0ull) {
         device const float4 *p4 = (device const float4 *)(xrow + c0);
@@ -376,9 +424,9 @@ inline float ep_dot16(thread const float2 *w, thread const float4 *xv) {
     return hc.x + hc.y;
 }
 
-// Fused F32 dense GEMV/GEMM + epilogue: 16 output rows x MB batch rows per TG, 128 threads (4 SGs).
+// Fused F32 dense GEMV/GEMM + epilogue: 16 output rows x MB batch rows per TG, NSG SGs split K (tile pairs).
 // GLU mode decodes the up (A) and gate (B) tile rows for the same output rows and reads x once.
-template <uint MB>
+template <uint MB, uint NSG>
 inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate *rr_a,
                               device const uint4 *lut_a, device const float *sc_a,
                               device const uint *pay_b, device const TileRowRate *rr_b,
@@ -391,10 +439,11 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
                               uint2 group, uint sg, uint lane) {
     const bool glu = ea.mode != 0u;
     const bool own_b = glu && (ea.b_lut_same == 0u);
+    const uint nthr = 32u * NSG;
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
+    for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += nthr) tab_a[i] = lut_a[i];
     if (own_b) {
-        for (uint i = tid; i <= EP_LMASK(ea.b_lmask) / 4u; i += 128u) tab_b[i] = lut_b[i];
+        for (uint i = tid; i <= EP_LMASK(ea.b_lmask) / 4u; i += nthr) tab_b[i] = lut_b[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const uint *l2a = (threadgroup const uint *)tab_a;
@@ -430,23 +479,33 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         acc_a[m] = 0.0f;
         acc_b[m] = 0.0f;
     }
-    for (uint k = 2u * sg + (lane >> 4); k < ea.a_k_tiles; k += 8u) {
-        // Keep only one decoded tile row live at a time (register pressure dominates the dual-branch decode).
-        uint c0 = k * 16u;
-        float2 w[8];
-        ep_decode_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
-                        EP_LSHIFT(ea.a_lshift), EP_LMASK(ea.a_lmask), w);
-        if (MB == 1u) {
+    const uint k_step = 2u * NSG;
+    if (MB == 1u) {
+        // Decode streams straight into the dot products (no per-row weight array live across branches).
+        device const float *xra = xa + ulong(m_base) * ea.ld_xa;
+        device const float *xrb = xb + ulong(m_base) * ea.ld_xb;
+        float2 ha(0.0f), hb(0.0f);
+        for (uint k = 2u * sg + (lane >> 4); k < ea.a_k_tiles; k += k_step) {
+            uint c0 = k * 16u;
             float4 xv[4];
-            ep_load_x16(xa + ulong(m_base) * ea.ld_xa, c0, ea.xa_limit, xv);
-            acc_a[0] += ep_dot16(w, xv);
+            ep_load_x16(xra, c0, ea.xa_limit, xv);
+            ha += ep_fma_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
+                               EP_LSHIFT(ea.a_lshift), EP_LMASK(ea.a_lmask), xv, float2(0.0f));
             if (glu) {
-                ep_decode_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
-                                EP_LSHIFT(ea.b_lshift), EP_LMASK(ea.b_lmask), w);
-                if (ea.x_shared == 0u) ep_load_x16(xb + ulong(m_base) * ea.ld_xb, c0, ea.xb_limit, xv);
-                acc_b[0] += ep_dot16(w, xv);
+                if (ea.x_shared == 0u) ep_load_x16(xrb, c0, ea.xb_limit, xv);
+                hb += ep_fma_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
+                                   EP_LSHIFT(ea.b_lshift), EP_LMASK(ea.b_lmask), xv, float2(0.0f));
             }
-        } else {
+        }
+        acc_a[0] = ha.x + ha.y;
+        acc_b[0] = hb.x + hb.y;
+    } else {
+        for (uint k = 2u * sg + (lane >> 4); k < ea.a_k_tiles; k += k_step) {
+            // Keep only one decoded tile row live at a time (register pressure dominates the dual-branch decode).
+            uint c0 = k * 16u;
+            float2 w[8];
+            ep_decode_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
+                            EP_LSHIFT(ea.a_lshift), EP_LMASK(ea.a_lmask), w);
             #pragma unroll
             for (uint m = 0u; m < MB; ++m) {
                 if (m < m_cnt) {
@@ -482,7 +541,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = tid; idx < MB * 16u; idx += 128u) {
+    for (uint idx = tid; idx < MB * 16u; idx += nthr) {
         uint m = idx >> 4;
         uint rr = idx & 15u;
         uint o = 16u * tr + rr;
@@ -490,13 +549,13 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         uint mg = m_base + m;
         float sa = 0.0f;
         #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) sa += part_a[(i * MB + m) * 16u + rr];
+        for (uint i = 0u; i < NSG; ++i) sa += part_a[(i * MB + m) * 16u + rr];
         float u = sa * sc_a[16u * ea.a_tr_off + o] + ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
         float val = u;
         if (glu) {
             float sb = 0.0f;
             #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) sb += part_b[(i * MB + m) * 16u + rr];
+            for (uint i = 0u; i < NSG; ++i) sb += part_b[(i * MB + m) * 16u + rr];
             float g = sb * sc_b[16u * ea.b_tr_off + o] + ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
             val = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
         }
@@ -504,7 +563,9 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
     }
 }
 
-#define EP_DENSE_F32_KERNEL(NAME, MB)                                                                    \
+// Host-sized threadgroup memory: tab_a[256] | tab_b[256] (own_b only) | part_a[NSG*MB*16] | part_b (GLU only).
+// Dispatched with exactly 32 * NSG threads; a compile-time SG count keeps the K loop and reduction static.
+#define EP_DENSE_F32_KERNEL(NAME, MB, NSG)                                                               \
 kernel void NAME(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],   \
                  device const uint4 *lut_a [[buffer(2)]], device const float *sc_a [[buffer(3)]],        \
                  device const uint *pay_b [[buffer(4)]], device const TileRowRate *rr_b [[buffer(5)]],   \
@@ -512,18 +573,19 @@ kernel void NAME(device const uint *pay_a [[buffer(0)]], device const TileRowRat
                  device const float *xa [[buffer(8)]], device const float *xb [[buffer(9)]],             \
                  device const float *bias [[buffer(10)]], device const float *gbias [[buffer(11)]],      \
                  device float *y [[buffer(12)]], constant EpDenseArgs &ea [[buffer(13)]],                \
+                 threadgroup uint4 *tgm [[threadgroup(0)]],                                              \
                  uint2 group [[threadgroup_position_in_grid]],                                           \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {  \
-    threadgroup uint4 tab_a[256];                                                                        \
-    threadgroup uint4 tab_b[256];                                                                        \
-    threadgroup float part_a[4u * MB * 16u];                                                             \
-    threadgroup float part_b[4u * MB * 16u];                                                             \
-    ep_dense_f32_impl<MB>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb, bias, gbias, y,    \
-                          ea, tab_a, tab_b, part_a, part_b, group, sg, lane);                            \
+    const bool own_b = ea.mode != 0u && ea.b_lut_same == 0u;                                             \
+    threadgroup float *part_a = (threadgroup float *)(tgm + (own_b ? 512u : 256u));                      \
+    ep_dense_f32_impl<MB, NSG>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb, bias, gbias,  \
+                               y, ea, tgm, tgm + 256u, part_a, part_a + NSG * MB * 16u, group, sg, lane);\
 }
 
-EP_DENSE_F32_KERNEL(ep_dense_f32_m1, 1u)
-EP_DENSE_F32_KERNEL(ep_dense_f32_m8, 8u)
+EP_DENSE_F32_KERNEL(ep_dense_f32_m1_s4, 1u, 4u)
+EP_DENSE_F32_KERNEL(ep_dense_f32_m1_s8, 1u, 8u)
+EP_DENSE_F32_KERNEL(ep_dense_f32_m1_s16, 1u, 16u)
+EP_DENSE_F32_KERNEL(ep_dense_f32_m8, 8u, 4u)
 
 // Simdgroup MMA dense GEMM + epilogue: TM=32 x TN=64 x TK=32, 128 threads (4 SGs).
 // Single mode: 64 output rows of A per TG. GLU mode: SG0-1 decode 32 up rows, SG2-3 the matching gate rows.
@@ -669,24 +731,19 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
     }
 }
 
-// Fused MoE decode GEMV + epilogue (unrotated tables): 16 output rows per TG, one routed pair per TG row.
-kernel void ep_moe_gemv(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
-                        device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],
-                        device const MetalMoeSlot *slots_a [[buffer(4)]],
-                        device const uint *blob_b [[buffer(5)]], device const TileRowRate *rr_b [[buffer(6)]],
-                        device const float *sc_b [[buffer(7)]], device const uint *lut_b [[buffer(8)]],
-                        device const MetalMoeSlot *slots_b [[buffer(9)]],
-                        device const int *ids [[buffer(10)]], device const int *e2s [[buffer(11)]],
-                        device const float *x [[buffer(12)]],
-                        device const float *bias [[buffer(13)]], device const float *gbias [[buffer(14)]],
-                        device float *y [[buffer(15)]],
-                        constant MetalMoeArgs &ma [[buffer(16)]], constant EpMoeArgs &ep [[buffer(17)]],
-                        uint2 group [[threadgroup_position_in_grid]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint4 tab_a[256];
-    threadgroup uint4 tab_b[256];
-    threadgroup float part_a[4][16];
-    threadgroup float part_b[4][16];
+// Fused MoE decode GEMV + epilogue (unrotated tables): 16 output rows per TG, one routed pair per TG row,
+// NSG (4 / 8 / 16) SGs split K by tile pairs (dispatched with exactly 32 * NSG threads).
+template <uint NSG>
+inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate *rr_a, device const float *sc_a,
+                             device const uint *lut_a, device const MetalMoeSlot *slots_a,
+                             device const uint *blob_b, device const TileRowRate *rr_b, device const float *sc_b,
+                             device const uint *lut_b, device const MetalMoeSlot *slots_b,
+                             device const int *ids, device const int *e2s, device const float *x,
+                             device const float *bias, device const float *gbias, device float *y,
+                             constant MetalMoeArgs &ma, constant EpMoeArgs &ep, threadgroup uint4 *tgm,
+                             uint2 group, uint sg, uint lane) {
+    const uint nsg = NSG;
+    // Host-sized threadgroup memory: tab_a[256] | tab_b[256] (own_b only) | part_a[nsg][16] | part_b (GLU only).
     uint p = group.y;
     if (p >= ma.n_pairs) return;
     uint t = p / ma.top_k;
@@ -704,14 +761,19 @@ kernel void ep_moe_gemv(device const uint *blob_a [[buffer(0)]], device const Ti
 
     const bool glu = ep.mode != 0u;
     const bool own_b = glu && (ep.b_lut_same == 0u);
+    threadgroup uint4 *tab_a = tgm;
+    threadgroup uint4 *tab_b = tgm + 256u;
+    threadgroup float *part_a = (threadgroup float *)(tgm + (own_b ? 512u : 256u));
+    threadgroup float *part_b = part_a + nsg * 16u;
     MetalMoeSlot sa = slots_a[slot];
     MetalMoeSlot sb = glu ? slots_b[slot] : sa;
     uint tid = 32u * sg + lane;
+    const uint nthr = 32u * nsg;
     device const uint4 *la4 = (device const uint4 *)(lut_a + sa.lut_half2_off_elems);
-    for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += 128u) tab_a[i] = la4[i];
+    for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += nthr) tab_a[i] = la4[i];
     if (own_b) {
         device const uint4 *lb4 = (device const uint4 *)(lut_b + sb.lut_half2_off_elems);
-        for (uint i = tid; i <= EP_LMASK(sb.lut_mask) / 4u; i += 128u) tab_b[i] = lb4[i];
+        for (uint i = tid; i <= EP_LMASK(sb.lut_mask) / 4u; i += nthr) tab_b[i] = lb4[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const uint *l2a = (threadgroup const uint *)tab_a;
@@ -742,34 +804,36 @@ kernel void ep_moe_gemv(device const uint *blob_a [[buffer(0)]], device const Ti
     device const float *x_src =
         (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
     uint k_tiles = sa.pc / 16u;
-    float acc_a = 0.0f, acc_b = 0.0f;
-    for (uint k = 2u * sg + (lane >> 4); k < k_tiles; k += 8u) {
-        float2 wa[8], wb[8];
+    float2 ha(0.0f), hb(0.0f);
+    for (uint k = 2u * sg + (lane >> 4); k < k_tiles; k += 2u * nsg) {
         float4 xv[4];
-        ep_decode_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
-                        EP_LSHIFT(sa.lut_shift), EP_LMASK(sa.lut_mask), wa);
         ep_load_x16(x_src, k * 16u, ma.valid_cols, xv);
-        acc_a += ep_dot16(wa, xv);
+        ha += ep_fma_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
+                           EP_LSHIFT(sa.lut_shift), EP_LMASK(sa.lut_mask), xv, float2(0.0f));
         if (glu) {
-            ep_decode_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
-                            EP_LSHIFT(sb.lut_shift), EP_LMASK(sb.lut_mask), wb);
-            acc_b += ep_dot16(wb, xv);
+            hb += ep_fma_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
+                               EP_LSHIFT(sb.lut_shift), EP_LMASK(sb.lut_mask), xv, float2(0.0f));
         }
     }
+    float acc_a = ha.x + ha.y, acc_b = hb.x + hb.y;
     acc_a += simd_shuffle_xor(acc_a, 16u);
     if (glu) acc_b += simd_shuffle_xor(acc_b, 16u);
     if (lane < 16u) {
-        part_a[sg][r] = acc_a;
-        if (glu) part_b[sg][r] = acc_b;
+        part_a[sg * 16u + r] = acc_a;
+        if (glu) part_b[sg * 16u + r] = acc_b;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < 16u && o < ep.out_rows) {
-        float suma = part_a[0][r] + part_a[1][r] + part_a[2][r] + part_a[3][r];
+        float suma = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < nsg; ++i) suma += part_a[i * 16u + r];
         float u = suma * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] +
                   ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
         float val = u;
         if (glu) {
-            float sumb = part_b[0][r] + part_b[1][r] + part_b[2][r] + part_b[3][r];
+            float sumb = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < nsg; ++i) sumb += part_b[i * 16u + r];
             float g = sumb * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] +
                       ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
             val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
@@ -777,6 +841,29 @@ kernel void ep_moe_gemv(device const uint *blob_a [[buffer(0)]], device const Ti
         y_dst[o] = val;
     }
 }
+
+#define EP_MOE_GEMV_KERNEL(NAME, NSG)                                                                     \
+kernel void NAME(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],   \
+                 device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],          \
+                 device const MetalMoeSlot *slots_a [[buffer(4)]],                                        \
+                 device const uint *blob_b [[buffer(5)]], device const TileRowRate *rr_b [[buffer(6)]],   \
+                 device const float *sc_b [[buffer(7)]], device const uint *lut_b [[buffer(8)]],          \
+                 device const MetalMoeSlot *slots_b [[buffer(9)]],                                        \
+                 device const int *ids [[buffer(10)]], device const int *e2s [[buffer(11)]],              \
+                 device const float *x [[buffer(12)]],                                                    \
+                 device const float *bias [[buffer(13)]], device const float *gbias [[buffer(14)]],       \
+                 device float *y [[buffer(15)]],                                                          \
+                 constant MetalMoeArgs &ma [[buffer(16)]], constant EpMoeArgs &ep [[buffer(17)]],         \
+                 threadgroup uint4 *tgm [[threadgroup(0)]],                                               \
+                 uint2 group [[threadgroup_position_in_grid]],                                            \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
+    ep_moe_gemv_impl<NSG>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b, slots_b, ids, e2s, x, \
+                          bias, gbias, y, ma, ep, tgm, group, sg, lane);                                  \
+}
+
+EP_MOE_GEMV_KERNEL(ep_moe_gemv_s4, 4u)
+EP_MOE_GEMV_KERNEL(ep_moe_gemv_s8, 8u)
+EP_MOE_GEMV_KERNEL(ep_moe_gemv_s16, 16u)
 
 // Grouped MoE simdgroup MMA + epilogue over sorted 32-pair tiles (shared routing and x_sorted_f16).
 kernel void ep_moe_grouped_mma(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
@@ -1123,7 +1210,61 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
     }
 }
 
-// Grouped MoE matmul2d + epilogue over sorted 32-pair tiles (two 16-row halves).
+// Per-SG tile-row decode state for the double-buffered matmul2d main loop (16 W rows per SG, 2 tiles per K step).
+struct EpTileDecoder {
+    device const uint *tile_base;
+    uint stride_words, r, half_base, prev_lane, nc, fb, lshift, lmask, half_id, sg;
+    float delta;
+    RingRowPlan rp;
+    threadgroup const uint *lut_tg;
+    bool valid_tr;
+};
+
+inline void ep_decode_stage(thread const EpTileDecoder &d, uint k, uint k_tiles, threadgroup half *w_buf) {
+    threadgroup uint *w_tg = (threadgroup uint *)(w_buf + (16u * d.sg + d.r) * 32u + d.half_id * 16u);
+    if (d.valid_tr && k < k_tiles) {
+        decode_tile_to_half_sm(d.tile_base + ulong(k) * d.stride_words, d.r, d.half_base, d.prev_lane, d.nc, d.fb,
+                               d.delta, d.rp, d.lut_tg, d.lshift, d.lmask, w_tg);
+    } else {
+        #pragma unroll
+        for (uint p = 0u; p < 8u; ++p) w_tg[p] = 0u;
+    }
+}
+
+// Grouped MoE main loop: C[m_len, 64] = X[m_len, pc] * W[64, pc]^T with a TM-row matmul2d (TM = 16 or 32) and
+// double-buffered W decode; stores C to C_sm (row stride 64). The caller must barrier before reading C_sm.
+template <int TM>
+inline void ep_moe_tensor_run(thread const EpTileDecoder &d, device half *x_ptr, uint ld_x, int m_len, uint pc,
+                              uint k_tiles, threadgroup half *W_sm0, threadgroup half *W_sm1,
+                              threadgroup float *C_sm) {
+    matmul2d<matmul2d_descriptor(TM, 64, static_cast<int>(dynamic_extent), false, true, true,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), m_len), array<int, 2>({1, int(ld_x)}));
+    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_tiles > 0u) {
+        ep_decode_stage(d, d.half_id, k_tiles, W_sm0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
+        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
+        uint next_k0 = k0 + 2u;
+        if (next_k0 < k_tiles) ep_decode_stage(d, next_k0 + d.half_id, k_tiles, (buf == 0u) ? W_sm1 : W_sm0);
+        uint k_rem = min(32u, pc - k0 * 16u);
+        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
+        auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), m_len), array<int, 2>({1, int(ld_x)}));
+        mm.run(tX, tW, cT);
+        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC = tensor(C_sm, dextents<int32_t, 2>(64, m_len), array<int, 2>({1, 64}));
+    cT.store(tC);
+}
+
+// Grouped MoE matmul2d + epilogue over sorted 32-pair tiles: one 16 x 64 (m_len <= 16) or 32 x 64 matmul2d
+// per K step.
 kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
                                   device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],
                                   device const MetalMoeSlot *slots_a [[buffer(4)]],
@@ -1136,9 +1277,11 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
                                   device const float *bias [[buffer(16)]], device const float *gbias [[buffer(17)]],
                                   device float *y [[buffer(18)]],
                                   constant MetalMoeArgs &ma [[buffer(19)]], constant EpMoeArgs &ep [[buffer(20)]],
+                                  threadgroup uchar *smem [[threadgroup(0)]],
                                   uint2 group [[threadgroup_position_in_grid]],
                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uchar smem[16384];
+    // Host-sized threadgroup memory: tab_a (4 KB) | tab_b (4 KB, own_b only) | W_sm0 | W_sm1 (4 KB each);
+    // the epilogue reuses bytes [0, 8192) for C_sm and [8192, 8704) for the per-pair tables.
     if (group.y >= totals[0]) return;
     MetalMoeTile mt = m_tiles[group.y];
     const bool glu = ep.mode != 0u;
@@ -1150,8 +1293,8 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
 
     threadgroup uint4 *tab_a = (threadgroup uint4 *)smem;
     threadgroup uint4 *tab_b = (threadgroup uint4 *)(smem + 4096u);
-    threadgroup half *W_sm0 = (threadgroup half *)(smem + 8192u);
-    threadgroup half *W_sm1 = (threadgroup half *)(smem + 12288u);
+    threadgroup half *W_sm0 = (threadgroup half *)(smem + (own_b ? 8192u : 4096u));
+    threadgroup half *W_sm1 = W_sm0 + 2048u;
     uint tid = 32u * sg + lane;
     device const uint4 *la4 = (device const uint4 *)(lut_a + sa.lut_half2_off_elems);
     for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += 128u) tab_a[i] = la4[i];
@@ -1188,83 +1331,52 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
     uint k_tiles = pc / 16u;
     device const uint *tile_base = blob + sl.payload_off_words + (valid_tr ? row.word_offset : 0ull);
     device half *x_ptr = (device half *)(x_sorted_f16 + ulong(mt.pos_start) * ma.pc_max);
-    const uint m0 = min(16u, mt.m_len);
-    const bool has_hi = (mt.m_len > 16u);
-    matmul2d<matmul2d_descriptor(16, 64, static_cast<int>(dynamic_extent), false, true, true,
-                                 matmul2d_descriptor::mode::multiply_accumulate),
-             execution_simdgroups<4>> mm;
-    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(m0)), array<int, 2>({1, int(ma.pc_max)}));
-    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
-    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
-    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k_tiles > 0u) {
-        threadgroup uint *w_tg0 = (threadgroup uint *)(W_sm0 + (16u * sg + r) * 32u + half_id * 16u);
-        if (valid_tr && half_id < k_tiles) {
-            decode_tile_to_half_sm(tile_base + ulong(half_id) * stride_words, r, half_base, prev_lane,
-                                   nc, fb, row.fine_delta, rp, lut_tg, EP_LSHIFT(sl.lut_shift), EP_LMASK(sl.lut_mask), w_tg0);
-        } else {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) w_tg0[p] = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
-        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
-        threadgroup half *w_next = (buf == 0u) ? W_sm1 : W_sm0;
-        uint next_k0 = k0 + 2u;
-        if (next_k0 < k_tiles) {
-            uint k_next = next_k0 + half_id;
-            threadgroup uint *w_tg_next = (threadgroup uint *)(w_next + (16u * sg + r) * 32u + half_id * 16u);
-            if (valid_tr && k_next < k_tiles) {
-                decode_tile_to_half_sm(tile_base + ulong(k_next) * stride_words, r, half_base, prev_lane,
-                                       nc, fb, row.fine_delta, rp, lut_tg, EP_LSHIFT(sl.lut_shift), EP_LMASK(sl.lut_mask), w_tg_next);
-            } else {
-                #pragma unroll
-                for (uint p = 0u; p < 8u; ++p) w_tg_next[p] = 0u;
-            }
-        }
-        uint k_rem = min(32u, pc - k0 * 16u);
-        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
-        auto tX0 = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), int(m0)), array<int, 2>({1, int(ma.pc_max)}));
-        mm.run(tX0, tW, cT0);
-        if (has_hi) {
-            auto tX1 = tensor(x_ptr + ulong(16u) * ma.pc_max + k0 * 16u,
-                              dextents<int32_t, 2>(int(k_rem), int(mt.m_len - 16u)), array<int, 2>({1, int(ma.pc_max)}));
-            mm.run(tX1, tW, cT1);
-        }
-        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    EpTileDecoder dec;
+    dec.tile_base = tile_base;
+    dec.stride_words = stride_words;
+    dec.r = r;
+    dec.half_base = half_base;
+    dec.prev_lane = prev_lane;
+    dec.nc = nc;
+    dec.fb = fb;
+    dec.lshift = EP_LSHIFT(sl.lut_shift);
+    dec.lmask = EP_LMASK(sl.lut_mask);
+    dec.half_id = half_id;
+    dec.sg = sg;
+    dec.delta = row.fine_delta;
+    dec.rp = rp;
+    dec.lut_tg = lut_tg;
+    dec.valid_tr = valid_tr;
     threadgroup float *C_sm = (threadgroup float *)smem;
-    threadgroup uint *tg_pairs = (threadgroup uint *)(smem + 8192u);
-    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 128u);
-    threadgroup int *tg_raw = (threadgroup int *)(smem + 8192u + 256u);
+    if (mt.m_len > 16u) {
+        ep_moe_tensor_run<32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+    } else {
+        ep_moe_tensor_run<16>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+    }
+    threadgroup uint *tg_tok = (threadgroup uint *)(smem + 8192u);
+    threadgroup uint *tg_slot = (threadgroup uint *)(smem + 8192u + 128u);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 256u);
+    threadgroup int *tg_raw = (threadgroup int *)(smem + 8192u + 384u);
     if (tid < mt.m_len) {
         uint pp = sorted_pair[mt.pos_start + tid];
-        tg_pairs[tid] = pp;
+        uint tt = pp / ma.top_k;
+        uint ss = pp - tt * ma.top_k;
+        tg_tok[tid] = tt;
+        tg_slot[tid] = ss;
         tg_xsc[tid] = x_scales[mt.pos_start + tid];
-        tg_raw[tid] = ep_load_raw_id(ids, ma, pp / ma.top_k, pp % ma.top_k);
-    }
-    auto tC0 = tensor(C_sm, dextents<int32_t, 2>(64, int(m0)), array<int, 2>({1, 64}));
-    cT0.store(tC0);
-    if (has_hi) {
-        auto tC1 = tensor(C_sm + 16u * 64u, dextents<int32_t, 2>(64, int(mt.m_len - 16u)), array<int, 2>({1, 64}));
-        cT1.store(tC1);
+        tg_raw[tid] = ep_load_raw_id(ids, ma, tt, ss);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint cols_out = glu ? 32u : 64u;
-    uint total = mt.m_len * cols_out;
+    const uint cshift = glu ? 5u : 6u; /* cols_out = 32 (GLU) or 64 */
+    const uint cols_out = 1u << cshift;
+    uint total = mt.m_len << cshift;
     for (uint idx = tid; idx < total; idx += 128u) {
-        uint m = idx / cols_out;
-        uint j = idx - m * cols_out;
+        uint m = idx >> cshift;
+        uint j = idx & (cols_out - 1u);
         uint o = group.x * cols_out + j;
         if (o >= ep.out_rows) continue;
-        uint pp = tg_pairs[m];
-        uint t = pp / ma.top_k;
-        uint s = pp % ma.top_k;
+        uint t = tg_tok[m];
+        uint s = tg_slot[m];
         int raw_id = tg_raw[m];
         float xs = tg_xsc[m];
         float u = C_sm[m * 64u + j] * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] * xs +
@@ -1370,8 +1482,9 @@ struct SpecKey {
     uint32_t lut_entries = 0u;
 };
 
+/* M=1 GEMV entry points are instantiated per split-K SG count: index 0 / 1 / 2 = 4 / 8 / 16 SGs. */
 struct EpPipes {
-    Pipeline denseM1, denseM8, gemmMma, gemmTensor, moeGemv, moeGroupedMma, moeGroupedTensor;
+    Pipeline denseM1[3], denseM8, gemmMma, gemmTensor, moeGemv[3], moeGroupedMma, moeGroupedTensor;
 };
 
 Pipeline make_specialized(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *v) {
@@ -1405,28 +1518,35 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, EpPipe
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
         id null = [NSNull null];
-        Pipeline p[7] = {
-            make_specialized(dev, st->lib, @"ep_dense_f32_m1", v),
+        Pipeline p[11] = {
+            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s4", v),
+            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s8", v),
+            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s16", v),
             make_specialized(dev, st->lib, @"ep_dense_f32_m8", v),
             st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_gemm_mma", v) : nil,
             make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v),
-            make_specialized(dev, st->lib, @"ep_moe_gemv", v),
+            make_specialized(dev, st->lib, @"ep_moe_gemv_s4", v),
+            make_specialized(dev, st->lib, @"ep_moe_gemv_s8", v),
+            make_specialized(dev, st->lib, @"ep_moe_gemv_s16", v),
             st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_moe_grouped_mma", v) : nil,
             make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v),
         };
-        if (!p[0] || !p[1] || !p[4]) return false;
-        arr = @[ p[0], p[1], (p[2] ? (id)p[2] : null), (p[3] ? (id)p[3] : null), p[4], (p[5] ? (id)p[5] : null),
-                 (p[6] ? (id)p[6] : null) ];
+        if (!p[0] || !p[3] || !p[6]) return false;
+        NSMutableArray *list = [NSMutableArray arrayWithCapacity:11];
+        for (Pipeline q : p) [list addObject:(q ? (id)q : null)];
+        arr = list;
         st->pipes[@(key)] = arr;
     }
     auto at = [&](NSUInteger i) -> Pipeline { return (arr[i] != [NSNull null]) ? (Pipeline)arr[i] : nil; };
-    out->denseM1 = at(0);
-    out->denseM8 = at(1);
-    out->gemmMma = at(2);
-    out->gemmTensor = at(3);
-    out->moeGemv = at(4);
-    out->moeGroupedMma = at(5);
-    out->moeGroupedTensor = at(6);
+    for (NSUInteger i = 0; i < 3u; ++i) {
+        out->denseM1[i] = at(i);
+        out->moeGemv[i] = at(6u + i);
+    }
+    out->denseM8 = at(3);
+    out->gemmMma = at(4);
+    out->gemmTensor = at(5);
+    out->moeGroupedMma = at(9);
+    out->moeGroupedTensor = at(10);
     return true;
 }
 
@@ -1466,6 +1586,26 @@ bool force_simdgroup_mma() {
 }
 
 /* ---------- Host helpers ---------- */
+
+/* Dynamic threadgroup bytes of the F32 GEMV kernels: LUT copies (B only when its table differs) + K-split partials. */
+NSUInteger gemv_tg_bytes(bool glu, bool own_b, uint32_t nsg, uint32_t mb) {
+    return NSUInteger((own_b ? 8192u : 4096u) + (glu ? 2u : 1u) * nsg * mb * 16u * sizeof(float));
+}
+
+/* Split-K variant for the M=1 GEMV kernels (index into EpPipes::denseM1 / moeGemv; SG count = 4 << index).
+ * Aims for ~2048 SGs across the dispatch (about one resident wave on M5 Ultra; MoE decode with 512 TGs regresses
+ * at 8 SGs), keeps at least two tile pairs per SG, and skips variants that failed to build or exceed the
+ * pipeline's thread limit. */
+uint32_t splitk_variant(const Pipeline (&pipes)[3], uint32_t n_tg, uint32_t k_tiles) {
+    constexpr uint32_t kTargetSgs = 2048u;
+    const uint32_t tgs = std::max(n_tg, 1u);
+    const uint32_t want = std::min((kTargetSgs + tgs - 1u) / tgs, k_tiles / 4u);
+    for (uint32_t i = 2u; i > 0u; --i) {
+        const uint32_t sgs = 4u << i;
+        if (want >= sgs && pipes[i] && pipes[i].maxTotalThreadsPerThreadgroup >= 32u * sgs) return i;
+    }
+    return 0u;
+}
 
 void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTLResource> r1 = nil,
                    id<MTLResource> r2 = nil) {
@@ -1901,7 +2041,10 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
             }
             ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
             const uint32_t mb = (batch == 1u) ? 1u : 8u;
-            [e setComputePipelineState:(mb == 1u ? pp.denseM1 : pp.denseM8)];
+            const uint32_t n_tr = (out_rows + 15u) / 16u;
+            const uint32_t vi = (mb == 1u) ? splitk_variant(pp.denseM1, n_tr, ea.a_k_tiles) : 0u;
+            const uint32_t nsg = 4u << vi;
+            [e setComputePipelineState:(mb == 1u ? pp.denseM1[vi] : pp.denseM8)];
             bind_dense_weight(e, wa, 0u);
             bind_dense_weight(e, wb, 4u);
             [e setBuffer:xa_buf offset:xa_off atIndex:8];
@@ -1910,8 +2053,9 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
             [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
             [e setBuffer:by offset:off_y atIndex:12];
             [e setBytes:&ea length:sizeof(ea) atIndex:13];
-            [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, (batch + mb - 1u) / mb, 1u)
-              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ea.b_lut_same == 0u, nsg, mb) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(n_tr, (batch + mb - 1u) / mb, 1u)
+              threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];
             if (owned) [e endEncoding];
             return FTQ_OK;
         }
@@ -2201,7 +2345,10 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             bool owned = true, conc = false;
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_E_BACKEND;
-            [e setComputePipelineState:pp.moeGemv];
+            const uint32_t n_tr = (out_rows + 15u) / 16u;
+            const uint32_t vi = splitk_variant(pp.moeGemv, n_tr * n_pairs, ta.pc_max / 16u);
+            const uint32_t nsg = 4u << vi;
+            [e setComputePipelineState:pp.moeGemv[vi]];
             bind_moe_table(e, ta, 0u);
             bind_moe_table(e, tb, 5u);
             [e setBuffer:bids offset:off_ids atIndex:10];
@@ -2212,8 +2359,9 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             [e setBuffer:by offset:off_y atIndex:15];
             [e setBytes:&ma length:sizeof(ma) atIndex:16];
             [e setBytes:&ep length:sizeof(ep) atIndex:17];
-            [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, n_pairs, 1u)
-              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ep.b_lut_same == 0u, nsg, 1u) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(n_tr, n_pairs, 1u)
+              threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];
             if (owned) [e endEncoding];
             return FTQ_OK;
         }
@@ -2321,6 +2469,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             }
 
             [e setComputePipelineState:(want_tensor ? pp.moeGroupedTensor : pp.moeGroupedMma)];
+            if (want_tensor) [e setThreadgroupMemoryLength:(glu && ep.b_lut_same == 0u) ? 16384u : 12288u atIndex:0];
             bind_moe_table(e, ta, 0u);
             bind_moe_table(e, tb, 5u);
             [e setBuffer:work offset:off_mtiles atIndex:10];
