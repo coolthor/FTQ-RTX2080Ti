@@ -29,6 +29,9 @@ struct MoeTableView {
     id<MTLBuffer> blob, slots, row_rates_pool, scales_pool, lut_half2_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out;
+    bool uniform_rate;          /* all slots share (nc, fine_bits, LUT entries) and none is variable-rate */
+    uint16_t u_nc, u_fine_bits; /* valid iff uniform_rate */
+    uint32_t u_lut_entries;     /* valid iff uniform_rate */
 };
 
 /* Shared context pipelines reused by the fused epilogue paths. */

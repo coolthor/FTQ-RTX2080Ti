@@ -64,6 +64,23 @@ int ep_make_dense(ftq_metal_ctx *ctx, ftq::ThreadPool &pool, uint32_t rows, uint
     return 0;
 }
 
+/* Zero-copy dense tensor wrapping a serialized blob placed at a non-zero byte offset of a shared MTLBuffer. */
+int ep_make_blob_tensor(id<MTLDevice> dev, ftq_metal_ctx *ctx, const ftq::OwnedTensor &h, size_t byte_off,
+                        std::vector<id<MTLBuffer>> &keep, ftq_metal_tensor **out) {
+    auto tv = h.view();
+    uint64_t sz = 0u;
+    MCHECK(ftq_blob_size(&tv, &sz) == FTQ_OK, "ep blob tensor size");
+    std::vector<uint8_t> blob(sz);
+    MCHECK(ftq_blob_write(&tv, blob.data(), sz, &sz) == FTQ_OK, "ep blob tensor write");
+    id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)sz + byte_off options:MTLResourceStorageModeShared];
+    std::memcpy((uint8_t *)buf.contents + byte_off, blob.data(), (size_t)sz);
+    keep.push_back(buf);
+    MCHECK(ftq_metal_tensor_from_blob_buffer(ctx, blob.data(), (__bridge void *)buf, byte_off, sz, out) == FTQ_OK &&
+               *out != nullptr,
+           "ep blob tensor from_blob_buffer");
+    return 0;
+}
+
 /* Builds a tight-packed MoE table (blob_stride_bytes == 0) from host slot tensors. */
 /* Slot s of the table holds host tensor slots[(s + rot) % n] (rot > 0 reuses encodings for a distinct gate table). */
 int ep_make_moe_table(id<MTLDevice> dev, ftq_metal_ctx *ctx, std::vector<ftq::OwnedTensor> &slots, size_t rot,
@@ -257,7 +274,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         {"single+bcast x/y overlap", FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 3, -1, 0.f, 0.f, 2},
     };
 
-    auto run_dense = [&](EpTensors &set, const DenseCase &cs, uint32_t M, uint32_t gflags, uint32_t ec) -> int {
+    auto run_dense = [&](EpTensors &set, const DenseCase &cs, uint32_t M, uint32_t gflags, uint32_t ec,
+                         size_t boff) -> int {
         ftq_tensor wv = set.host[cs.w_idx].view();
         ftq_tensor gv{};
         if (cs.g_idx >= 0) gv = set.host[cs.g_idx].view();
@@ -304,32 +322,33 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         }
 
         /* GPU */
-        id<MTLBuffer> bx = newbuf(hx.size() * sizeof(float));
-        id<MTLBuffer> by = newbuf((size_t)M * ld_y * sizeof(float));
-        id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * sizeof(float));
-        id<MTLBuffer> bg = hg.empty() ? nil : newbuf(hg.size() * sizeof(float));
-        std::memcpy(bx.contents, hx.data(), hx.size() * sizeof(float));
-        if (bb) std::memcpy(bb.contents, hb.data(), hb.size() * sizeof(float));
-        if (bg) std::memcpy(bg.contents, hg.data(), hg.size() * sizeof(float));
+        id<MTLBuffer> bx = newbuf(hx.size() * sizeof(float) + boff);
+        id<MTLBuffer> by = newbuf((size_t)M * ld_y * sizeof(float) + boff);
+        id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * sizeof(float) + boff);
+        id<MTLBuffer> bg = hg.empty() ? nil : newbuf(hg.size() * sizeof(float) + boff);
+        std::memcpy((uint8_t *)bx.contents + boff, hx.data(), hx.size() * sizeof(float));
+        if (bb) std::memcpy((uint8_t *)bb.contents + boff, hb.data(), hb.size() * sizeof(float));
+        if (bg) std::memcpy((uint8_t *)bg.contents + boff, hg.data(), hg.size() * sizeof(float));
         std::vector<float> yinit((size_t)M * ld_y, kSent);
         if (cs.alias == 1) {
             for (uint32_t m = 0; m < M; ++m)
                 for (uint32_t r = 0; r < R; ++r) yinit[(size_t)m * ld_y + r] = hb[(size_t)m * ld_b + r];
         }
         id<MTLBuffer> ybuf = (cs.alias == 2) ? bx : by;
-        if (cs.alias != 2) std::memcpy(by.contents, yinit.data(), yinit.size() * sizeof(float));
+        if (cs.alias != 2) std::memcpy((uint8_t *)by.contents + boff, yinit.data(), yinit.size() * sizeof(float));
         void *bias_arg = cs.alias == 1 ? (__bridge void *)by : (bb ? (__bridge void *)bb : nullptr);
         id<MTLCommandBuffer> cmd = [q commandBuffer];
         ftq_status st = ftq_metal_encode_gemm_f32_ex(
             ctx, set.dev[cs.w_idx], cs.g_idx >= 0 ? set.dev[cs.g_idx] : nullptr, (__bridge void *)cmd, M,
-            (__bridge void *)bx, 0u, (ptrdiff_t)ld_x * 4, bias_arg, 0u, bg ? (__bridge void *)bg : nullptr, 0u, &ep,
-            (__bridge void *)ybuf, 0u, (ptrdiff_t)ld_y * 4, gflags);
+            (__bridge void *)bx, boff, (ptrdiff_t)ld_x * 4, bias_arg, bias_arg ? boff : 0u,
+            bg ? (__bridge void *)bg : nullptr, bg ? boff : 0u, &ep, (__bridge void *)ybuf, boff, (ptrdiff_t)ld_y * 4,
+            gflags);
         if (st != FTQ_OK) std::fprintf(stderr, "case %s M=%u flags=%u -> %d\n", cs.name, M, gflags, (int)st);
         MCHECK(st == FTQ_OK, "ep encode_gemm_f32_ex ok");
         [cmd commit];
         [cmd waitUntilCompleted];
         MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "ep dense cmd completed");
-        const float *gy = (const float *)ybuf.contents;
+        const float *gy = (const float *)((const uint8_t *)ybuf.contents + boff);
         const bool fp16 = (M > 8u) && (gflags & FTQ_GEMM_ALLOW_FP16);
         const float rel = fp16 ? 3e-2f : 3e-4f;
         const uint32_t u_off = packed ? ((cs.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) ? 0u : R) : 0u;
@@ -373,16 +392,34 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             if (rot_cfgs[rc] != 0u && (cs.w_idx >= 3 || cs.g_idx >= 3)) continue;
             for (uint32_t M : {1u, 6u, 64u}) {
                 for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
-                    if (run_dense(*set, cs, M, gf, EC) != 0) return 1;
+                    if (run_dense(*set, cs, M, gf, EC, 0u) != 0) return 1;
                     if (M > 8u && gf == FTQ_GEMM_ALLOW_FP16) {
                         /* Second pass forcing the simdgroup-MMA kernels (tensor path masks them on M5). */
                         setenv("FTQ_METAL_EPILOGUE_FORCE_MMA", "1", 1);
-                        int fr = run_dense(*set, cs, M, gf, EC);
+                        int fr = run_dense(*set, cs, M, gf, EC, 0u);
                         unsetenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
                         if (fr != 0) return 1;
                     }
                 }
             }
+        }
+        if (rot_cfgs[rc] == FTQ_F_ROT_IN_128) {
+            /* Zero-copy blob-backed ROT_IN tensors (non-zero payload/sign offsets) with 20-byte buffer offsets. */
+            EpTensors bset;
+            std::vector<id<MTLBuffer>> bkeep;
+            for (uint32_t i = 0; i < 3u; ++i) {
+                bset.host.push_back(rset.host[i]);
+                ftq_metal_tensor *bt = nullptr;
+                if (ep_make_blob_tensor(dev, ctx, rset.host[i], 256u + 64u * i, bkeep, &bt) != 0) return 1;
+                bset.dev.push_back(bt);
+            }
+            for (const DenseCase &cs : cases) {
+                if (cs.w_idx >= 3 || cs.g_idx >= 3) continue;
+                for (uint32_t M : {1u, 6u, 64u})
+                    for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16})
+                        if (run_dense(bset, cs, M, gf, EC, 20u) != 0) return 1;
+            }
+            for (ftq_metal_tensor *t : bset.dev) ftq_metal_tensor_destroy(t);
         }
         for (ftq_metal_tensor *t : rset.dev) ftq_metal_tensor_destroy(t);
     }
@@ -395,7 +432,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         const DenseCase mc = {"mixed-rot dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_BCAST, 0, 1, 0.f, 0.f, 0};
         for (uint32_t M : {1u, 6u, 64u})
             for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16})
-                if (run_dense(mix, mc, M, gf, 128u) != 0) return 1;
+                if (run_dense(mix, mc, M, gf, 128u, 0u) != 0) return 1;
         for (ftq_metal_tensor *t : mix.dev) ftq_metal_tensor_destroy(t);
     }
     std::printf("[INFO] 15b. Dense fused epilogue parity (single/dual/packed, 5 GLU ops, rotations, M=1/6/64) verified\n");
@@ -403,8 +440,9 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     /* 15c. MoE parity: T={1,40} x {F32, ALLOW_FP16} x {zero, SKIP_MISSING} x single/dual/packed + bias kinds */
     {
         const uint32_t MR = 48u, MC = 72u, NS = 6u, NL = 8u, TOPK = 4u, GROT = 2u;
-        std::vector<ftq::OwnedTensor> up_s, pk_s, upr_s;
-        auto make_slots = [&](std::vector<ftq::OwnedTensor> &dst, uint32_t rows, uint32_t flags, uint32_t seed) {
+        std::vector<ftq::OwnedTensor> up_s, pk_s, upr_s, uni_s, unipk_s;
+        auto make_slots = [&](std::vector<ftq::OwnedTensor> &dst, uint32_t rows, uint32_t flags, uint32_t seed,
+                              bool uniform = false) {
             for (uint32_t s = 0; s < NS; ++s) {
                 std::vector<float> w((size_t)rows * MC);
                 for (size_t i = 0; i < w.size(); ++i)
@@ -412,19 +450,23 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                 ftq_encode_opts eo{};
                 ftq_encode_opts_init(&eo);
                 eo.quality = FTQ_QUALITY_FAST;
-                uint16_t q3 = (s % 3u == 0u) ? 24u : 32u;
-                uint8_t lut = (s % 2u == 0u) ? FTQ_LUT_DEFAULT : FTQ_LUT_FP16_1024;
+                uint16_t q3 = (uniform || s % 3u != 0u) ? 32u : 24u;
+                uint8_t lut = (uniform || s % 2u == 0u) ? FTQ_LUT_DEFAULT : FTQ_LUT_FP16_1024;
                 dst.push_back(ftq::encode_f32(w.data(), rows, MC, q3, flags, FTQ_QUALITY_FAST, &pool, &eo, lut));
             }
         };
         make_slots(up_s, MR, 0u, 1u);
         make_slots(pk_s, 2u * MR, 0u, 3u);
         make_slots(upr_s, MR, FTQ_F_ROT_BOTH_128, 4u);
+        make_slots(uni_s, MR, 0u, 6u, true);   /* uniform-rate tables -> function-constant specialised pipelines */
+        make_slots(unipk_s, 2u * MR, 0u, 7u, true);
         std::vector<id<MTLBuffer>> keep;
         ftq_metal_moe_table *t_up = nullptr, *t_gate = nullptr, *t_pk = nullptr, *t_upr = nullptr, *t_gater = nullptr;
+        ftq_metal_moe_table *t_uni = nullptr, *t_unig = nullptr, *t_unipk = nullptr;
         if (ep_make_moe_table(dev, ctx, up_s, 0u, keep, &t_up) || ep_make_moe_table(dev, ctx, up_s, GROT, keep, &t_gate) ||
             ep_make_moe_table(dev, ctx, pk_s, 0u, keep, &t_pk) || ep_make_moe_table(dev, ctx, upr_s, 0u, keep, &t_upr) ||
-            ep_make_moe_table(dev, ctx, upr_s, GROT, keep, &t_gater))
+            ep_make_moe_table(dev, ctx, upr_s, GROT, keep, &t_gater) || ep_make_moe_table(dev, ctx, uni_s, 0u, keep, &t_uni) ||
+            ep_make_moe_table(dev, ctx, uni_s, GROT, keep, &t_unig) || ep_make_moe_table(dev, ctx, unipk_s, 0u, keep, &t_unipk))
             return 1;
         int32_t h_e2s[NL];
         for (uint32_t e = 0; e < NL; ++e) h_e2s[e] = (e < NS) ? (int32_t)((e * 5u) % NS) : -1;
@@ -486,7 +528,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         struct MoeCase {
             const char *name;
             uint32_t glu, ep_flags, bk, gbk;
-            int kind;   /* 0 single(up), 1 dual(up, gate), 2 packed, 3 rotated dual (general path) */
+            int kind;   /* 0 single, 1 dual, 2 packed, 3 rotated dual, 4 rotated single, 5/6/7 uniform single/dual/packed */
             int alias;  /* 1 = bias == y in-place residual */
         };
         const MoeCase mcases[] = {
@@ -499,17 +541,39 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
              FTQ_BIAS_NONE, FTQ_BIAS_NONE, 2, 0},
             {"moe rotated dual swiglu_clamp", FTQ_GLU_SWIGLU_CLAMP, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 3, 0},
             {"moe rotated single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 4, 0},
+            {"moe uniform single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 5, 0},
+            {"moe uniform dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_EXPERT, 6, 0},
+            {"moe uniform packed geglu", FTQ_GLU_GEGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE, 7, 0},
+        };
+        auto tbl_a = [&](int kind) -> const ftq_metal_moe_table * {
+            const ftq_metal_moe_table *m[8] = {t_up, t_up, t_pk, t_upr, t_upr, t_uni, t_uni, t_unipk};
+            return m[kind];
+        };
+        auto tbl_g = [&](int kind) -> const ftq_metal_moe_table * {
+            return kind == 1 ? t_gate : (kind == 3 ? t_gater : (kind == 6 ? t_unig : nullptr));
+        };
+        auto host_a = [&](int kind) -> std::vector<ftq::OwnedTensor> & {
+            std::vector<ftq::OwnedTensor> *m[8] = {&up_s, &up_s, &pk_s, &upr_s, &upr_s, &uni_s, &uni_s, &unipk_s};
+            return *m[kind];
+        };
+        auto host_g = [&](int kind) -> std::vector<ftq::OwnedTensor> * {
+            return kind == 1 ? &up_s : (kind == 3 ? &upr_s : (kind == 6 ? &uni_s : nullptr));
         };
 
         struct MoeIo {
-            uint32_t T, ld_xt, ld_ys, ld_yt, ld_bs, ld_bt;
+            uint32_t T, nx, ld_xs, ld_xt, ld_ys, ld_yt, ld_bs, ld_bt;
+            bool use_e2s;
             std::vector<int32_t> ids;
             std::vector<float> hx, hb, hg, yinit;
             id<MTLBuffer> bids, bx, by, bb, bg;
         };
-        auto setup_io = [&](MoeIo &io, const MoeCase &cs, uint32_t T, uint32_t seed) {
+        auto setup_io = [&](MoeIo &io, const MoeCase &cs, uint32_t T, uint32_t seed, uint32_t nx = 1u,
+                            bool use_e2s = true) {
             io.T = T;
-            io.ld_xt = MC + 3u;
+            io.nx = nx;
+            io.use_e2s = use_e2s;
+            io.ld_xs = MC + 3u;
+            io.ld_xt = nx * io.ld_xs + 1u;
             io.ld_ys = MR + 6u;
             io.ld_yt = TOPK * io.ld_ys + 2u;
             io.ld_bs = (cs.alias == 1) ? io.ld_ys : MR + 4u;
@@ -517,16 +581,17 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             io.ids.resize((size_t)T * TOPK);
             for (uint32_t t = 0; t < T; ++t)
                 for (uint32_t k = 0; k < TOPK; ++k) {
-                    int32_t id = (int32_t)((t * 3u + k * 7u + seed) % (NL + 1u));
-                    if (id == (int32_t)NL) id = -1;           /* negative id -> missing */
-                    if ((t + k) % 11u == 5u) id = (int32_t)NL + 3; /* out of range -> missing */
+                    const uint32_t n_ids = use_e2s ? NL : NS;
+                    int32_t id = (int32_t)((t * 3u + k * 7u + seed) % (n_ids + 1u));
+                    if (id == (int32_t)n_ids) id = -1;           /* negative id -> missing */
+                    if ((t + k) % 11u == 5u) id = (int32_t)n_ids + 3; /* out of range -> missing */
                     io.ids[(size_t)t * TOPK + k] = id;
                 }
             io.hx.assign((size_t)T * io.ld_xt, 0.0f);
             fill(io.hx, seed + T, 0.3f);
             auto bias_len = [&](uint32_t kind, uint32_t ld_s, uint32_t ld_t) -> size_t {
                 if (kind == FTQ_BIAS_BCAST) return MR;
-                if (kind == FTQ_BIAS_EXPERT) return (size_t)NL * ld_s;
+                if (kind == FTQ_BIAS_EXPERT) return (size_t)(use_e2s ? NL : NS) * ld_s;
                 if (kind == FTQ_BIAS_FULL) return (size_t)(T - 1u) * ld_t + (size_t)(TOPK - 1u) * ld_s + MR;
                 return 0u;
             };
@@ -559,8 +624,9 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             d.flags = flags;
             d.n_tokens = io.T;
             d.top_k = TOPK;
-            d.n_x_slots = 1u;
-            d.n_logical_experts = NL;
+            d.n_x_slots = io.nx;
+            d.n_logical_experts = io.use_e2s ? NL : 0u;
+            d.x_slot_stride_bytes = (uint64_t)io.ld_xs * 4u;
             d.x_token_stride_bytes = (uint64_t)io.ld_xt * 4u;
             d.y_slot_stride_bytes = (uint64_t)io.ld_ys * 4u;
             d.y_token_stride_bytes = (uint64_t)io.ld_yt * 4u;
@@ -575,13 +641,14 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             return ep;
         };
         auto encode_case = [&](id<MTLCommandBuffer> cmd, const MoeCase &cs, MoeIo &io, uint32_t flags) -> ftq_status {
-            const ftq_metal_moe_table *ta = cs.kind == 2 ? t_pk : ((cs.kind >= 3) ? t_upr : t_up);
-            const ftq_metal_moe_table *tg = cs.kind == 1 ? t_gate : (cs.kind == 3 ? t_gater : nullptr);
+            const ftq_metal_moe_table *ta = tbl_a(cs.kind);
+            const ftq_metal_moe_table *tg = tbl_g(cs.kind);
             ftq_moe_gemm_desc d = make_desc(io, flags);
             ftq_epilogue_desc ep = make_ep(cs, io);
             void *bias = cs.alias == 1 ? (__bridge void *)io.by : (io.bb ? (__bridge void *)io.bb : nullptr);
             return ftq_metal_encode_moe_gemm_f32_ex(ctx, ta, tg, (__bridge void *)cmd, &d, (__bridge void *)io.bids, 0u,
-                                                    (__bridge void *)b_e2s, 0u, (__bridge void *)io.bx, 0u, bias, 0u,
+                                                    io.use_e2s ? (__bridge void *)b_e2s : nullptr, 0u,
+                                                    (__bridge void *)io.bx, 0u, bias, 0u,
                                                     io.bg ? (__bridge void *)io.bg : nullptr, 0u, &ep,
                                                     (__bridge void *)io.by, 0u);
         };
@@ -591,14 +658,15 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             const bool fp16 = (flags & FTQ_GEMM_ALLOW_FP16) && (n_pairs > NS || io.T >= 16u);
             const float rel = fp16 ? 3e-2f : 3e-4f;
             const float *gy = (const float *)io.by.contents;
-            std::vector<ftq::OwnedTensor> &A = cs.kind == 2 ? pk_s : ((cs.kind >= 3) ? upr_s : up_s);
-            std::vector<ftq::OwnedTensor> *G = cs.kind == 1 ? &up_s : (cs.kind == 3 ? &upr_s : nullptr);
-            const bool packed = cs.kind == 2;
+            std::vector<ftq::OwnedTensor> &A = host_a(cs.kind);
+            std::vector<ftq::OwnedTensor> *G = host_g(cs.kind);
+            const bool packed = (cs.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
             const bool swapped = (cs.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
             for (uint32_t t = 0; t < io.T; ++t) {
                 for (uint32_t k = 0; k < TOPK; ++k) {
                     int32_t raw = io.ids[(size_t)t * TOPK + k];
-                    int32_t slot = (raw >= 0 && (uint32_t)raw < NL) ? h_e2s[raw] : -1;
+                    int32_t slot = io.use_e2s ? ((raw >= 0 && (uint32_t)raw < NL) ? h_e2s[raw] : -1)
+                                              : ((raw >= 0 && (uint32_t)raw < NS) ? raw : -1);
                     const float *yp = gy + (size_t)t * io.ld_yt + (size_t)k * io.ld_ys;
                     const float *y0 = io.yinit.data() + (size_t)t * io.ld_yt + (size_t)k * io.ld_ys;
                     for (uint32_t r = MR; r < io.ld_ys; ++r)
@@ -610,7 +678,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                         }
                         continue;
                     }
-                    const float *xp = io.hx.data() + (size_t)t * io.ld_xt;
+                    const float *xp = io.hx.data() + (size_t)t * io.ld_xt + (size_t)(k % io.nx) * io.ld_xs;
                     auto bias_row = [&](uint32_t kind, const std::vector<float> &h) -> const float * {
                         if (kind == FTQ_BIAS_BCAST) return h.data();
                         if (kind == FTQ_BIAS_EXPERT) return h.data() + (size_t)raw * io.ld_bs;
@@ -664,6 +732,21 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                             if (verify_case(cs, io, flags) != 0) return 1;
                         }
                     }
+                }
+            }
+        }
+        /* n_x_slots == top_k (per-slot x rows) and EXPERT bias indexed by raw slot id (no expert_to_slot). */
+        for (int ci : {0, 2, 4, 6, 9}) {
+            for (uint32_t T : {1u, 40u}) {
+                for (uint32_t f16 : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                    MoeIo io;
+                    setup_io(io, mcases[ci], T, 29u + T, TOPK, false);
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(encode_case(cmd, mcases[ci], io, f16) == FTQ_OK, "moe ex nx=top_k / no-e2s encode ok");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "moe ex nx=top_k cmd completed");
+                    if (verify_case(mcases[ci], io, f16) != 0) return 1;
                 }
             }
         }
@@ -724,6 +807,9 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         ftq_metal_moe_table_destroy(t_pk);
         ftq_metal_moe_table_destroy(t_upr);
         ftq_metal_moe_table_destroy(t_gater);
+        ftq_metal_moe_table_destroy(t_uni);
+        ftq_metal_moe_table_destroy(t_unig);
+        ftq_metal_moe_table_destroy(t_unipk);
     }
 
     for (ftq_metal_tensor *t : base.dev) ftq_metal_tensor_destroy(t);

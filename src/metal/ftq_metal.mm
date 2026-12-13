@@ -5458,6 +5458,18 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeT
     out->pc_max = tbl->pc_max;
     out->has_rot_in = tbl->has_rot_in;
     out->has_rot_out = tbl->has_rot_out;
+    out->uniform_rate = false;
+    out->u_nc = 0u;
+    out->u_fine_bits = 0u;
+    out->u_lut_entries = 0u;
+    if (tbl->uniform_rate && tbl->max_slots > 0u && tbl->slots_buf &&
+        tbl->slots_buf.storageMode == MTLStorageModeShared && tbl->slots_buf.length >= sizeof(MetalMoeSlot)) {
+        const MetalMoeSlot *s0 = static_cast<const MetalMoeSlot *>(tbl->slots_buf.contents);
+        out->uniform_rate = true;
+        out->u_nc = s0->nc;
+        out->u_fine_bits = s0->fine_bits;
+        out->u_lut_entries = s0->lut_mask + 1u;
+    }
     return true;
 }
 
