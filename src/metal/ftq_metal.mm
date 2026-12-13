@@ -5393,3 +5393,90 @@ ftq_status ftq_metal_encode_moe_gemm_f32(
         return FTQ_OK;
     }
 }
+
+/* ---------- Internal bridge accessors for the fused epilogue TU (ftq_metal_epilogue.mm) ---------- */
+#include "ftq_metal_bridge.hpp"
+
+namespace ftq_metal_bridge {
+
+id<MTLDevice> ctx_device(const ftq_metal_ctx *c) {
+    return c ? c->device : nil;
+}
+
+id ctx_lifetime_anchor(const ftq_metal_ctx *c) {
+    return c ? (id)c->cache : nil;
+}
+
+bool ctx_has_tensor_ops(const ftq_metal_ctx *c) {
+    return c && c->hasTensor && c->libraryTensor != nil;
+}
+
+id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which) {
+    if (!c) return nil;
+    switch (which) {
+        case CtxPipe::f32_strided_pad_fwht_batch: return c->f32StridedPadFwhtBatch;
+        case CtxPipe::f32_strided_pad_fwht_scale_f16_batch: return c->f32StridedPadFwhtScaleF16Batch;
+        case CtxPipe::moe_zero_u32: return c->moeZeroU32;
+        case CtxPipe::moe_hist_pairs: return c->moeHistPairs;
+        case CtxPipe::moe_scan_emit_tiles: return c->moeScanEmitTiles;
+        case CtxPipe::moe_scatter_pairs: return c->moeScatterPairs;
+        case CtxPipe::moe_prep_sorted_f16: return c->moePrepSortedF16;
+        case CtxPipe::moe_zero_missing_f32: return c->moeZeroMissingF32;
+    }
+    return nil;
+}
+
+bool tensor_view(const ftq_metal_ctx *c, const ftq_metal_tensor *w, TensorView *out) {
+    if (!c || !w || w->owner != c || !out) return false;
+    out->payload = w->payload;
+    out->tile_row_rates = w->tile_row_rates;
+    out->scales = w->scales;
+    out->lut_half2 = w->lutHalf2;
+    out->in_signs = w->inSigns;
+    out->out_signs = w->outSigns;
+    out->payload_offset_bytes = w->payload_offset_bytes;
+    out->in_signs_offset = w->inSignsOffset;
+    out->out_signs_offset = w->outSignsOffset;
+    out->fmt = w->fmt;
+    out->pr = w->pr;
+    out->pc = w->pc;
+    out->lut_entries = w->lutEntries;
+    return true;
+}
+
+bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeTableView *out) {
+    if (!c || !tbl || tbl->owner != c || !out) return false;
+    out->blob = tbl->blob_buf;
+    out->slots = tbl->slots_buf;
+    out->row_rates_pool = tbl->row_rates_pool;
+    out->scales_pool = tbl->scales_pool;
+    out->lut_half2_pool = tbl->lut_half2_pool;
+    out->max_slots = tbl->max_slots;
+    out->rows = tbl->rows;
+    out->cols = tbl->cols;
+    out->pr_max = tbl->pr_max;
+    out->pc_max = tbl->pc_max;
+    out->has_rot_in = tbl->has_rot_in;
+    out->has_rot_out = tbl->has_rot_out;
+    return true;
+}
+
+id<MTLBuffer> checkout_scratch(const ftq_metal_ctx *c, id<MTLCommandBuffer> cmd, size_t bytes) {
+    return ::checkout_scratch(c, cmd, bytes);
+}
+
+id<MTLComputeCommandEncoder> acquire_encoder(const ftq_metal_ctx *c, id<MTLCommandBuffer> cmd,
+                                            bool *out_owned, bool *out_concurrent) {
+    return ::acquire_encoder(c, cmd, out_owned, out_concurrent);
+}
+
+const char *shader_source(ShaderPart part) {
+    switch (part) {
+        case ShaderPart::common: return shader_common;
+        case ShaderPart::main: return shader_main;
+        case ShaderPart::tensor: return shader_tensor;
+    }
+    return nullptr;
+}
+
+} // namespace ftq_metal_bridge

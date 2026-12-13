@@ -170,7 +170,7 @@ endif()
 # Optional Apple Metal Backend
 if(FTQ_ENABLE_METAL AND APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/ftq_metal.mm")
     enable_language(OBJCXX)
-    add_library(ftq_metal SHARED src/metal/ftq_metal.mm)
+    add_library(ftq_metal SHARED src/metal/ftq_metal.mm src/metal/ftq_metal_epilogue.mm)
     set_target_properties(ftq_metal PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION 1
