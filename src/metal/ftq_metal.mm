@@ -649,122 +649,145 @@ kernel void gemv_f32_precise_f16_io(device const uint *payload [[buffer(0)]], de
     precise_gemv(payload, tile_row_rates, stored_row_scales, x, y, cfg, lut32, group, sg, lane, lut_tg, partial);
 }
 
+// M=1 GEMV row accumulators. Within a tile row, fine_delta and the code bias are constant, so
+//   sum_k (coarse + fine_delta * (u - bias)) * x == sum_k coarse * x + fine_delta * sum_k (u * x - bias * x).
+// Compile-time fb == 1 / fb == 3 use this factored form: the tile's coarse dot and raw fine-code dots carry no
+// per-pair bias subtract, fine_delta multiply or multi-plane shift/OR assembly; the bias is folded once per tile
+// (bounded cancellation, FP32 error stays ~1e-7) and fine_delta once per K chain in gemv_row_acc_finish. 1-bit
+// planes accumulate the signed dot sum (2 * u1 - 1) * x, which needs no x sum. Other rates keep the fused per-pair
+// FMA, which measured faster on M5 Ultra (factored fb 2 / 4 / 6 were 0.5-3% slower: no ALU win, more live state).
+struct GemvRowAcc {
+    float c;   // coarse dot (plus the fused fine term on non-factored rates)
+    float f;   // factored centered fine-code dot (fine_delta not applied)
+};
+
+inline GemvRowAcc gemv_row_acc_zero() {
+    GemvRowAcc a;
+    a.c = 0.0f;
+    a.f = 0.0f;
+    return a;
+}
+
+inline bool gemv_fine_factored(uint fb, bool fb_static) {
+    return fb_static && (fb == 1u || fb == 3u);
+}
+
+inline float gemv_row_acc_finish(thread const GemvRowAcc &a, uint fb, bool fb_static, float fine_delta) {
+    return gemv_fine_factored(fb, fb_static) ? fma(fine_delta, a.f, a.c) : a.c;
+}
+
+inline float2 signed_bit_pair(uint m, float2 xp) {
+    return select(-xp, xp, bool2((m & 1u) != 0u, (m & 2u) != 0u));
+}
+
+// Accumulates one 16-col tile of row r into a (xv = the tile's 16 x values). fb_static marks a compile-time fine
+// rate (variable-rate rows use the fused generic path).
 template <typename LutPtr>
-inline void eval_tile_two_pairs_f32(LutPtr lut2, uint lshift, uint lmask,
-                                    uint st0, uint st1, uint p0, uint fb,
-                                    uint f4_lo, uint f4_hi, uint f2_w, uint f1_m,
-                                    float bias, float fine_delta, float4 xv,
-                                    thread float2 &hc) {
-    uint p1 = p0 + 1u;
-    uint h0 = st0 * 0x61C88647u;
-    float2 w0 = float2(as_type<half2>(lut2[(h0 >> lshift) & lmask] ^ (h0 & 0x80008000u)));
-    uint h1 = st1 * 0x61C88647u;
-    float2 w1 = float2(as_type<half2>(lut2[(h1 >> lshift) & lmask] ^ (h1 & 0x80008000u)));
+inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
+                                  uint r, uint half_base, uint prev_lane,
+                                  uint nc, uint fb, bool fb_static, float fine_delta,
+                                  thread const RingRowPlan &rp,
+                                  uint lshift, uint lmask,
+                                  thread const float4 *xv, thread GemvRowAcc &a) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
     if (fb) {
-        uint2 u0(0u), u1(0u);
+        device const uint *plane = tile + (nc >> 1);
         if (fb & 4u) {
-            uint w4_0 = (p0 < 4u ? f4_lo : f4_hi) >> (8u * (p0 & 3u));
-            u0 = uint2(w4_0, w4_0 >> 4u) & 15u;
-            uint w4_1 = (p1 < 4u ? f4_lo : f4_hi) >> (8u * (p1 & 3u));
-            u1 = uint2(w4_1, w4_1 >> 4u) & 15u;
+            f4_lo = plane[r];
+            f4_hi = plane[16u + r];
+            plane += 32;
         }
         if (fb & 2u) {
-            uint w2_0 = f2_w >> (4u * p0);
-            u0 |= (uint2(w2_0, w2_0 >> 2u) & 3u) << (fb & 4u);
-            uint w2_1 = f2_w >> (4u * p1);
-            u1 |= (uint2(w2_1, w2_1 >> 2u) & 3u) << (fb & 4u);
+            f2_w = plane[r];
+            plane += 16;
         }
         if (fb & 1u) {
-            uint w1_0 = f1_m >> (2u * p0);
-            u0 |= (uint2(w1_0, w1_0 >> 1u) & 1u) << (fb & 6u);
-            uint w1_1 = f1_m >> (2u * p1);
-            u1 |= (uint2(w1_1, w1_1 >> 1u) & 1u) << (fb & 6u);
+            f1_m = ((device const ushort *)plane)[r];
         }
-        w0 = fma(float2(u0) - bias, fine_delta, w0);
-        w1 = fma(float2(u1) - bias, fine_delta, w1);
     }
-    hc = fma(w0, xv.xy, hc);
-    hc = fma(w1, xv.zw, hc);
+    bool factored = gemv_fine_factored(fb, fb_static);
+    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
+    // hf: fb == 3 2-bit plane dot; hs: 1-bit plane signed dot.
+    float2 hc(0.0f), hf(0.0f), hs(0.0f);
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        float2 w = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
+        float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+        if (factored && fb == 1u) {
+            hs += signed_bit_pair(f1_m >> (2u * p), xp);
+        } else if (fb && !factored) {
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(b, b >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w2 = f2_w >> (4u * p);
+                u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint m = f1_m >> (2u * p);
+                u |= (uint2(m, m >> 1u) & 1u) << (fb & 6u);
+            }
+            w = fma(float2(u) - bias, fine_delta, w);
+        }
+        hc = fma(w, xp, hc);
+    }
+    a.c += hc.x + hc.y;
+    if (factored) {
+        if (fb == 1u) {
+            a.f = fma(0.5f, hs.x + hs.y, a.f);
+        } else {
+            // fb == 3 measured faster with its plane dots in a second pass (fb == 1 inside the coarse pass).
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                uint w2 = f2_w >> (4u * p);
+                hf = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf);
+                hs += signed_bit_pair(f1_m >> (2u * p), xp);
+            }
+            float4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]);
+            float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            a.f += fma(-1.5f, xs, hf.x + hf.y) + 2.0f * (hs.x + hs.y);
+        }
+    }
 }
 
 template <typename LutPtr, typename XPtr>
-inline float eval_tile_row_xptr_f32(device const uint *tile, LutPtr lut2,
-                                    uint r, uint half_base, uint prev_lane,
-                                    uint nc, uint fb, float fine_delta,
-                                    thread const RingRowPlan &rp,
-                                    uint lshift, uint lmask,
-                                    XPtr xp) {
-    uint st[8];
-    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
-    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
-    if (fb) {
-        device const uint *plane = tile + (nc >> 1);
-        if (fb & 4u) {
-            f4_lo = plane[r];
-            f4_hi = plane[16u + r];
-            plane += 32;
-        }
-        if (fb & 2u) {
-            f2_w = plane[r];
-            plane += 16;
-        }
-        if (fb & 1u) {
-            f1_m = ((device const ushort *)plane)[r];
-        }
-    }
-    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
-    float2 hc(0.0f);
-    #pragma unroll
-    for (uint j = 0u; j < 4u; ++j) {
-        eval_tile_two_pairs_f32(lut2, lshift, lmask, st[2u * j], st[2u * j + 1u], 2u * j,
-                                fb, f4_lo, f4_hi, f2_w, f1_m, bias, fine_delta, xp[j], hc);
-    }
-    return hc.x + hc.y;
+inline void eval_tile_row_xptr_acc(device const uint *tile, LutPtr lut2,
+                                   uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, bool fb_static, float fine_delta,
+                                   thread const RingRowPlan &rp,
+                                   uint lshift, uint lmask,
+                                   XPtr xp, thread GemvRowAcc &a) {
+    float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
 }
 
 template <typename LutPtr>
-inline float eval_tile_row_xvec_f32(device const uint *tile, LutPtr lut2,
-                                    uint r, uint half_base, uint prev_lane,
-                                    uint nc, uint fb, float fine_delta,
-                                    thread const RingRowPlan &rp,
-                                    uint lshift, uint lmask,
-                                    device const float *x_src, uint c0, uint x_limit) {
-    uint st[8];
-    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
-    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
-    if (fb) {
-        device const uint *plane = tile + (nc >> 1);
-        if (fb & 4u) {
-            f4_lo = plane[r];
-            f4_hi = plane[16u + r];
-            plane += 32;
-        }
-        if (fb & 2u) {
-            f2_w = plane[r];
-            plane += 16;
-        }
-        if (fb & 1u) {
-            f1_m = ((device const ushort *)plane)[r];
-        }
-    }
-    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
-    float2 hc(0.0f);
+inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
+                                   uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, bool fb_static, float fine_delta,
+                                   thread const RingRowPlan &rp,
+                                   uint lshift, uint lmask,
+                                   device const float *x_src, uint c0, uint x_limit, thread GemvRowAcc &a) {
+    float4 xv[4];
     #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
         uint base = c0 + 4u * j;
-        float4 xv(
-            (base + 0u < x_limit) ? x_src[base + 0u] : 0.0f,
-            (base + 1u < x_limit) ? x_src[base + 1u] : 0.0f,
-            (base + 2u < x_limit) ? x_src[base + 2u] : 0.0f,
-            (base + 3u < x_limit) ? x_src[base + 3u] : 0.0f);
-        eval_tile_two_pairs_f32(lut2, lshift, lmask, st[2u * j], st[2u * j + 1u], 2u * j,
-                                fb, f4_lo, f4_hi, f2_w, f1_m, bias, fine_delta, xv, hc);
+        xv[j] = float4((base + 0u < x_limit) ? x_src[base + 0u] : 0.0f,
+                       (base + 1u < x_limit) ? x_src[base + 1u] : 0.0f,
+                       (base + 2u < x_limit) ? x_src[base + 2u] : 0.0f,
+                       (base + 3u < x_limit) ? x_src[base + 3u] : 0.0f);
     }
-    return hc.x + hc.y;
+    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
 }
 
 // Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K (host sizes NSG so each half-SG walks a short
-// K chain, hiding DRAM latency), 4 KB half2 LUT, fused single-pass coarse+fine FMA.
+// K chain, hiding DRAM latency), 4 KB half2 LUT, factored coarse + fine accumulation (GemvRowAcc).
 template <typename LutPtr>
 inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
                               device const float *stored_row_scales, device const float4 *x, device float *y,
@@ -783,12 +806,13 @@ inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRa
     RingRowPlan rp{};
     if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
 
-    float acc = 0.0f;
+    GemvRowAcc ra = gemv_row_acc_zero();
     for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 2u * nsg) {
         device const uint *tile = payload + row.word_offset + ulong(k) * stride_words;
-        acc += eval_tile_row_xptr_f32(tile, lut2, r, half_base, prev_lane, nc, fb, row.fine_delta,
-                                      rp, lut_shift, lut_mask, x + 4u * k);
+        eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
+                               rp, lut_shift, lut_mask, x + 4u * k, ra);
     }
+    float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
     acc += simd_shuffle_xor(acc, 16u);
     if (lane < 16u) partial[sg][r] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -930,7 +954,7 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
     if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
 
     device const uint *tile_base = payload + row.word_offset;
-    float acc = 0.0f;
+    GemvRowAcc ra = gemv_row_acc_zero();
     for (uint b0 = 0u, n_blocks = cfg.w >> 7; b0 < n_blocks; b0 += nsg) {
         uint bx = b0 + sg;
         if (bx < n_blocks) {
@@ -953,11 +977,12 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
         uint k_end = min(k_base + 8u * nsg, cfg.x);
         for (uint k = k_base + 2u * sg + (lane >> 4); k < k_end; k += 2u * nsg) {
             device const uint *tile = tile_base + ulong(k) * stride_words;
-            acc += eval_tile_row_xptr_f32(tile, lut2, r, half_base, prev_lane, nc, fb, row.fine_delta,
-                                          rp, lut_shift, lut_mask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u));
+            eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
+                                   rp, lut_shift, lut_mask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u), ra);
         }
         if (b0 + nsg < n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
     acc += simd_shuffle_xor(acc, 16u);
     if (lane < 16u) partial[sg][r] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2130,7 +2155,7 @@ inline void moe_gemv_eval_impl(device const uint *payload_words,
     uint k_tiles = sl.pc / 16u;
     uint x_limit = ma.x_is_rot_buf ? sl.pc : ma.valid_cols;
     bool aligned_x16 = (ulong(x_src) & 15ull) == 0ull;
-    float acc = 0.0f;
+    GemvRowAcc ra = gemv_row_acc_zero();
     if (allow_rot && !ma.x_is_rot_buf && ((sl.flags & 1u) != 0u)) {
         device const uchar *sin = signs_base + sl.signs_in_off_bytes;
         for (uint b0 = 0u, n_blocks = sl.pc >> 7; b0 < n_blocks; b0 += nsg) {
@@ -2155,8 +2180,8 @@ inline void moe_gemv_eval_impl(device const uint *payload_words,
             uint k_end = min(k_base + 8u * nsg, k_tiles);
             for (uint k = k_base + 2u * sg + (lane >> 4); k < k_end; k += 2u * nsg) {
                 device const uint *tile = slot_payload + row.word_offset + ulong(k) * stride_words;
-                acc += eval_tile_row_xptr_f32(tile, lut2, r, half_base, prev_lane, nc, fb, row.fine_delta,
-                                              rp, lshift, lmask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u));
+                eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, uniform, row.fine_delta,
+                                       rp, lshift, lmask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u), ra);
             }
             if (b0 + nsg < n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -2165,14 +2190,15 @@ inline void moe_gemv_eval_impl(device const uint *payload_words,
             device const uint *tile = slot_payload + row.word_offset + ulong(k) * stride_words;
             uint c0 = k * 16u;
             if (aligned_x16 && c0 + 16u <= x_limit) {
-                acc += eval_tile_row_xptr_f32(tile, lut2, r, half_base, prev_lane, nc, fb, row.fine_delta,
-                                              rp, lshift, lmask, (device const float4 *)(x_src + c0));
+                eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, uniform, row.fine_delta,
+                                       rp, lshift, lmask, (device const float4 *)(x_src + c0), ra);
             } else {
-                acc += eval_tile_row_xvec_f32(tile, lut2, r, half_base, prev_lane, nc, fb, row.fine_delta,
-                                              rp, lshift, lmask, x_src, c0, x_limit);
+                eval_tile_row_xvec_acc(tile, lut2, r, half_base, prev_lane, nc, fb, uniform, row.fine_delta,
+                                       rp, lshift, lmask, x_src, c0, x_limit, ra);
             }
         }
     }
+    float acc = gemv_row_acc_finish(ra, fb, uniform, row.fine_delta);
     acc += simd_shuffle_xor(acc, 16u);
     if (lane < 16u) partial[sg][r] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
