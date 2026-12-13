@@ -38,7 +38,7 @@ cmake --build benchmarks/build -j 4
 ./benchmarks/build/bench_vs_gguf --model all --prefill 128 --cold-mb 256 --iters 3 --threads 4
 ```
 
-## Full GPU-EXACT Model Comparison (Unrotated Default; pass `--rot` to enable FWHT-128)
+## Full GPU-EXACT Model Comparison (Unrotated Default; pass `--hadamard` to enable FWHT-128)
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
@@ -47,11 +47,11 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_g
 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
   --model inkling2-mini --out-dir benchmarks/.cache/inkling2_exact --dist gaussian
 
-# Decode (M=1) + Prefill (M=512)
+# Decode (M=1) + Prefill (M=512), W8A8 enabled by default on CUDA
 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
 ./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512
 
-# With FTQ W8A8 MMA enabled
-GGML_CUDA_FTQ_W8A8=1 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
-GGML_CUDA_FTQ_W8A8=1 ./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512
+# Optional: disable W8A8 MMA (or pass --hadamard for FWHT-128 standalone CPU runs)
+GGML_CUDA_FTQ_W8A8=0 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
+./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --hadamard --prefill 128 --iters 2
 ```

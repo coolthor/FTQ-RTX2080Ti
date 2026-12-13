@@ -88,7 +88,698 @@ __global__ void __launch_bounds__(256) check_moe_i8_actual_overflow_kernel(
     }
 }
 
+template<int NC, int FB, bool FullTile>
+__global__ void __launch_bounds__(256) moe_gemv_f32_kernel(
+    uint32_t n_pairs, uint32_t top_k, uint32_t n_x_slots,
+    uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const Weights *d_experts, const unsigned *d_expert_pr, const uint8_t * const *d_signs_in,
+    const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
+    const float *d_x_rot, unsigned pc_max,
+    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    float *d_y_rot, unsigned pr_max,
+    unsigned rows, unsigned cols, bool skip_missing) {
+    __shared__ float2 lut_f2[FTQ_LUT_MAX_ENTRIES];
+    __shared__ FineStorage<FB> fs;
+    __shared__ float partials[2][4][16];
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    unsigned sub = warp >> 2, lw = warp & 3u;
+    unsigned tr = blockIdx.x * 2u + sub;
+    const float2 *prev_lut = nullptr;
+    if constexpr (FB > 0) {
+        init_fine_tables(fs.ft, unsigned(FB), tid);
+    } else if constexpr (FB < 0) {
+        init_fine_tables(fs.ft, 1u, tid);
+        init_fine_tables(fs.ft, 2u, tid);
+        init_fine_tables(fs.ft, 3u, tid);
+        init_fine_tables(fs.ft, 4u, tid);
+        __syncthreads();
+    }
+
+    for (uint64_t pair = blockIdx.y; pair < uint64_t(n_pairs); pair += gridDim.y) {
+        uint32_t t = uint32_t(pair / top_k);
+        uint32_t s = uint32_t(pair - uint64_t(t) * top_k);
+        int32_t slot = resolve_moe_slot(d_ids[ptrdiff_t(t) * ids_tok_stride + ptrdiff_t(s) * ids_slot_stride],
+                                        d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        if (slot < 0) {
+            if (!skip_missing && !d_y_rot && tid < 32u) {
+                unsigned row = blockIdx.x * 32u + tid;
+                if (row < rows) d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = 0.0f;
+            }
+            continue;
+        }
+        unsigned ny = d_y_rot ? d_expert_pr[slot] : rows;
+        if (blockIdx.x * 32u >= ny) continue;
+
+        Weights w = d_experts[slot];
+        if (w.precise != prev_lut) {
+            unsigned vectors = (w.lut_mask + 1u) * sizeof(float2) / sizeof(uint4);
+            const uint4 *src_lut = reinterpret_cast<const uint4 *>(w.precise);
+            uint4 *dst_lut = reinterpret_cast<uint4 *>(lut_f2);
+            for (unsigned i = tid; i < vectors; i += gemv_threads) dst_lut[i] = src_lut[i];
+            prev_lut = w.precise;
+            __syncthreads();
+        }
+
+        const bool warp_active = (tr * 16u < ny);
+        if (warp_active) {
+            TileRowRate rate;
+            if constexpr (NC > 0 || FB >= 0) {
+                rate = w.fixed;
+                rate.byte_offset = size_t(tr) * w.tile_row_pitch_bytes;
+            } else {
+                rate = tile_row_rate(w, tr);
+            }
+            unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+            unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+            unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
+
+            const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+            unsigned tiles = w.pc / 16u;
+            const float *x_ptr = d_x_rot
+                ? (d_x_rot + size_t(pair) * pc_max)
+                : (d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(s % n_x_slots) * x_slot_stride);
+            unsigned nx = FullTile ? w.pc : ((d_x_rot && d_signs_in[slot]) ? w.pc : cols);
+
+            float coarse = 0.0f, low = 0.0f, high = 0.0f;
+            for (unsigned first = lw * 2u; first < tiles; first += 8u) {
+                unsigned tc = first + (lane >> 4);
+                const uint32_t *tile = base + size_t(tc) * tw;
+                unsigned states[8];
+                Planes planes{};
+                if constexpr (FullTile) {
+#if __CUDA_ARCH__ == 890
+                    if constexpr (NC == 32 && FB == 4) {
+                        const uint32_t *pair_w = base + size_t(first) * tw + lane;
+                        uint32_t a = pair_w[0], b = pair_w[32], c = pair_w[64];
+                        uint32_t curr = (lane < 16u) ? a : b;
+                        planes.lo = __shfl_xor_sync(full, (lane < 16u) ? c : a, 16);
+                        planes.hi = (lane < 16u) ? b : c;
+                        unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+                        uint32_t prev = __shfl_sync(full, curr, prev_lane);
+                        #pragma unroll
+                        for (unsigned i = 0u; i < 8u; ++i)
+                            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+                    } else
+#endif
+                    {
+                        planes = load_planes(tile + nc / 2u, fb, r);
+                        load_states_halfwarp<NC, true>(base, tw, first, tiles, r, nc, states);
+                    }
+                    dot_tile_f32lut<FB, true>(x_ptr + tc * 16u, 16u, lut_f2, fs,
+                                              states, planes, fb, w, coarse, low, high);
+                } else {
+                    if (tc < tiles) planes = load_planes(tile + nc / 2u, fb, r);
+                    load_states_halfwarp<NC, false>(base, tw, first, tiles, r, nc, states);
+                    if (tc < tiles && tc * 16u < nx) {
+                        dot_tile_f32lut<FB, false>(x_ptr + tc * 16u, nx - tc * 16u, lut_f2, fs,
+                                                   states, planes, fb, w, coarse, low, high);
+                    }
+                }
+            }
+            if (fb) coarse += rate.fine_delta * (low + (fb >= 4u ? 16.0f : 4.0f) * high);
+            coarse += __shfl_xor_sync(full, coarse, 16);
+            if (lane < 16u) partials[sub][lw][r] = coarse;
+        }
+        __syncthreads();
+        if (tid < 32u) {
+            unsigned s_out = tid >> 4;
+            unsigned r_out = tid & 15u;
+            unsigned row = (blockIdx.x * 2u + s_out) * 16u + r_out;
+            if (row < ny) {
+                float sum = partials[s_out][0][r_out] + partials[s_out][1][r_out] +
+                            partials[s_out][2][r_out] + partials[s_out][3][r_out];
+                float out_v = sum * w.scales[row];
+                if (d_y_rot) {
+                    d_y_rot[size_t(pair) * pr_max + row] = out_v;
+                } else {
+                    d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = out_v;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int NC, int FB, bool FullTile, int H2_WARPS = 4>
+__global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_kernel(
+    uint32_t n_pairs, uint32_t top_k, uint32_t n_x_slots,
+    uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const Weights *d_experts, const unsigned *d_expert_pr, const uint8_t * const *d_signs_in,
+    const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
+    const float *d_x_rot, unsigned pc_max,
+    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    float *d_y_rot, unsigned pr_max,
+    unsigned rows, unsigned cols, bool skip_missing, unsigned rows_per_cta) {
+    __shared__ uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
+    constexpr bool need_tile_sm = false;
+    __shared__ TileSmStorage<H2_WARPS, need_tile_sm> tile_sm;
+    __shared__ float partials[H2_WARPS][16];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const uint32_t *prev_lut = nullptr;
+
+    for (uint64_t pair = blockIdx.y; pair < uint64_t(n_pairs); pair += gridDim.y) {
+        uint32_t t = uint32_t(pair / top_k);
+        uint32_t s = uint32_t(pair - uint64_t(t) * top_k);
+        int32_t slot = resolve_moe_slot(d_ids[ptrdiff_t(t) * ids_tok_stride + ptrdiff_t(s) * ids_slot_stride],
+                                        d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        if (slot < 0) {
+            if (!skip_missing && !d_y_rot && tid < 32u) {
+                for (unsigned sub = 0u; sub < rows_per_cta; ++sub) {
+                    unsigned row = (blockIdx.x * rows_per_cta + sub) * 16u + (tid & 15u);
+                    if (tid < 16u && row < rows) {
+                        d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = 0.0f;
+                    }
+                }
+            }
+            continue;
+        }
+        unsigned ny = d_y_rot ? d_expert_pr[slot] : rows;
+        if (blockIdx.x * rows_per_cta * 16u >= ny) continue;
+
+        Weights w = d_experts[slot];
+        if (w.lut_h2 != prev_lut) {
+            unsigned vectors = (w.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+            const uint4 *src_lut = reinterpret_cast<const uint4 *>(w.lut_h2);
+            uint4 *dst_lut = reinterpret_cast<uint4 *>(lut_h2);
+            for (unsigned i = tid; i < vectors; i += unsigned(H2_WARPS) * 32u) dst_lut[i] = src_lut[i];
+            prev_lut = w.lut_h2;
+            __syncthreads();
+        }
+
+        const float *x_ptr = d_x_rot
+            ? (d_x_rot + size_t(pair) * pc_max)
+            : (d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(s % n_x_slots) * x_slot_stride);
+        unsigned nx = FullTile ? w.pc : ((d_x_rot && d_signs_in[slot]) ? w.pc : cols);
+        unsigned tiles = w.pc / 16u;
+
+        for (unsigned sub = 0u; sub < rows_per_cta; ++sub) {
+            unsigned tr = blockIdx.x * rows_per_cta + sub;
+            if (tr * 16u >= ny) break;
+            TileRowRate rate;
+            if constexpr (NC > 0 || FB >= 0) {
+                rate = w.fixed;
+                rate.byte_offset = size_t(tr) * w.tile_row_pitch_bytes;
+            } else {
+                rate = tile_row_rate(w, tr);
+            }
+            unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+            unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+            unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
+            const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+
+            float coarse = 0.0f, low = 0.0f, high = 0.0f;
+            for (unsigned first = warp * 2u; first < tiles; first += unsigned(H2_WARPS) * 2u) {
+                unsigned tc = first + (lane >> 4);
+                const uint32_t *tile = base + size_t(tc) * tw;
+                unsigned states[8];
+                Planes planes{};
+                if constexpr (FullTile) {
+                    if constexpr (NC > 0 && FB >= 0) {
+                        load_tile_pair_coalesced<NC, FB>(base, first, lane, r, tile_sm.row(warp), states, planes);
+                    } else {
+#if __CUDA_ARCH__ == 890
+                        if constexpr (NC == 32 && FB == 4) {
+                            const uint32_t *pair_w = base + size_t(first) * tw + lane;
+                            uint32_t a = pair_w[0], b = pair_w[32], c = pair_w[64];
+                            uint32_t curr = (lane < 16u) ? a : b;
+                            planes.lo = __shfl_xor_sync(full, (lane < 16u) ? c : a, 16);
+                            planes.hi = (lane < 16u) ? b : c;
+                            unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+                            uint32_t prev = __shfl_sync(full, curr, prev_lane);
+                            #pragma unroll
+                            for (unsigned i = 0u; i < 8u; ++i)
+                                states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+                        } else
+#endif
+                        {
+                            planes = load_planes(tile + nc / 2u, fb, r);
+                            load_states_halfwarp<NC, true>(base, tw, first, tiles, r, nc, states);
+                        }
+                    }
+                    dot_tile_f32_fast<FB, true>(x_ptr + tc * 16u, 16u, lut_h2,
+                                                states, planes, fb, w, coarse, low, high);
+                } else {
+                    if (tc < tiles) planes = load_planes(tile + nc / 2u, fb, r);
+                    load_states_halfwarp<NC, false>(base, tw, first, tiles, r, nc, states);
+                    if (tc < tiles && tc * 16u < nx) {
+                        dot_tile_f32_fast<FB, false>(x_ptr + tc * 16u, nx - tc * 16u, lut_h2,
+                                                     states, planes, fb, w, coarse, low, high);
+                    }
+                }
+            }
+            if (fb) coarse += (0.5f * rate.fine_delta) * (low + (fb >= 4u ? 16.0f : 4.0f) * high);
+            coarse += __shfl_xor_sync(full, coarse, 16);
+            if (lane < 16u) partials[warp][r] = coarse;
+            __syncthreads();
+            if (tid < 16u) {
+                unsigned row = tr * 16u + r;
+                if (row < ny) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (unsigned k = 0u; k < unsigned(H2_WARPS); ++k) sum += partials[k][r];
+                    float out_v = sum * w.scales[row];
+                    if (d_y_rot) {
+                        d_y_rot[size_t(pair) * pr_max + row] = out_v;
+                    } else {
+                        d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = out_v;
+                    }
+                }
+            }
+            if (sub + 1u < rows_per_cta) __syncthreads();
+        }
+        if (pair + gridDim.y < uint64_t(n_pairs)) __syncthreads();
+    }
+}
+
+// Fast zero-loop MoE decode kernel for unrotated uniform-fixed uniform-LUT tables.
+template<int NC, int FB, int LutBits, int H2_WARPS = 4>
+__global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_fast_kernel(
+    uint32_t top_k, uint32_t n_x_slots, uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const Weights *d_experts, const uint32_t *uniform_lut_h2,
+    const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
+    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned rows, bool skip_missing) {
+    __shared__ uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+    __shared__ float partials[H2_WARPS][16];
+    __shared__ const uint8_t *sm_payload;
+    __shared__ size_t sm_pitch;
+    __shared__ const float *sm_scales;
+    __shared__ const float *sm_x_ptr;
+    __shared__ float *sm_y_dst;
+    __shared__ float sm_fine_delta;
+    __shared__ unsigned sm_tiles;
+    __shared__ int sm_slot_ok;
+
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const unsigned tr = blockIdx.x;
+    const uint32_t pair = blockIdx.y;
+
+    constexpr unsigned n_lut_vec = (1u << LutBits) * sizeof(uint32_t) / sizeof(uint4);
+    const uint4 *src_lut = reinterpret_cast<const uint4 *>(uniform_lut_h2);
+    for (unsigned i = tid; i < n_lut_vec; i += unsigned(H2_WARPS) * 32u) {
+        lut_vectors[i] = src_lut[i];
+    }
+
+    if (tid == 0u) {
+        const uint32_t t = pair / top_k;
+        const uint32_t s = pair - t * top_k;
+        const int32_t slot = resolve_moe_slot(
+            d_ids[ptrdiff_t(t) * ids_tok_stride + ptrdiff_t(s) * ids_slot_stride],
+            d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        sm_y_dst = d_y + ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride;
+        if (slot >= 0) {
+            const Weights &we = d_experts[slot];
+            sm_payload = we.payload;
+            sm_pitch = we.tile_row_pitch_bytes;
+            sm_scales = we.scales;
+            sm_x_ptr = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(s % n_x_slots) * x_slot_stride;
+            sm_fine_delta = we.fixed.fine_delta;
+            sm_tiles = we.pc / 16u;
+            sm_slot_ok = 1;
+        } else {
+            sm_slot_ok = 0;
+        }
+    }
+    __syncthreads();
+
+    float *y_dst = sm_y_dst;
+    if (!sm_slot_ok) {
+        if (!skip_missing && tid < 16u) {
+            const unsigned row = tr * 16u + tid;
+            if (row < rows) y_dst[row] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vectors);
+    const float *x_src = sm_x_ptr;
+    const unsigned tiles = sm_tiles;
+    Weights w_lut{};
+    w_lut.lut_shift = 31u - unsigned(LutBits);
+    w_lut.lut_mask = (1u << LutBits) - 1u;
+
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(sm_payload + size_t(tr) * sm_pitch);
+    float coarse = 0.0f, low = 0.0f, high = 0.0f;
+    for (unsigned first = warp * 2u; first < tiles; first += unsigned(H2_WARPS) * 2u) {
+        const unsigned tc = first + (lane >> 4);
+        unsigned states[8];
+        Planes planes{};
+        load_tile_pair_coalesced<NC, FB>(base, first, lane, r, nullptr, states, planes);
+        dot_tile_f32_fast<FB, true>(x_src + tc * 16u, 16u, lut, states, planes, unsigned(FB), w_lut,
+                                    coarse, low, high);
+    }
+    if constexpr (FB != 0) {
+        coarse += (0.5f * sm_fine_delta) * (low + (FB >= 4 ? 16.0f : 4.0f) * high);
+    }
+    coarse += __shfl_xor_sync(full, coarse, 16);
+    if (lane < 16u) partials[warp][r] = coarse;
+    __syncthreads();
+    if (warp == 0u && lane < 16u) {
+        const unsigned row = tr * 16u + r;
+        if (row < rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+            y_dst[row] = sum * sm_scales[row];
+        }
+    }
+}
+
+template<int H2_WARPS>
+static bool try_dispatch_moe_gemv_h2_fast(
+    const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    bool skip_missing, cudaStream_t stream) {
+    if (!tbl->uniform_lut_h2 || tr_dec == 0u || n_pairs == 0u || n_pairs > 65535u) return false;
+    const dim3 g(tr_dec, n_pairs);
+    constexpr unsigned block_threads = unsigned(H2_WARPS) * 32u;
+    #define MOE_FAST_LAUNCH(NC_V, FB_V, LB_V) \
+        moe_gemv_h2_fast_kernel<NC_V, FB_V, LB_V, H2_WARPS><<<g, block_threads, 0, stream>>>( \
+            top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
+            tbl->d_experts.p, tbl->uniform_lut_h2, \
+            d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing)
+    #define MOE_FAST_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+            if (tbl->uniform_lut_bits == 9u) MOE_FAST_LAUNCH(NC_V, FB_V, 9); \
+            else MOE_FAST_LAUNCH(NC_V, FB_V, 10); \
+            return true
+    switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
+        FTQ_RATE20_CASES(MOE_FAST_CASE);
+        default: return false;
+    }
+    #undef MOE_FAST_CASE
+    #undef MOE_FAST_LAUNCH
+}
+
+template<int H2_WARPS>
+static void dispatch_moe_gemv_h2_warps(
+    const ::ftq_cuda_moe_table *tbl, dim3 g, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    bool skip_missing, unsigned rows_per_cta, bool full_aligned, cudaStream_t stream) {
+    constexpr unsigned block_threads = unsigned(H2_WARPS) * 32u;
+    #define MOE_GEMV_H2_LAUNCH(NC_V, FB_V, FT_V) \
+        moe_gemv_h2_kernel<NC_V, FB_V, FT_V, H2_WARPS><<<g, block_threads, 0, stream>>>( \
+            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
+            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p, \
+            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max, \
+            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max, \
+            tbl->rows, tbl->cols, skip_missing, rows_per_cta)
+    #define MOE_GEMV_H2_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): MOE_GEMV_H2_LAUNCH(NC_V, FB_V, true); break
+    if (!full_aligned) {
+        MOE_GEMV_H2_LAUNCH(0, -1, false);
+    } else {
+        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
+            MOE_GEMV_H2_CASE(24, 0); MOE_GEMV_H2_CASE(28, 0);
+            MOE_GEMV_H2_CASE(32, 0); MOE_GEMV_H2_CASE(32, 1); MOE_GEMV_H2_CASE(32, 2); MOE_GEMV_H2_CASE(32, 3);
+            MOE_GEMV_H2_CASE(32, 4); MOE_GEMV_H2_CASE(32, 5); MOE_GEMV_H2_CASE(32, 6);
+            MOE_GEMV_H2_CASE(36, 0); MOE_GEMV_H2_CASE(36, 2); MOE_GEMV_H2_CASE(38, 1);
+            MOE_GEMV_H2_CASE(40, 0); MOE_GEMV_H2_CASE(40, 1); MOE_GEMV_H2_CASE(40, 2);
+            MOE_GEMV_H2_CASE(40, 3); MOE_GEMV_H2_CASE(40, 4); MOE_GEMV_H2_CASE(40, 5);
+            MOE_GEMV_H2_CASE(42, 0); MOE_GEMV_H2_CASE(44, 0);
+            default:
+                if (tbl->uniform_fb == 0u) MOE_GEMV_H2_LAUNCH(0, 0, true);
+                else MOE_GEMV_H2_LAUNCH(0, -1, true);
+                break;
+        }
+    }
+    #undef MOE_GEMV_H2_CASE
+    #undef MOE_GEMV_H2_LAUNCH
+}
+
+__global__ void moe_fwht_pre_pairs_f32_kernel(
+    uint32_t n_pairs, uint32_t top_k, uint32_t n_x_slots,
+    uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const uint8_t * const *d_signs_in, const Weights *d_experts,
+    const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
+    unsigned cols, unsigned pc_max, float *d_x_rot) {
+    size_t bpr = size_t(pc_max / 128u);
+    size_t total_blocks = size_t(n_pairs) * bpr;
+    unsigned lane = threadIdx.x & 31u;
+    for (size_t b = size_t(blockIdx.x) * 4u + (threadIdx.x >> 5); b < total_blocks;
+         b += size_t(gridDim.x) * 4u) {
+        uint32_t pair = uint32_t(b / bpr);
+        size_t sb = b - size_t(pair) * bpr;
+        uint32_t t = pair / top_k;
+        uint32_t s = pair - t * top_k;
+        int32_t slot = resolve_moe_slot(d_ids[ptrdiff_t(t) * ids_tok_stride + ptrdiff_t(s) * ids_slot_stride],
+                                        d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        if (slot < 0) continue;
+        const uint8_t *signs = d_signs_in[slot];
+        unsigned target_pc = signs ? d_experts[slot].pc : ((cols + 15u) & ~15u);
+        size_t col_base = sb * 128u;
+        if (col_base >= target_pc) continue;
+        uint32_t sx = s % n_x_slots;
+        const float *x_row = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(sx) * x_slot_stride;
+        float *dst = d_x_rot + size_t(pair) * pc_max + col_base;
+        if (!signs) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned i = lane + 32u * k;
+                size_t col = col_base + i;
+                if (col < target_pc) dst[i] = (col < cols) ? x_row[col] : 0.0f;
+            }
+            continue;
+        }
+        float a[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            unsigned i = lane + 32u * k;
+            size_t col = col_base + i;
+            a[k] = (col < cols) ? x_row[col] : 0.0f;
+            if ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u) a[k] = -a[k];
+        }
+        #pragma unroll
+        for (int d = 1; d <= 16; d *= 2) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = __shfl_xor_sync(full, a[k], d);
+                a[k] = (lane & d) ? v - a[k] : a[k] + v;
+            }
+        }
+        butterfly(a[0], a[1]);
+        butterfly(a[2], a[3]);
+        butterfly(a[0], a[2]);
+        butterfly(a[1], a[3]);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            unsigned i = lane + 32u * k;
+            dst[i] = a[k] * 0.08838834764831844f;
+        }
+    }
+}
+
+__global__ void moe_fwht_post_pairs_f32_kernel(
+    uint32_t n_pairs, uint32_t top_k, uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const uint8_t * const *d_signs_out,
+    const float *d_y_rot, unsigned pr_max,
+    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned rows, bool skip_missing) {
+    size_t bpr = size_t(pr_max / 128u);
+    size_t total_blocks = size_t(n_pairs) * bpr;
+    unsigned lane = threadIdx.x & 31u;
+    for (size_t b = size_t(blockIdx.x) * 4u + (threadIdx.x >> 5); b < total_blocks;
+         b += size_t(gridDim.x) * 4u) {
+        uint32_t pair = uint32_t(b / bpr);
+        size_t sb = b - size_t(pair) * bpr;
+        size_t row_base = sb * 128u;
+        if (row_base >= rows && (!d_signs_out || row_base >= pr_max)) continue;
+        uint32_t t = pair / top_k;
+        uint32_t s = pair - t * top_k;
+        int32_t slot = resolve_moe_slot(d_ids[ptrdiff_t(t) * ids_tok_stride + ptrdiff_t(s) * ids_slot_stride],
+                                        d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        float *y_slot = d_y + ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride;
+        if (slot < 0) {
+            if (!skip_missing) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    size_t row = row_base + lane + 32u * k;
+                    if (row < rows) y_slot[row] = 0.0f;
+                }
+            }
+            continue;
+        }
+        const float *in_blk = d_y_rot + size_t(pair) * pr_max + row_base;
+        const uint8_t *signs = d_signs_out[slot];
+        if (!signs) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                size_t row = row_base + lane + 32u * k;
+                if (row < rows) y_slot[row] = in_blk[lane + 32u * k];
+            }
+            continue;
+        }
+        float a[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) a[k] = in_blk[lane + 32u * k];
+        #pragma unroll
+        for (int d = 1; d <= 16; d *= 2) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float v = __shfl_xor_sync(full, a[k], d);
+                a[k] = (lane & d) ? v - a[k] : a[k] + v;
+            }
+        }
+        butterfly(a[0], a[1]);
+        butterfly(a[2], a[3]);
+        butterfly(a[0], a[2]);
+        butterfly(a[1], a[3]);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            unsigned i = lane + 32u * k;
+            size_t row = row_base + i;
+            if (row < rows) {
+                bool neg = (signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u;
+                y_slot[row] = a[k] * (neg ? -0.08838834764831844f : 0.08838834764831844f);
+            }
+        }
+    }
+}
+
 } // namespace
+
+namespace ftq_cuda_internal {
+
+void launch_moe_gemv_f32(
+    const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    bool skip_missing, cudaStream_t stream) {
+    const dim3 g((tr_dec + 1u) / 2u, n_pairs);
+    const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
+    const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
+                              rot_in_uniform && (tbl->has_rot_in || tbl->cols == tbl->pc_max);
+    #define MOE_GEMV_LAUNCH(NC_V, FB_V, FT_V) \
+        moe_gemv_f32_kernel<NC_V, FB_V, FT_V><<<g, gemv_threads, 0, stream>>>( \
+            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
+            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p, \
+            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max, \
+            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max, \
+            tbl->rows, tbl->cols, skip_missing)
+    #define MOE_GEMV_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): MOE_GEMV_LAUNCH(NC_V, FB_V, true); break
+    if (!full_aligned) {
+        MOE_GEMV_LAUNCH(0, -1, false);
+    } else {
+        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
+            MOE_GEMV_CASE(24, 0); MOE_GEMV_CASE(28, 0);
+            MOE_GEMV_CASE(32, 0); MOE_GEMV_CASE(32, 1); MOE_GEMV_CASE(32, 2); MOE_GEMV_CASE(32, 3);
+            MOE_GEMV_CASE(32, 4); MOE_GEMV_CASE(32, 5); MOE_GEMV_CASE(32, 6);
+            MOE_GEMV_CASE(36, 0); MOE_GEMV_CASE(36, 2); MOE_GEMV_CASE(38, 1);
+            MOE_GEMV_CASE(40, 0); MOE_GEMV_CASE(40, 1); MOE_GEMV_CASE(40, 2);
+            MOE_GEMV_CASE(40, 3); MOE_GEMV_CASE(40, 4); MOE_GEMV_CASE(40, 5);
+            MOE_GEMV_CASE(42, 0); MOE_GEMV_CASE(44, 0);
+            default:
+                if (tbl->uniform_fb == 0u) MOE_GEMV_LAUNCH(0, 0, true);
+                else MOE_GEMV_LAUNCH(0, -1, true);
+                break;
+        }
+    }
+    #undef MOE_GEMV_CASE
+    #undef MOE_GEMV_LAUNCH
+}
+
+void launch_moe_gemv_h2(
+    const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    bool skip_missing, unsigned sm_count, cudaStream_t stream) {
+    const unsigned rows_per_cta = (tbl->pc_max >= 1024u)
+        ? ((tr_dec >= 128u && (tr_dec / 2u) * n_pairs >= sm_count * 4u) ? 2u : 1u)
+        : ((tr_dec >= 64u && (tr_dec / 2u) * n_pairs >= sm_count * 8u) ? 2u : 1u);
+    const unsigned gx = (tr_dec + rows_per_cta - 1u) / rows_per_cta;
+    const dim3 g(gx, n_pairs);
+    const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
+    const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
+                              rot_in_uniform && (tbl->has_rot_in || tbl->cols == tbl->pc_max);
+    if (!d_x_rot && !d_y_rot && full_aligned && tbl->uniform_lut_h2 != nullptr && n_pairs <= 65535u) {
+        const bool fast_w8 = (tbl->pc_max >= 1024u) && (uint64_t(tr_dec) * n_pairs <= uint64_t(sm_count) * 6u);
+        const bool ok = fast_w8
+            ? try_dispatch_moe_gemv_h2_fast<8>(
+                  tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
+                  d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                  d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s,
+                  skip_missing, stream)
+            : try_dispatch_moe_gemv_h2_fast<4>(
+                  tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
+                  d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                  d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s,
+                  skip_missing, stream);
+        if (ok) return;
+    }
+    const bool use_w8 = (tbl->pc_max >= 1024u) && (uint64_t(gx) * n_pairs <= uint64_t(sm_count) * 6u);
+    if (use_w8) {
+        dispatch_moe_gemv_h2_warps<8>(
+            tbl, g, n_pairs, top_k, n_x_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+            d_x, x_slot_s, x_tok_s, d_x_rot, d_y, y_slot_s, y_tok_s, d_y_rot,
+            skip_missing, rows_per_cta, full_aligned, stream);
+    } else {
+        dispatch_moe_gemv_h2_warps<4>(
+            tbl, g, n_pairs, top_k, n_x_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+            d_x, x_slot_s, x_tok_s, d_x_rot, d_y, y_slot_s, y_tok_s, d_y_rot,
+            skip_missing, rows_per_cta, full_aligned, stream);
+    }
+}
+
+void launch_moe_fwht_pre_pairs_f32(
+    const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
+    uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, float *d_x_rot,
+    cudaStream_t stream) {
+    size_t in_blks = size_t(n_pairs) * size_t(tbl->pc_max / 128u);
+    moe_fwht_pre_pairs_f32_kernel<<<grid((in_blks + 3u) / 4u), threads, 0, stream>>>(
+        n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts,
+        d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+        tbl->d_signs_in.p, tbl->d_experts.p,
+        d_x, x_slot_s, x_tok_s, tbl->cols, tbl->pc_max, d_x_rot);
+}
+
+void launch_moe_fwht_post_pairs_f32(
+    const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
+    uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot, const float *d_y_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    bool skip_missing, cudaStream_t stream) {
+    size_t out_blks = size_t(n_pairs) * size_t(tbl->pr_max / 128u);
+    moe_fwht_post_pairs_f32_kernel<<<grid((out_blks + 3u) / 4u), threads, 0, stream>>>(
+        n_pairs, top_k, tbl->max_slots, n_logical_experts,
+        d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_signs_out.p,
+        d_y_rot, tbl->pr_max, d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing);
+}
+
+} // namespace ftq_cuda_internal
 
 extern "C" {
 
@@ -350,6 +1041,30 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         tbl->any_fp16_mma_safe = any_f16;
         tbl->all_w8a8_eligible = all_w8;
         tbl->any_w8a8_eligible = any_w8;
+
+        bool ufixed = (n_slots > 0u) && (h_experts[0].rates == nullptr);
+        bool all_rot_in = (h_sin[0] != nullptr);
+        const unsigned unc = h_experts[0].fixed.nc;
+        const unsigned ufb = h_experts[0].fixed.fine_bits;
+        const unsigned umask = h_experts[0].lut_mask;
+        const unsigned upc = h_experts[0].pc;
+        for (uint32_t e = 1u; ufixed && e < n_slots; ++e) {
+            const Weights &we = h_experts[e];
+            if (we.rates != nullptr || we.fixed.nc != unc || we.fixed.fine_bits != ufb ||
+                we.lut_mask != umask || we.pc != upc || ((h_sin[e] != nullptr) != all_rot_in)) {
+                ufixed = false;
+            }
+        }
+        tbl->uniform_fixed = ufixed;
+        tbl->uniform_all_rot_in = ufixed && all_rot_in;
+        tbl->uniform_nc = ufixed ? uint8_t(unc) : 0u;
+        tbl->uniform_fb = ufixed ? uint8_t(ufb) : 0u;
+        tbl->uniform_lut_bits = ufixed ? ((umask == 511u) ? 9u : 10u) : 0u;
+        const uint32_t *ulut_h2 = (ufixed && n_slots > 0u) ? h_experts[0].lut_h2 : nullptr;
+        for (uint32_t e = 1u; ulut_h2 && e < n_slots; ++e) {
+            if (h_experts[e].lut_h2 != ulut_h2) ulut_h2 = nullptr;
+        }
+        tbl->uniform_lut_h2 = ulut_h2;
         FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
         *out_table = tbl.release();
         return FTQ_OK;

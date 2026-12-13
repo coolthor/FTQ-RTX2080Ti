@@ -716,6 +716,327 @@ ftq_status decode_stored_matrix_f32(const ftq_cuda_tensor &w, Buffer<float> &m) 
     return status(cudaGetLastError());
 }
 
+template<int NC, int FB, bool FullTile, int BM, class Y>
+__global__ void __launch_bounds__(256) gemm_f16_fused(
+    Weights w, uint32_t batch, const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+    Y *y, ptrdiff_t ld_y, unsigned ny, const float *x_scales,
+    size_t x_scale_stride_elems, bool ieee_f64_epilogue) {
+    static_assert(BM >= 1 && BM <= 16, "BM * 16 must fit within 256 threads");
+    struct SharedGemm {
+        struct {
+            uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+            FineTables ft;
+        } tbl;
+        float partials[WARPS][BM][16];
+    };
+    __shared__ SharedGemm sh;
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(sh.tbl.lut_vectors);
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    TileRowRate rate;
+    if constexpr (FullTile) {
+        rate = w.fixed;
+        rate.byte_offset = size_t(blockIdx.x) * w.tile_row_pitch_bytes;
+    } else {
+        rate = tile_row_rate(w, blockIdx.x);
+    }
+    unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+    unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+    unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
+
+    const uint4 *src = reinterpret_cast<const uint4 *>(w.lut_h2);
+    unsigned vectors = (w.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+    for (unsigned i = tid; i < vectors; i += gemv_threads) sh.tbl.lut_vectors[i] = src[i];
+    init_fine_tables(sh.tbl.ft, fb, tid);
+    __syncthreads();
+
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+    unsigned tiles = w.pc / 16u;
+
+    for (uint64_t m0 = uint64_t(blockIdx.y) * unsigned(BM); m0 < uint64_t(batch);
+         m0 += uint64_t(gridDim.y) * unsigned(BM)) {
+        uint32_t m_valid = uint32_t(min(uint64_t(BM), uint64_t(batch) - m0));
+        float acc[BM];
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+        for (unsigned first = warp * 2u; first < tiles; first += WARPS * 2u) {
+            unsigned tc = first + (lane >> 4);
+            const uint32_t *tile = base + size_t(tc) * tw;
+            unsigned states[8];
+            Planes planes{};
+#if __CUDA_ARCH__ == 890
+            if constexpr (FullTile && NC == 32 && FB == 4) {
+                const uint32_t *pair = base + size_t(first) * tw + lane;
+                uint32_t a = pair[0], b = pair[32], c = pair[64];
+                uint32_t curr = (lane < 16u) ? a : b;
+                planes.lo = __shfl_xor_sync(0xFFFFFFFFu, (lane < 16u) ? c : a, 16);
+                planes.hi = (lane < 16u) ? b : c;
+                unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+                uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
+                #pragma unroll
+                for (unsigned i = 0; i < 8u; ++i)
+                    states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+            } else
+#endif
+            {
+                if (FullTile || tc < tiles) planes = load_planes(tile + nc / 2u, fb, r);
+                load_states_halfwarp<NC, FullTile>(base, tw, first, tiles, r, nc, states);
+            }
+            if (FullTile || (tc < tiles && tc * 16u < nx)) {
+                float2 w2[8];
+                decode_weight_tile_f32(lut, sh.tbl.ft, states, planes, fb, w, rate.fine_delta, w2);
+                unsigned valid = FullTile ? 16u : min(16u, nx - tc * 16u);
+                #pragma unroll
+                for (int m = 0; m < BM; ++m) {
+                    if (unsigned(m) < m_valid) {
+                        const uint16_t *xm = x + ptrdiff_t(m0 + uint64_t(m)) * ld_x + ptrdiff_t(tc * 16u);
+                        if (FullTile || (valid >= 16u && (reinterpret_cast<uintptr_t>(xm) & 15u) == 0u)) {
+                            const uint4 *xv = reinterpret_cast<const uint4 *>(xm);
+                            uint4 v[2] = {xv[0], xv[1]};
+                            const uint32_t *w32 = reinterpret_cast<const uint32_t *>(v);
+                            #pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                float2 xf = __half22float2(as_half2(w32[i]));
+                                acc[m] = fmaf(w2[i].x, xf.x, fmaf(w2[i].y, xf.y, acc[m]));
+                            }
+                        } else {
+                            #pragma unroll
+                            for (unsigned i = 0u; i < 8u; ++i) {
+                                __half2 h = __halves2half2(
+                                    __ushort_as_half(2u * i < valid ? xm[2u * i] : 0u),
+                                    __ushort_as_half(2u * i + 1u < valid ? xm[2u * i + 1u] : 0u));
+                                float2 xf = __half22float2(h);
+                                acc[m] = fmaf(w2[i].x, xf.x, fmaf(w2[i].y, xf.y, acc[m]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[m] += __shfl_xor_sync(0xFFFFFFFFu, acc[m], 16);
+        __syncthreads();
+        if (lane < 16u) {
+            #pragma unroll
+            for (int m = 0; m < BM; ++m) sh.partials[warp][m][r] = acc[m];
+        }
+        __syncthreads();
+        if (tid < unsigned(BM) * 16u) {
+            unsigned m = tid >> 4;
+            unsigned r_out = tid & 15u;
+            unsigned row = blockIdx.x * 16u + r_out;
+            if (m < m_valid && row < ny) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (unsigned k = 0u; k < WARPS; ++k) sum += sh.partials[k][m][r_out];
+                uint64_t m_glob = m0 + uint64_t(m);
+                if constexpr (std::is_same<Y, double>::value) {
+                    double v_d = __dmul_rn(f32_to_f64_ieee(sum), f32_to_f64_ieee(w.scales[row]));
+                    if (x_scales) v_d = __dmul_rn(v_d, f32_to_f64_ieee(x_scales[size_t(m_glob) * x_scale_stride_elems]));
+                    y[ptrdiff_t(m_glob) * ld_y + row] = v_d;
+                } else if (ieee_f64_epilogue) {
+                    double v_d = __dmul_rn(f32_to_f64_ieee(sum), f32_to_f64_ieee(w.scales[row]));
+                    if (x_scales) v_d = __dmul_rn(v_d, f32_to_f64_ieee(x_scales[size_t(m_glob) * x_scale_stride_elems]));
+                    write_value(y + ptrdiff_t(m_glob) * ld_y + row, f64_to_f32_ieee(v_d));
+                } else {
+                    float sx = x_scales ? x_scales[size_t(m_glob) * x_scale_stride_elems] : 1.0f;
+                    write_value(y + ptrdiff_t(m_glob) * ld_y + row, sum * w.scales[row] * sx);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template<int BM, class Y>
+ftq_status launch_gemm_f16_bm(Weights v, unsigned pr, uint32_t batch,
+                              const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+                              Y *y, ptrdiff_t ld_y, unsigned ny, cudaStream_t stream,
+                              const float *x_scales = nullptr,
+                              size_t x_scale_stride_elems = 1u,
+                              bool ieee_f64_epilogue = false) {
+    uint64_t gy = std::min<uint64_t>(65535u, (uint64_t(batch) + uint64_t(BM) - 1u) / uint64_t(BM));
+    const dim3 g(pr / 16u, unsigned(gy));
+    const bool full_aligned = !v.rates && nx == v.pc && (v.pc % 32u == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+                              ((ld_x & 7) == 0);
+    if (!full_aligned) {
+        gemm_f16_fused<0, -1, false, BM><<<g, gemv_threads, 0, stream>>>(
+            v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+    } else {
+        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+        #define GEMM_CASE(NC_V, FB_V) \
+            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+                gemm_f16_fused<NC_V, FB_V, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue); \
+                break
+        switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
+            FTQ_RATE14_CASES(GEMM_CASE);
+            default:
+                if (v.fixed.fine_bits == 0u) gemm_f16_fused<0, 0, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+                else gemm_f16_fused<0, -1, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+                break;
+        }
+        #undef GEMM_CASE
+    }
+    return status(cudaGetLastError());
+}
+
+template<int NC, int FB, int LutBits, bool FullTile, bool SplitK = false, class X, class Y>
+__global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, Y *y, unsigned ny) {
+    __shared__ uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(float2) / sizeof(uint4)];
+    const float2 *lut = reinterpret_cast<const float2 *>(lut_vectors);
+    __shared__ FineStorage<FB> fs;
+    __shared__ float partials[WARPS][16];
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane & 15;
+    TileRowRate rate;
+    if constexpr (FullTile) {
+        rate = w.fixed;
+        rate.byte_offset = size_t(blockIdx.x) * w.tile_row_pitch_bytes;
+        if constexpr (LutBits > 0) {
+            w.lut_shift = 31 - LutBits;
+            w.lut_mask = (1u << LutBits) - 1;
+        }
+    } else {
+        rate = tile_row_rate(w, blockIdx.x);
+    }
+    unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+    unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+    unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
+    const uint4 *src = reinterpret_cast<const uint4 *>(w.precise);
+    unsigned vectors = (w.lut_mask + 1) * sizeof(float2) / sizeof(uint4);
+    for (unsigned i = tid; i < vectors; i += gemv_threads) lut_vectors[i] = src[i];
+    if constexpr (FB != 0) {
+        init_fine_tables(fs.ft, fb, tid);
+    }
+    __syncthreads();
+
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+    unsigned tiles = w.pc / 16;
+    unsigned first_beg = warp * 2u;
+    unsigned first_end = tiles;
+    if constexpr (SplitK) {
+        const unsigned pairs = tiles >> 1u;
+        const unsigned pair_beg = (pairs * blockIdx.y) / gridDim.y;
+        const unsigned pair_end = (pairs * (blockIdx.y + 1u)) / gridDim.y;
+        first_beg = (pair_beg << 1u) + warp * 2u;
+        first_end = pair_end << 1u;
+    }
+    float coarse = 0, low = 0, high = 0;
+    for (unsigned first = first_beg; first < first_end; first += WARPS * 2u) {
+        unsigned tc = first + (lane >> 4);
+        const uint32_t *tile = base + size_t(tc) * tw;
+        if constexpr (FullTile) {
+            unsigned states[8];
+            Planes planes;
+#if __CUDA_ARCH__ == 890
+            if constexpr (NC == 32 && FB == 4) {
+                const uint32_t *pair = base + size_t(first) * tw + lane;
+                uint32_t a = pair[0], b = pair[32], c = pair[64];
+                uint32_t curr = lane < 16 ? a : b;
+                planes.lo = __shfl_xor_sync(0xFFFFFFFFu, lane < 16 ? c : a, 16);
+                planes.hi = lane < 16 ? b : c;
+                unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+                uint32_t prev = __shfl_sync(0xFFFFFFFFu, curr, prev_lane);
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i)
+                    states[i] = __funnelshift_r(curr, prev, 28 - 4 * i) & 0xffff;
+            } else
+#endif
+            {
+                planes = load_planes(tile + nc / 2, fb, r);
+                load_states_halfwarp<NC, true>(base, tw, first, tiles, r, nc, states);
+            }
+            dot_tile_f32lut<FB, true>(x + tc * 16, 16, lut, fs, states, planes, fb, w, coarse, low, high);
+        } else {
+            unsigned states[8];
+            Planes planes{};
+            if (tc < tiles) planes = load_planes(tile + nc / 2, fb, r);
+            load_states_halfwarp<NC, false>(base, tw, first, tiles, r, nc, states);
+            if (tc < tiles && tc * 16 < nx) {
+                dot_tile_f32lut<FB, false>(x + tc * 16, nx - tc * 16, lut, fs, states, planes, fb, w,
+                                           coarse, low, high);
+            }
+        }
+    }
+    if (fb) coarse += rate.fine_delta * (low + (fb >= 4 ? 16.f : 4.f) * high);
+    coarse += __shfl_xor_sync(0xFFFFFFFFu, coarse, 16);
+    if (lane < 16) partials[warp][r] = coarse;
+    __syncthreads();
+    unsigned row = blockIdx.x * 16 + r;
+    if (tid < 16 && row < ny) {
+        float sum = 0;
+        #pragma unroll
+        for (unsigned k = 0; k < WARPS; ++k) sum += partials[k][r];
+        float val = sum * w.scales[row];
+        if constexpr (SplitK) {
+            if constexpr (std::is_same<Y, float>::value) {
+                atomicAdd(reinterpret_cast<float *>(y + row), val);
+            }
+        } else {
+            write_value(y + row, val);
+        }
+    }
+}
+
+template<bool SplitK, class X, class Y>
+ftq_status dispatch_gemv_rate(Weights v, dim3 g, const X *x, unsigned nx,
+                              Y *y, unsigned ny, cudaStream_t stream) {
+    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    #define GEMV_LAUNCH(NC_V, FB_V, LB_V) \
+        gemv<NC_V, FB_V, LB_V, true, SplitK><<<g, gemv_threads, 0, stream>>>(v, x, nx, y, ny)
+    #define GEMV_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+            if (v.lut_mask == 511u) GEMV_LAUNCH(NC_V, FB_V, 9); \
+            else GEMV_LAUNCH(NC_V, FB_V, 10); \
+            break
+    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
+        FTQ_RATE20_CASES(GEMV_CASE);
+        default:
+            if (v.fixed.fine_bits == 0u) GEMV_LAUNCH(0, 0, 0);
+            else GEMV_LAUNCH(0, -1, 0);
+            break;
+    }
+    #undef GEMV_CASE
+    #undef GEMV_LAUNCH
+    return status(cudaGetLastError());
+}
+
+template<class X, class Y>
+ftq_status launch_gemv_impl(Weights v, unsigned pr, const X *x, unsigned nx,
+                            Y *y, unsigned ny, cudaStream_t stream,
+                            unsigned sm_count) {
+    const bool full_aligned = !v.rates && nx == v.pc && (v.pc % 32 == 0) &&
+                              ((reinterpret_cast<uintptr_t>(x) & 15) == 0);
+    if (!full_aligned) {
+        gemv<0, -1, 0, false, false><<<pr / 16, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
+        return status(cudaGetLastError());
+    }
+    if constexpr (std::is_same<Y, float>::value) {
+        if (sm_count > 0u) {
+            const unsigned tr_count = pr / 16u;
+            const unsigned pairs = v.pc / 32u;
+            const bool want_splitk = std::is_same<X, float>::value
+                ? ((tr_count <= sm_count && pairs >= 32u) ||
+                   (tr_count <= (sm_count * 3u) / 2u && pairs >= 64u && tr_count * pairs >= 8192u))
+                : (tr_count < sm_count * 3u && pairs >= 16u && tr_count * pairs >= 2048u);
+            if (want_splitk) {
+                const unsigned want = std::is_same<X, float>::value
+                    ? ((sm_count * 2u + tr_count - 1u) / tr_count)
+                    : ((sm_count * 4u + tr_count - 1u) / tr_count);
+                const unsigned split_k = std::is_same<X, float>::value
+                    ? std::min<unsigned>({want, pairs / 8u, 4u})
+                    : std::min<unsigned>({want, pairs / 8u, 8u});
+                if (split_k >= 2u) {
+                    FTQ_CUDA_RETURN_IF_ERROR(cudaMemsetAsync(y, 0, size_t(ny) * sizeof(float), stream));
+                    return dispatch_gemv_rate<true>(v, dim3(tr_count, split_k), x, nx, y, ny, stream);
+                }
+            }
+        }
+    }
+    return dispatch_gemv_rate<false>(v, dim3(pr / 16u), x, nx, y, ny, stream);
+}
+
 } // namespace
 
 namespace ftq_cuda_internal {
@@ -728,6 +1049,44 @@ ftq_status launch_precompute_i8_row_params(
         w, total_tr, tpr_valid, rows, cols, out_scales, out_inv,
         fused, i8_grid_mode, tile_row_i8_grid_eligible);
     return status(cudaGetLastError());
+}
+
+ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
+                       float *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count) {
+    return launch_gemv_impl(v, pr, x, nx, y, ny, stream, sm_count);
+}
+
+ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
+                       uint16_t *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count) {
+    return launch_gemv_impl(v, pr, x, nx, y, ny, stream, sm_count);
+}
+
+ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
+                       float *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count) {
+    return launch_gemv_impl(v, pr, x, nx, y, ny, stream, sm_count);
+}
+
+ftq_status launch_gemm_f16_bm2_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+    void *y, ptrdiff_t ld_y, unsigned ny, int y_kind, cudaStream_t stream,
+    const float *x_scales, size_t x_scale_stride_elems, bool ieee_f64_epilogue) {
+    if (y_kind == 0) {
+        return launch_gemm_f16_bm<2>(v, pr, batch, x, ld_x, nx, static_cast<float *>(y),
+                                     ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+    }
+    if (y_kind == 1) {
+        return launch_gemm_f16_bm<2>(v, pr, batch, x, ld_x, nx, static_cast<uint16_t *>(y),
+                                     ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+    }
+    if (y_kind == 2) {
+        return launch_gemm_f16_bm<2>(v, pr, batch, x, ld_x, nx, static_cast<double *>(y),
+                                     ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+    }
+    return FTQ_E_INVALID_ARG;
 }
 
 } // namespace ftq_cuda_internal

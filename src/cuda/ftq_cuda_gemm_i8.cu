@@ -362,7 +362,186 @@ inline bool strided_span_bytes(uint32_t batch, size_t row_stride_bytes, size_t v
     return true;
 }
 
+template<class X>
+static __device__ __forceinline__ double read_simt_x_f64(X v) {
+    if constexpr (std::is_same<X, int8_t>::value) return double(int(v));
+    else if constexpr (std::is_same<X, float>::value) return f32_to_f64_ieee(v);
+    else return v;
+}
+
+// Explicit IEEE operations keep scalar decode independent of --use_fast_math
+template<class X, class Acc, class Y>
+__global__ void __launch_bounds__(256) gemm_f32_simt_kernel(
+    Weights w, uint32_t batch, const X *d_x, ptrdiff_t ld_x, unsigned nx,
+    Y *d_y, ptrdiff_t ld_y, unsigned ny,
+    const float *x_scales, size_t x_scale_stride_elems) {
+    constexpr unsigned BM = 16u;
+    __shared__ float2 lut_sm[FTQ_LUT_MAX_ENTRIES];
+    __shared__ Acc partials[WARPS][BM][16];
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    unsigned tr = blockIdx.x;
+    if (tr * 16u >= ny) return;
+
+    unsigned vectors = (w.lut_mask + 1u) * sizeof(float2) / sizeof(uint4);
+    const uint4 *src_lut = reinterpret_cast<const uint4 *>(w.precise);
+    uint4 *dst_lut = reinterpret_cast<uint4 *>(lut_sm);
+    for (unsigned i = tid; i < vectors; i += gemv_threads) dst_lut[i] = src_lut[i];
+    __syncthreads();
+
+    TileRowRate rate = tile_row_rate(w, tr);
+    unsigned fb = rate.fine_bits;
+    unsigned nc = rate.nc;
+    unsigned tw = rate.tile_bytes / 4u;
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+    unsigned tiles = w.pc / 16u;
+    float center = fb ? 0.5f * float((1u << fb) - 1u) : 0.0f;
+
+    for (uint64_t m_base = uint64_t(blockIdx.y) * BM; m_base < uint64_t(batch); m_base += uint64_t(gridDim.y) * BM) {
+        uint32_t cnt = min(BM, uint32_t(uint64_t(batch) - m_base));
+        Acc acc[BM];
+        #pragma unroll
+        for (unsigned m = 0u; m < BM; ++m) acc[m] = Acc(0);
+
+        for (unsigned first = warp * 2u; first < tiles; first += WARPS * 2u) {
+            unsigned tc = first + (lane >> 4);
+            const uint32_t *tile = base + size_t(tc) * tw;
+            unsigned states[8];
+            Planes planes{};
+            if (tc < tiles) planes = load_planes(tile + nc / 2u, fb, r);
+            load_states_halfwarp<0, false>(base, tw, first, tiles, r, nc, states);
+            if (tc < tiles && tc * 16u < nx) {
+                unsigned valid = min(16u, nx - tc * 16u);
+                if constexpr (std::is_same<Acc, double>::value) {
+                    double wx[8], wy[8];
+                    const double delta_d = f32_to_f64_ieee(rate.fine_delta);
+                    const double center_d = double(center);
+                    #pragma unroll
+                    for (unsigned i = 0u; i < 8u; ++i) {
+                        float2 c2 = emit(lut_sm, states[i], w.lut_shift, w.lut_mask);
+                        wx[i] = f32_to_f64_ieee(c2.x);
+                        wy[i] = f32_to_f64_ieee(c2.y);
+                        if (fb) {
+                            wx[i] = __dadd_rn(wx[i], __dmul_rn(delta_d, double(fine_code(planes, fb, 2u * i)) - center_d));
+                            wy[i] = __dadd_rn(wy[i], __dmul_rn(delta_d, double(fine_code(planes, fb, 2u * i + 1u)) - center_d));
+                        }
+                    }
+                    #pragma unroll
+                    for (unsigned m = 0u; m < BM; ++m) {
+                        if (m < cnt) {
+                            const X *xm = d_x + size_t(m_base + m) * size_t(ld_x) + tc * 16u;
+                            #pragma unroll
+                            for (unsigned i = 0u; i < 8u; ++i) {
+                                if (2u * i < valid) acc[m] = __dadd_rn(acc[m], __dmul_rn(wx[i], read_simt_x_f64(xm[2u * i])));
+                                if (2u * i + 1u < valid) acc[m] = __dadd_rn(acc[m], __dmul_rn(wy[i], read_simt_x_f64(xm[2u * i + 1u])));
+                            }
+                        }
+                    }
+                } else {
+                    float2 w2[8];
+                    #pragma unroll
+                    for (unsigned i = 0u; i < 8u; ++i) {
+                        w2[i] = emit(lut_sm, states[i], w.lut_shift, w.lut_mask);
+                        if (fb) {
+                            w2[i].x += rate.fine_delta * (float(fine_code(planes, fb, 2u * i)) - center);
+                            w2[i].y += rate.fine_delta * (float(fine_code(planes, fb, 2u * i + 1u)) - center);
+                        }
+                    }
+                    #pragma unroll
+                    for (unsigned m = 0u; m < BM; ++m) {
+                        if (m < cnt) {
+                            const X *xm = d_x + size_t(m_base + m) * size_t(ld_x) + tc * 16u;
+                            #pragma unroll
+                            for (unsigned i = 0u; i < 8u; ++i) {
+                                if (2u * i < valid) acc[m] = fmaf(w2[i].x, xm[2u * i], acc[m]);
+                                if (2u * i + 1u < valid) acc[m] = fmaf(w2[i].y, xm[2u * i + 1u], acc[m]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned m = 0u; m < BM; ++m) {
+            if constexpr (std::is_same<Acc, double>::value) acc[m] = __dadd_rn(acc[m], shfl_xor_f64(acc[m], 16));
+            else acc[m] += __shfl_xor_sync(full, acc[m], 16);
+        }
+        __syncthreads();
+        if (lane < 16u) {
+            #pragma unroll
+            for (unsigned m = 0u; m < BM; ++m) partials[warp][m][r] = acc[m];
+        }
+        __syncthreads();
+        if (tid < BM * 16u) {
+            unsigned m = tid >> 4;
+            unsigned r_out = tid & 15u;
+            unsigned row = tr * 16u + r_out;
+            if (m < cnt && row < ny) {
+                uint64_t m_glob = m_base + m;
+                if constexpr (std::is_same<Acc, double>::value) {
+                    double sum = 0.0;
+                    #pragma unroll
+                    for (unsigned k = 0u; k < WARPS; ++k) sum = __dadd_rn(sum, partials[k][m][r_out]);
+                    double v_d = __dmul_rn(sum, f32_to_f64_ieee(w.scales[row]));
+                    if (x_scales) v_d = __dmul_rn(v_d, f32_to_f64_ieee(x_scales[size_t(m_glob) * x_scale_stride_elems]));
+                    write_epilogue_value(d_y + size_t(m_glob) * size_t(ld_y) + row, v_d);
+                } else {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (unsigned k = 0u; k < WARPS; ++k) sum += partials[k][m][r_out];
+                    d_y[size_t(m_glob) * size_t(ld_y) + row] = Y(sum * w.scales[row]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace
+
+namespace ftq_cuda_internal {
+
+ftq_status launch_gemm_f32_simt_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const void *d_x, ptrdiff_t ld_x, unsigned nx, int x_kind,
+    void *d_y, ptrdiff_t ld_y, unsigned ny,
+    const float *x_scales, size_t x_scale_stride_elems,
+    bool acc_f64, bool y_is_f64, cudaStream_t stream) {
+    const unsigned gy_simt = unsigned(std::min<uint64_t>(65535u, (uint64_t(batch) + 15u) / 16u));
+    const dim3 g_simt((ny + 15u) / 16u, gy_simt);
+    if (!acc_f64 && x_kind == 0 && !y_is_f64) {
+        gemm_f32_simt_kernel<float, float, float><<<g_simt, gemv_threads, 0, stream>>>(
+            v, batch, static_cast<const float *>(d_x), ld_x, nx,
+            static_cast<float *>(d_y), ld_y, ny, x_scales, x_scale_stride_elems);
+        return status(cudaGetLastError());
+    }
+    if (x_kind == 1) {
+        if (y_is_f64) {
+            gemm_f32_simt_kernel<int8_t, double, double><<<g_simt, gemv_threads, 0, stream>>>(
+                v, batch, static_cast<const int8_t *>(d_x), ld_x, nx,
+                static_cast<double *>(d_y), ld_y, ny, x_scales, x_scale_stride_elems);
+        } else {
+            gemm_f32_simt_kernel<int8_t, double, float><<<g_simt, gemv_threads, 0, stream>>>(
+                v, batch, static_cast<const int8_t *>(d_x), ld_x, nx,
+                static_cast<float *>(d_y), ld_y, ny, x_scales, x_scale_stride_elems);
+        }
+        return status(cudaGetLastError());
+    }
+    if (x_kind == 2) {
+        if (y_is_f64) {
+            gemm_f32_simt_kernel<double, double, double><<<g_simt, gemv_threads, 0, stream>>>(
+                v, batch, static_cast<const double *>(d_x), ld_x, nx,
+                static_cast<double *>(d_y), ld_y, ny, x_scales, x_scale_stride_elems);
+        } else {
+            gemm_f32_simt_kernel<double, double, float><<<g_simt, gemv_threads, 0, stream>>>(
+                v, batch, static_cast<const double *>(d_x), ld_x, nx,
+                static_cast<float *>(d_y), ld_y, ny, x_scales, x_scale_stride_elems);
+        }
+        return status(cudaGetLastError());
+    }
+    return FTQ_E_INVALID_ARG;
+}
+
+} // namespace ftq_cuda_internal
 
 extern "C" {
 

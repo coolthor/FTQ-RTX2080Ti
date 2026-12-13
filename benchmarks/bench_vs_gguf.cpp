@@ -67,7 +67,7 @@ struct Config {
     int iters = 5;
     int threads = 12;
     uint32_t quality = FTQ_QUALITY_FAST;
-    bool rot = false;
+    bool hadamard = false;
     bool outlier = false;
     uint32_t seed = 42;
     std::string blobs_dir;
@@ -295,6 +295,16 @@ FtqEncoded prepare_ftq_matrix(const ShapeKey &s, uint16_t rate_q3, uint32_t flag
         if (ftq_blob_read(out.blob.data(), out.blob.size(), &tv) != FTQ_OK ||
             tv.fmt.rows != s.rows || tv.fmt.cols != s.cols) {
             std::fprintf(stderr, "Invalid or shape-mismatched blob: %s\n", bpath.c_str());
+            std::exit(1);
+        }
+        const bool blob_rot = (tv.fmt.flags & FTQ_F_ROT_BOTH_128) != 0u;
+        const bool want_rot = (flags & FTQ_F_ROT_BOTH_128) != 0u;
+        if (blob_rot != want_rot) {
+            std::fprintf(stderr,
+                         "Cached FTQ blob rotation mismatch (%s has flags=0x%x, expected Hadamard=%s). "
+                         "Re-run prep_exact_gpu.py %s--out-dir %s\n",
+                         bpath.c_str(), unsigned(tv.fmt.flags), want_rot ? "ON" : "OFF",
+                         want_rot ? "--hadamard " : "", blobs_dir.c_str());
             std::exit(1);
         }
     } else {
@@ -709,19 +719,19 @@ struct WeightedTotals {
 };
 
 void print_model_table(const std::string &title, const char *gpu_desc, const Config &cfg,
-                       const std::string &dist_label, bool rot_on, bool w8_on, const std::vector<RowMetrics> &rows,
+                       const std::string &dist_label, bool hadamard_on, bool w8_on, const std::vector<RowMetrics> &rows,
                        const std::string &note) {
 #ifdef FTQ_BENCH_USE_METAL
     (void)w8_on;
-    std::printf("\nBenchmark: %s (Metal) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | Rot=%s | FTQ_W8A8=N/A\n",
+    std::printf("\nBenchmark: %s (Metal) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | Hadamard=%s | FTQ_W8A8=N/A\n",
                 gpu_desc, title.c_str(), dist_label.c_str(),
                 cfg.blobs_dir.empty() ? (cfg.quality == FTQ_QUALITY_EXACT ? "cpu-exact" : (cfg.quality == FTQ_QUALITY_BALANCED ? "cpu-balanced" : "cpu-fast")) : "gpu-exact-blobs",
-                cfg.prefill, rot_on ? "ON" : "OFF");
+                cfg.prefill, hadamard_on ? "ON" : "OFF");
 #else
-    std::printf("\nBenchmark: %s (GPU %d) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | Rot=%s | FTQ_W8A8=%s\n",
+    std::printf("\nBenchmark: %s (GPU %d) | Model: %s | Dist: %s | Source: %s | Prefill M=%u | Hadamard=%s | FTQ_W8A8=%s\n",
                 gpu_desc, cfg.gpu, title.c_str(), dist_label.c_str(),
                 cfg.blobs_dir.empty() ? (cfg.quality == FTQ_QUALITY_EXACT ? "cpu-exact" : (cfg.quality == FTQ_QUALITY_BALANCED ? "cpu-balanced" : "cpu-fast")) : "gpu-exact-blobs",
-                cfg.prefill, rot_on ? "ON" : "OFF", w8_on ? "ON" : "OFF");
+                cfg.prefill, hadamard_on ? "ON" : "OFF", w8_on ? "ON" : "OFF");
 #endif
 
     const std::vector<ColSpec> cols = {
@@ -806,7 +816,7 @@ std::map<ShapeKey, std::vector<float>> load_or_make_weights(const std::vector<Sh
 }
 
 void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
-               const std::string &dist_label, bool rot_on, bool w8_on, ftq::ThreadPool &pool) {
+               const std::string &dist_label, bool hadamard_on, bool w8_on, ftq::ThreadPool &pool) {
     const ShapeKey s_8192_2048{8192, 2048};
     const ShapeKey s_4096_2048{4096, 2048};
     const ShapeKey s_2048_4096{2048, 4096};
@@ -843,7 +853,7 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
     const std::vector<float> y_ref_dn = run_layer_bench(
         backend, cfg.gpu, dn_spec, ref_dn, 1u, cfg.cold_mb, 1u, 1, true, x_decode, ids_decode, probs_decode, nullptr, false).out0;
 
-    const uint32_t ftq_flags = cfg.rot ? FTQ_F_ROT_BOTH_128 : 0u;
+    const uint32_t ftq_flags = cfg.hadamard ? FTQ_F_ROT_BOTH_128 : 0u;
     std::map<uint16_t, std::map<ShapeKey, FtqEncoded>> ftq_cache;
     struct FtqTimingCache {
         double err_pct = 0.0;
@@ -945,11 +955,11 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
     }
 
     print_model_table("Qwen4-35B-A3B (30x DeltaNet+MoE + 10x Attn+MoE, E=256 top8)",
-                      gpu_desc, cfg, dist_label, rot_on, w8_on, results, "");
+                      gpu_desc, cfg, dist_label, hadamard_on, w8_on, results, "");
 }
 
 void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
-                  const std::string &dist_label, bool rot_on, bool w8_on, ftq::ThreadPool &pool) {
+                  const std::string &dist_label, bool hadamard_on, bool w8_on, ftq::ThreadPool &pool) {
     const ShapeKey s_3072_2304{3072, 2304};
     const ShapeKey s_1024_2304{1024, 2304};
     const ShapeKey s_2304_3072{2304, 3072};
@@ -983,7 +993,7 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
     const std::vector<float> y_ref = run_layer_bench(
         backend, cfg.gpu, spec, ref_lw, 1u, cfg.cold_mb, 1u, 1, true, x_decode, ids_decode, probs_decode, nullptr, false).out0;
 
-    const uint32_t ftq_flags = cfg.rot ? FTQ_F_ROT_BOTH_128 : 0u;
+    const uint32_t ftq_flags = cfg.hadamard ? FTQ_F_ROT_BOTH_128 : 0u;
     std::map<uint16_t, std::map<ShapeKey, FtqEncoded>> ftq_cache;
     struct FtqTimingCache {
         double err_pct = 0.0;
@@ -1064,7 +1074,7 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
     }
 
     print_model_table("Inkling-2-Mini (24 phys -> 48 loop visits, E=128 top8)",
-                      gpu_desc, cfg, dist_label, rot_on, w8_on, results,
+                      gpu_desc, cfg, dist_label, hadamard_on, w8_on, results,
                       "For K=1152 (experts.w2), GGUF QK_K=256 types fall back per llama-quantize (IQ*->IQ4_NL, Q2_K/Q3_K->Q4_0, Q4_K->Q5_0, Q5_K->Q5_1, Q6_K->Q8_0); FTQ runs natively (1152 % 128 == 0).");
 }
 
@@ -1092,8 +1102,8 @@ Config parse_args(int argc, char **argv) {
         else if (a == "--iters") cfg.iters = std::stoi(next_val("--iters"));
         else if (a == "--threads") cfg.threads = std::stoi(next_val("--threads"));
         else if (a == "--blobs-dir") cfg.blobs_dir = next_val("--blobs-dir");
-        else if (a == "--rot") cfg.rot = true;
-        else if (a == "--no-rot") cfg.rot = false;
+        else if (a == "--hadamard" || a == "--rot") cfg.hadamard = true;
+        else if (a == "--no-hadamard" || a == "--no-rot") cfg.hadamard = false;
         else if (a == "--dist") {
             std::string d = next_val("--dist");
             if (d == "gaussian") cfg.outlier = false;
@@ -1132,7 +1142,12 @@ int main(int argc, char **argv) {
     ggml_backend_cuda_get_device_description(cfg.gpu, gpu_desc, sizeof(gpu_desc));
 
     const char *w8_env = std::getenv("GGML_CUDA_FTQ_W8A8");
-    const bool w8_on = (w8_env && std::string(w8_env) != "0" && std::string(w8_env) != "false");
+    bool w8_on = true;
+    if (w8_env && *w8_env) {
+        std::string s(w8_env);
+        for (char &ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        w8_on = !(s == "0" || s == "false" || s == "off" || s == "no");
+    }
 #else
     ggml_backend_t backend = ggml_backend_metal_init();
     if (!backend) {
@@ -1150,22 +1165,23 @@ int main(int argc, char **argv) {
 #endif
 
     std::string dist_label = cfg.outlier ? "outlier(1%x10)" : "gaussian";
-    bool rot_on = cfg.rot;
+    bool hadamard_on = cfg.hadamard;
     if (!cfg.blobs_dir.empty()) {
         const std::string meta_dist = read_meta_value(cfg.blobs_dir, "dist");
         if (meta_dist == "outlier") dist_label = "outlier(1%x10)";
         else if (meta_dist == "gaussian") dist_label = "gaussian";
-        const std::string meta_rot = read_meta_value(cfg.blobs_dir, "rot");
-        if (meta_rot == "1" || meta_rot == "true") rot_on = true;
-        else if (meta_rot == "0" || meta_rot == "false") rot_on = false;
+        std::string meta_hadamard = read_meta_value(cfg.blobs_dir, "hadamard");
+        if (meta_hadamard.empty()) meta_hadamard = read_meta_value(cfg.blobs_dir, "rot");
+        if (meta_hadamard == "1" || meta_hadamard == "true") hadamard_on = true;
+        else if (meta_hadamard == "0" || meta_hadamard == "false") hadamard_on = false;
     }
 
     ftq::ThreadPool pool(uint32_t(std::max(1, cfg.threads)));
     if (cfg.model == "qwen4" || cfg.model == "all") {
-        run_qwen4(backend, gpu_desc, cfg, dist_label, rot_on, w8_on, pool);
+        run_qwen4(backend, gpu_desc, cfg, dist_label, hadamard_on, w8_on, pool);
     }
     if (cfg.model == "inkling2-mini" || cfg.model == "all") {
-        run_inkling2(backend, gpu_desc, cfg, dist_label, rot_on, w8_on, pool);
+        run_inkling2(backend, gpu_desc, cfg, dist_label, hadamard_on, w8_on, pool);
     }
 
     ggml_backend_free(backend);

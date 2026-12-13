@@ -261,6 +261,19 @@ ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
             (void)cudaGetLastError();
         }
     }
+    const size_t splitk_partial_elems = size_t(ftq_cuda_ctx::splitk_ring_slots) * ftq_cuda_ctx::splitk_max_tr * ftq_cuda_ctx::splitk_max_k * 16u;
+    const size_t splitk_counter_elems = size_t(ftq_cuda_ctx::splitk_ring_slots) * ftq_cuda_ctx::splitk_max_tr;
+    if (ctx->splitk_partials.alloc(splitk_partial_elems) == FTQ_OK &&
+        ctx->splitk_counters.alloc(splitk_counter_elems) == FTQ_OK) {
+        if (cudaMemset(ctx->splitk_counters.p, 0, splitk_counter_elems * sizeof(uint32_t)) != cudaSuccess) {
+            (void)ctx->splitk_partials.release();
+            (void)ctx->splitk_counters.release();
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)ctx->splitk_partials.release();
+        (void)ctx->splitk_counters.release();
+    }
     *out_ctx = ctx.release();
     return FTQ_OK;
 }
@@ -268,6 +281,8 @@ void ftq_cuda_destroy(ftq_cuda_ctx *ctx) {
     if (!ctx) return;
     DeviceGuard guard;
     (void)guard.enter(ctx->device);
+    (void)ctx->splitk_partials.release();
+    (void)ctx->splitk_counters.release();
     if (ctx->scratch_pool) {
         (void)cudaMemPoolDestroy(ctx->scratch_pool);
         ctx->scratch_pool = nullptr;

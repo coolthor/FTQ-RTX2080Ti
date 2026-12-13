@@ -477,6 +477,78 @@ __global__ void copy_2d_f32(const float *src_f32, ptrdiff_t ld_src, float *dst_f
     }
 }
 
+__global__ void __launch_bounds__(256) prep_f32_to_f16_rows_kernel(
+    const float *x_f32, ptrdiff_t ld_x, unsigned valid_cols, uint32_t batch,
+    float safe_limit, uint16_t *x_f16, float *scales) {
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    __shared__ float sm_warp_mx[WARPS];
+    __shared__ int sm_warp_nf[WARPS];
+    __shared__ float sm_inv;
+    for (uint64_t m = blockIdx.x; m < uint64_t(batch); m += gridDim.x) {
+        const float *x_row = x_f32 + ptrdiff_t(m) * ld_x;
+        const bool vec4 = ((valid_cols & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u);
+        float local_mx = 0.0f;
+        bool local_nf = false;
+        if (vec4) {
+            const float4 *x4 = reinterpret_cast<const float4 *>(x_row);
+            const size_t n4 = valid_cols >> 2;
+            for (size_t i = tid; i < n4; i += gemv_threads) {
+                float4 v = x4[i];
+                if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) local_nf = true;
+                else local_mx = fmaxf(local_mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        } else {
+            for (size_t c = tid; c < size_t(valid_cols); c += gemv_threads) {
+                float v = x_row[c];
+                if (!isfinite(v)) local_nf = true;
+                else local_mx = fmaxf(local_mx, fabsf(v));
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            local_mx = fmaxf(local_mx, __shfl_xor_sync(full, local_mx, d));
+        }
+        int warp_nf = __any_sync(full, local_nf) ? 1 : 0;
+        if (lane == 0u) {
+            sm_warp_mx[warp] = local_mx;
+            sm_warp_nf[warp] = warp_nf;
+        }
+        __syncthreads();
+        if (tid < 32u) {
+            float mx = (tid < WARPS) ? sm_warp_mx[tid] : 0.0f;
+            int any_nf = (tid < WARPS) ? sm_warp_nf[tid] : 0;
+            #pragma unroll
+            for (int d = WARPS / 2; d > 0; d >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+                any_nf |= __shfl_xor_sync(full, any_nf, d);
+            }
+            if (tid == 0u) {
+                float sc = 1.0f, inv = 1.0f;
+                if (!any_nf) fp16_row_scale_from_amax(mx, safe_limit, sc, inv);
+                scales[m] = sc;
+                sm_inv = inv;
+            }
+        }
+        __syncthreads();
+        const float inv = sm_inv;
+        uint16_t *dst_row = x_f16 + size_t(m) * valid_cols;
+        if (vec4 && ((reinterpret_cast<uintptr_t>(dst_row) & 7u) == 0u)) {
+            const float4 *x4 = reinterpret_cast<const float4 *>(x_row);
+            uint2 *dst4 = reinterpret_cast<uint2 *>(dst_row);
+            const size_t n4 = valid_cols >> 2;
+            for (size_t i = tid; i < n4; i += gemv_threads) {
+                float4 v = x4[i];
+                dst4[i] = make_uint2(pack_pair(v.x * inv, v.y * inv), pack_pair(v.z * inv, v.w * inv));
+            }
+        } else {
+            for (size_t c = tid; c < size_t(valid_cols); c += gemv_threads) {
+                write_value(dst_row + c, x_row[c] * inv);
+            }
+        }
+        if (m + gridDim.x < uint64_t(batch)) __syncthreads();
+    }
+}
+
 template<class Y>
 __global__ void fwht_f32_pre_batch_t(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
                                      Y *dst, unsigned batch, size_t blocks_per_row,
@@ -711,6 +783,14 @@ ftq_status launch_copy_2d_f32(const float *src_f32, ptrdiff_t ld_src, float *dst
     size_t total = size_t(batch) * size_t(valid_elems);
     copy_2d_f32<<<grid((total + threads - 1u) / threads), threads, 0, stream>>>(
         src_f32, ld_src, dst_f32, ld_dst, batch, valid_elems);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_prep_f32_to_f16_rows(const float *x_f32, ptrdiff_t ld_x, unsigned valid_cols,
+                                       uint32_t batch, float safe_limit, uint16_t *x_f16,
+                                       float *scales, cudaStream_t stream) {
+    prep_f32_to_f16_rows_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
+        x_f32, ld_x, valid_cols, batch, safe_limit, x_f16, scales);
     return status(cudaGetLastError());
 }
 

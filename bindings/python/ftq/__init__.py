@@ -820,6 +820,12 @@ def parse_blob_header(
     return layout
 
 
+def blob_size_for_format(
+    rows: int,
+    cols: int,
+    *,
+    bpw: Optional[float] = None,
+    rate_q3: Optional[int] = None,
     hadamard: bool = False,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
@@ -926,6 +932,12 @@ def fwht128_rows(
     return out
 
 
+def encode(
+    weights: np.ndarray,
+    bpw: Optional[float] = None,
+    *,
+    rate_q3: Optional[int] = None,
+    row_rates_q3: Optional[Sequence[int]] = None,
     hadamard: bool = False,
     quality: int = FTQ_QUALITY_EXACT,
     lut_kind: Optional[int] = None,

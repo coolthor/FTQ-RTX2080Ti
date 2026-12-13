@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -244,6 +245,89 @@ static __device__ __forceinline__ unsigned extract_state_warp_t(uint32_t w_lane,
         return __funnelshift_r(hi_w, lo_w, (32u - end) & 31u) & 0xffffu;
     }
 }
+template<int NC_STATIC>
+static __device__ __forceinline__ void extract_state_pair_warp_t(
+    uint32_t w_lane, unsigned nc_dyn, unsigned n_coarse, unsigned j,
+    unsigned &s_lo, unsigned &s_hi) {
+    if constexpr (NC_STATIC == 32) {
+        unsigned r = j >> 3;
+        unsigned i = j & 7u;
+        uint32_t curr = __shfl_sync(full, w_lane, r);
+        uint32_t prev = __shfl_sync(full, w_lane, (r - 1u) & 15u);
+        s_lo = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        s_hi = __funnelshift_r(curr, prev, 24u - 4u * i) & 0xffffu;
+    } else {
+        const unsigned nc = (NC_STATIC > 0) ? unsigned(NC_STATIC) : nc_dyn;
+        const unsigned nw = (NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : n_coarse;
+        if constexpr (NC_STATIC == 0) {
+            if (nc == 32u) {
+                unsigned r = j >> 3;
+                unsigned i = j & 7u;
+                uint32_t curr = __shfl_sync(full, w_lane, r);
+                uint32_t prev = __shfl_sync(full, w_lane, (r - 1u) & 15u);
+                s_lo = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+                s_hi = __funnelshift_r(curr, prev, 24u - 4u * i) & 0xffffu;
+                return;
+            }
+        }
+        const unsigned end_lo = ((j + 1u) * nc) >> 3;
+        const unsigned end_hi = ((j + 2u) * nc) >> 3;
+        const unsigned delta = end_hi - end_lo;
+        const unsigned wi = (end_hi - 1u) >> 5;
+        const unsigned prev_wi = wi ? (wi - 1u) : (nw - 1u);
+        const uint32_t hi_w = __shfl_sync(full, w_lane, wi);
+        const uint32_t lo_w = __shfl_sync(full, w_lane, prev_wi);
+        const unsigned r_hi = (32u - end_hi) & 31u;
+        s_hi = __funnelshift_r(hi_w, lo_w, r_hi) & 0xffffu;
+        const unsigned r_lo_sum = r_hi + delta;
+        s_lo = (r_lo_sum < 32u) ? (__funnelshift_r(hi_w, lo_w, r_lo_sum) & 0xffffu)
+                                : ((lo_w >> (r_lo_sum - 32u)) & 0xffffu);
+    }
+}
+struct FineRowWords {
+    uint32_t lh_lo;
+    uint32_t lh_hi;
+    uint32_t two;
+    uint32_t one;
+};
+template<int FB_STATIC, bool BothHalves>
+static __device__ __forceinline__ FineRowWords load_fine_row_warp_t(
+    FineWarpWords fw, unsigned fb_dyn, unsigned r, bool hi_half = false) {
+    const unsigned fb = (FB_STATIC >= 0) ? unsigned(FB_STATIC) : fb_dyn;
+    FineRowWords fr{};
+    if (fb & 4u) {
+        if constexpr (BothHalves) {
+            fr.lh_lo = __shfl_sync(full, fw.lh, r);
+            fr.lh_hi = __shfl_sync(full, fw.lh, 16u + r);
+        } else {
+            fr.lh_lo = __shfl_sync(full, fw.lh, hi_half ? (16u + r) : r);
+        }
+    }
+    if (fb & 2u) fr.two = __shfl_sync(full, fw.two, r);
+    if (fb & 1u) fr.one = __shfl_sync(full, fw.one, r);
+    return fr;
+}
+template<int FB_STATIC, bool BothHalves>
+static __device__ __forceinline__ void unpack_fine_pair_from_row_t(
+    FineRowWords fr, unsigned fb_dyn, unsigned i, unsigned &ca, unsigned &cb) {
+    const unsigned fb = (FB_STATIC >= 0) ? unsigned(FB_STATIC) : fb_dyn;
+    ca = 0u;
+    cb = 0u;
+    if (fb & 4u) {
+        uint32_t lh_r = BothHalves ? ((i < 4u) ? fr.lh_lo : fr.lh_hi) : fr.lh_lo;
+        unsigned sh = 8u * (i & 3u);
+        ca = (lh_r >> sh) & 15u;
+        cb = (lh_r >> (sh + 4u)) & 15u;
+    }
+    if (fb & 2u) {
+        ca |= ((fr.two >> (4u * i)) & 3u) << (fb & 4u);
+        cb |= ((fr.two >> (4u * i + 2u)) & 3u) << (fb & 4u);
+    }
+    if (fb & 1u) {
+        ca |= ((fr.one >> (2u * i)) & 1u) << (fb & 6u);
+        cb |= ((fr.one >> (2u * i + 1u)) & 1u) << (fb & 6u);
+    }
+}
 template<int FB_STATIC>
 static __device__ __forceinline__ FineWarpWords load_fine_warp_t(const uint32_t *p, unsigned fb_dyn, unsigned lane) {
     const unsigned fb = (FB_STATIC >= 0) ? unsigned(FB_STATIC) : fb_dyn;
@@ -326,6 +410,14 @@ static __device__ __forceinline__ float f64_to_f32_ieee(double d) {
     asm("cvt.rn.f32.f64 %0, %1;" : "=f"(f) : "d"(d));
     return f;
 }
+template<class Y>
+static __device__ __forceinline__ void write_epilogue_value(Y *p, double val_d) {
+    if constexpr (std::is_same<Y, double>::value) {
+        *p = val_d;
+    } else {
+        write_value(p, f64_to_f32_ieee(val_d));
+    }
+}
 static __device__ __forceinline__ double shfl_xor_f64(double v, int delta) {
     int lo = __double2loint(v);
     int hi = __double2hiint(v);
@@ -358,14 +450,34 @@ constexpr unsigned WARPS = 8;
 constexpr unsigned gemv_threads = WARPS * 32;
 
 struct FineTables {
-    uint2 f1_sm4[16];
-    uint32_t f2_sm[16];
-    uint32_t f3_sm[64];
-    uint32_t f4_sm[256];
+    float4 f1_sm4[16];
+    float2 f2_sm[16];
+    float2 f3_sm[64];
+    float2 f4_sm[256];
 };
 static __device__ __forceinline__ uint32_t pack_pair(float a, float b) {
     return uint32_t(__half_as_ushort(__float2half_rn(a))) |
            (uint32_t(__half_as_ushort(__float2half_rn(b))) << 16);
+}
+static __device__ __forceinline__ void init_fine_tables(FineTables &ft, unsigned fb, unsigned tid) {
+    if ((fb == 1u || fb == 5u) && tid < 16u) {
+        ft.f1_sm4[tid] = {
+            float(tid & 1u) - 0.5f, float((tid >> 1) & 1u) - 0.5f,
+            float((tid >> 2) & 1u) - 0.5f, float(tid >> 3) - 0.5f
+        };
+    }
+    if ((fb == 2u || fb == 6u) && tid < 16u) {
+        ft.f2_sm[tid] = {float(tid & 3u) - 1.5f, float(tid >> 2) - 1.5f};
+    }
+    if (fb == 3u && tid < 64u) {
+        ft.f3_sm[tid] = {
+            float((tid & 3u) | ((tid >> 2) & 4u)) - 3.5f,
+            float(((tid >> 2) & 3u) | ((tid >> 3) & 4u)) - 3.5f
+        };
+    }
+    if (fb >= 4u) {
+        ft.f4_sm[tid] = {float(tid & 15u) - 7.5f, float(tid >> 4) - 7.5f};
+    }
 }
 
 template<bool FullTile>
@@ -400,7 +512,7 @@ static __device__ __forceinline__ void dot_tile(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             unsigned idx = ((planes.two >> (4 * i)) & 15u) | (((planes.one >> (2 * i)) & 3u) << 4);
-            float2 v = __half22float2(as_half2(ft.f3_sm[idx]));
+            float2 v = ft.f3_sm[idx];
             f3 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f3));
         }
         low += f3;
@@ -410,12 +522,12 @@ static __device__ __forceinline__ void dot_tile(
         float f4 = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float2 v = __half22float2(as_half2(ft.f4_sm[(planes.lo >> (8*i)) & 255]));
+            float2 v = ft.f4_sm[(planes.lo >> (8*i)) & 255];
             f4 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f4));
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float2 v = __half22float2(as_half2(ft.f4_sm[(planes.hi >> (8*i)) & 255]));
+            float2 v = ft.f4_sm[(planes.hi >> (8*i)) & 255];
             f4 = fmaf(v.x, x2[i+4].x, fmaf(v.y, x2[i+4].y, f4));
         }
         low += f4;
@@ -424,7 +536,7 @@ static __device__ __forceinline__ void dot_tile(
         float f2 = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float2 v = __half22float2(as_half2(ft.f2_sm[(planes.two >> (4*i)) & 15]));
+            float2 v = ft.f2_sm[(planes.two >> (4*i)) & 15];
             f2 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f2));
         }
         if (fb >= 4) high += f2;
@@ -434,11 +546,9 @@ static __device__ __forceinline__ void dot_tile(
         float f1 = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            uint2 q = ft.f1_sm4[(planes.one >> (4 * i)) & 15];
-            float2 v0 = __half22float2(as_half2(q.x));
-            float2 v1 = __half22float2(as_half2(q.y));
-            f1 = fmaf(v0.x, x2[2*i].x, fmaf(v0.y, x2[2*i].y, f1));
-            f1 = fmaf(v1.x, x2[2*i+1].x, fmaf(v1.y, x2[2*i+1].y, f1));
+            float4 q = ft.f1_sm4[(planes.one >> (4 * i)) & 15];
+            f1 = fmaf(q.x, x2[2*i].x, fmaf(q.y, x2[2*i].y, f1));
+            f1 = fmaf(q.z, x2[2*i+1].x, fmaf(q.w, x2[2*i+1].y, f1));
         }
         if (fb == 1) low += f1;
         else high += f1;
@@ -447,19 +557,422 @@ static __device__ __forceinline__ void dot_tile(
 
 template<bool FullTile>
 static __device__ __forceinline__ void dot_tile(
-    const float *x, unsigned valid, const float2 *lut, const FineTables &,
+    const float *x, unsigned valid, const uint32_t *lut, const FineTables &ft,
     const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
-    float &coarse, float &, float &, float delta) {
-    float center = 0.5f * ((1u << fb) - 1);
-    #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-        float2 v = emit(lut, states[i], w.lut_shift, w.lut_mask);
-        if (fb) {
-            v.x += delta * (float(fine_code(planes, fb, 2*i)) - center);
-            v.y += delta * (float(fine_code(planes, fb, 2*i+1)) - center);
+    float &coarse, float &low, float &high, float /*delta*/) {
+    float2 x2[8];
+    if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+        const float4 *v = reinterpret_cast<const float4 *>(x);
+        float4 a = v[0], b = v[1], c = v[2], d = v[3];
+        x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+        x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+        x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+        x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+    } else {
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            x2[i] = {
+                (2u * i < valid) ? x[2u * i] : 0.0f,
+                (2u * i + 1u < valid) ? x[2u * i + 1u] : 0.0f
+            };
         }
-        if (2*i < valid) coarse = fmaf(v.x, x[2*i], coarse);
-        if (2*i+1 < valid) coarse = fmaf(v.y, x[2*i+1], coarse);
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float2 v = __half22float2(emit(lut, states[i], w.lut_shift, w.lut_mask));
+        coarse = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, coarse));
+    }
+    if (fb == 3u) {
+        float f3 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned idx = ((planes.two >> (4 * i)) & 15u) | (((planes.one >> (2 * i)) & 3u) << 4);
+            float2 v = ft.f3_sm[idx];
+            f3 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f3));
+        }
+        low += f3;
+        return;
+    }
+    if (fb & 4u) {
+        float f4 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 v = ft.f4_sm[(planes.lo >> (8 * i)) & 255u];
+            f4 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f4));
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 v = ft.f4_sm[(planes.hi >> (8 * i)) & 255u];
+            f4 = fmaf(v.x, x2[i + 4].x, fmaf(v.y, x2[i + 4].y, f4));
+        }
+        low += f4;
+    }
+    if (fb & 2u) {
+        float f2 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float2 v = ft.f2_sm[(planes.two >> (4 * i)) & 15u];
+            f2 = fmaf(v.x, x2[i].x, fmaf(v.y, x2[i].y, f2));
+        }
+        if (fb >= 4u) high += f2;
+        else low += f2;
+    }
+    if (fb & 1u) {
+        float f1 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 q = ft.f1_sm4[(planes.one >> (4 * i)) & 15u];
+            f1 = fmaf(q.x, x2[2 * i].x, fmaf(q.y, x2[2 * i].y, f1));
+            f1 = fmaf(q.z, x2[2 * i + 1].x, fmaf(q.w, x2[2 * i + 1].y, f1));
+        }
+        if (fb == 1u) low += f1;
+        else high += f1;
+    }
+}
+
+template<int FB_STATIC>
+struct FineStorage {
+    FineTables ft;
+};
+template<>
+struct FineStorage<0> {
+    uint32_t dummy;
+};
+
+template<int FB_STATIC, bool FullTile, class X>
+static __device__ __forceinline__ void dot_tile_f32lut(
+    const X *x, unsigned valid, const float2 *lut_f2, const FineStorage<FB_STATIC> &fs,
+    const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
+    float &coarse, float &low, float &high) {
+    float2 x2[8];
+    if constexpr (std::is_same<X, float>::value) {
+        if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            const float4 *v = reinterpret_cast<const float4 *>(x);
+            float4 a = v[0], b = v[1], c = v[2], d = v[3];
+            x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+            x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+            x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+            x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+        } else {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                x2[i] = {
+                    (2u * i < valid) ? x[2u * i] : 0.0f,
+                    (2u * i + 1u < valid) ? x[2u * i + 1u] : 0.0f
+                };
+            }
+        }
+    } else {
+        if (FullTile || (valid >= 16u && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u)) {
+            const uint4 *v = reinterpret_cast<const uint4 *>(x);
+            uint4 a = v[0], b = v[1];
+            x2[0] = __half22float2(as_half2(a.x)); x2[1] = __half22float2(as_half2(a.y));
+            x2[2] = __half22float2(as_half2(a.z)); x2[3] = __half22float2(as_half2(a.w));
+            x2[4] = __half22float2(as_half2(b.x)); x2[5] = __half22float2(as_half2(b.y));
+            x2[6] = __half22float2(as_half2(b.z)); x2[7] = __half22float2(as_half2(b.w));
+        } else {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                __half2 h = __halves2half2(__ushort_as_half(2u * i < valid ? x[2u * i] : 0),
+                                           __ushort_as_half(2u * i + 1u < valid ? x[2u * i + 1u] : 0));
+                x2[i] = __half22float2(h);
+            }
+        }
+    }
+    float c0 = 0.0f, c1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        uint32_t h0 = states[i] * 0x61C88647u;
+        float2 v0 = lut_f2[(h0 >> w.lut_shift) & w.lut_mask];
+        float v0x = __uint_as_float(__float_as_uint(v0.x) ^ ((h0 & 0x8000u) << 16));
+        float v0y = __uint_as_float(__float_as_uint(v0.y) ^ (h0 & 0x80000000u));
+        c0 = fmaf(v0x, x2[i].x, fmaf(v0y, x2[i].y, c0));
+
+        uint32_t h1 = states[i + 1] * 0x61C88647u;
+        float2 v1 = lut_f2[(h1 >> w.lut_shift) & w.lut_mask];
+        float v1x = __uint_as_float(__float_as_uint(v1.x) ^ ((h1 & 0x8000u) << 16));
+        float v1y = __uint_as_float(__float_as_uint(v1.y) ^ (h1 & 0x80000000u));
+        c1 = fmaf(v1x, x2[i + 1].x, fmaf(v1y, x2[i + 1].y, c1));
+    }
+    coarse += c0 + c1;
+    if constexpr (FB_STATIC != 0) {
+        const FineTables &ft = fs.ft;
+        if (fb == 3u) {
+            float f3a = 0.0f, f3b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                unsigned idx0 = ((planes.two >> (4 * i)) & 15u) | (((planes.one >> (2 * i)) & 3u) << 4);
+                float2 v0 = ft.f3_sm[idx0];
+                f3a = fmaf(v0.x, x2[i].x, fmaf(v0.y, x2[i].y, f3a));
+                unsigned idx1 = ((planes.two >> (4 * (i + 1))) & 15u) | (((planes.one >> (2 * (i + 1))) & 3u) << 4);
+                float2 v1 = ft.f3_sm[idx1];
+                f3b = fmaf(v1.x, x2[i + 1].x, fmaf(v1.y, x2[i + 1].y, f3b));
+            }
+            low += f3a + f3b;
+            return;
+        }
+        if (fb & 4u) {
+            float f4a = 0.0f, f4b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 v0 = ft.f4_sm[(planes.lo >> (8 * i)) & 255u];
+                f4a = fmaf(v0.x, x2[i].x, fmaf(v0.y, x2[i].y, f4a));
+                float2 v1 = ft.f4_sm[(planes.hi >> (8 * i)) & 255u];
+                f4b = fmaf(v1.x, x2[i + 4].x, fmaf(v1.y, x2[i + 4].y, f4b));
+            }
+            low += f4a + f4b;
+        }
+        if (fb & 2u) {
+            float f2a = 0.0f, f2b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                float2 v0 = ft.f2_sm[(planes.two >> (4 * i)) & 15u];
+                f2a = fmaf(v0.x, x2[i].x, fmaf(v0.y, x2[i].y, f2a));
+                float2 v1 = ft.f2_sm[(planes.two >> (4 * (i + 1))) & 15u];
+                f2b = fmaf(v1.x, x2[i + 1].x, fmaf(v1.y, x2[i + 1].y, f2b));
+            }
+            if (fb >= 4u) high += f2a + f2b;
+            else low += f2a + f2b;
+        }
+        if (fb & 1u) {
+            float f1a = 0.0f, f1b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; i += 2) {
+                float4 q0 = ft.f1_sm4[(planes.one >> (4 * i)) & 15u];
+                f1a = fmaf(q0.x, x2[2 * i].x, fmaf(q0.y, x2[2 * i].y, f1a));
+                f1a = fmaf(q0.z, x2[2 * i + 1].x, fmaf(q0.w, x2[2 * i + 1].y, f1a));
+                float4 q1 = ft.f1_sm4[(planes.one >> (4 * (i + 1))) & 15u];
+                f1b = fmaf(q1.x, x2[2 * i + 2].x, fmaf(q1.y, x2[2 * i + 2].y, f1b));
+                f1b = fmaf(q1.z, x2[2 * i + 3].x, fmaf(q1.w, x2[2 * i + 3].y, f1b));
+            }
+            if (fb == 1u) low += f1a + f1b;
+            else high += f1a + f1b;
+        }
+    }
+}
+
+struct FineTablesH2 {
+    uint32_t f1_h2[4];
+    uint32_t f2_h2[16];
+    uint32_t f3_h2[64];
+    uint32_t f4_h2[256];
+};
+template<int FB_STATIC>
+struct FineStorageH2 {
+    FineTablesH2 ft;
+};
+template<>
+struct FineStorageH2<0> {
+    uint32_t dummy;
+};
+
+static __device__ __forceinline__ void init_fine_tables_h2(
+    FineTablesH2 &ft, unsigned fb, unsigned tid, float scale = 1.0f) {
+    if ((fb & 1u) && fb != 3u) {
+        for (unsigned i = tid; i < 4u; i += blockDim.x) {
+            ft.f1_h2[i] = pack_pair((float(i & 1u) - 0.5f) * scale, (float(i >> 1) - 0.5f) * scale);
+        }
+    }
+    if ((fb & 2u) && fb != 3u) {
+        for (unsigned i = tid; i < 16u; i += blockDim.x) {
+            ft.f2_h2[i] = pack_pair((float(i & 3u) - 1.5f) * scale, (float(i >> 2) - 1.5f) * scale);
+        }
+    }
+    if (fb == 3u) {
+        for (unsigned i = tid; i < 64u; i += blockDim.x) {
+            ft.f3_h2[i] = pack_pair(
+                (float((i & 3u) | ((i >> 2) & 4u)) - 3.5f) * scale,
+                (float(((i >> 2) & 3u) | ((i >> 3) & 4u)) - 3.5f) * scale);
+        }
+    }
+    if (fb & 4u) {
+        for (unsigned i = tid; i < 256u; i += blockDim.x) {
+            ft.f4_h2[i] = pack_pair((float(i & 15u) - 7.5f) * scale, (float(i >> 4) - 7.5f) * scale);
+        }
+    }
+}
+
+template<int FB_STATIC, bool FullTile>
+static __device__ __forceinline__ void dot_tile_f32_fast(
+    const float *x, unsigned valid, const uint32_t *lut_h2,
+    const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
+    float &coarse, float &low, float &high) {
+    float2 x2[8];
+    if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+        const float4 *v = reinterpret_cast<const float4 *>(x);
+        float4 a = v[0], b = v[1], c = v[2], d = v[3];
+        x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+        x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+        x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+        x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+    } else {
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            x2[i] = {
+                (2u * i < valid) ? x[2u * i] : 0.0f,
+                (2u * i + 1u < valid) ? x[2u * i + 1u] : 0.0f
+            };
+        }
+    }
+    float c0 = 0.0f, c1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        uint32_t h0 = states[i] * 0x61C88647u;
+        float2 w0 = __half22float2(as_half2(lut_h2[(h0 >> w.lut_shift) & w.lut_mask] ^ (h0 & 0x80008000u)));
+        c0 = fmaf(w0.x, x2[i].x, fmaf(w0.y, x2[i].y, c0));
+        uint32_t h1 = states[i + 1] * 0x61C88647u;
+        float2 w1 = __half22float2(as_half2(lut_h2[(h1 >> w.lut_shift) & w.lut_mask] ^ (h1 & 0x80008000u)));
+        c1 = fmaf(w1.x, x2[i + 1].x, fmaf(w1.y, x2[i + 1].y, c1));
+    }
+    coarse += c0 + c1;
+    if constexpr (FB_STATIC != 0) {
+        if (fb == 0u) return;
+        if (fb == 3u) {
+            float f3a = 0.0f, f3b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                int ca0 = int(((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2)) * 2 - 7;
+                int cb0 = int(((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2)) * 2 - 7;
+                f3a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f3a));
+                int ca1 = int(((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2)) * 2 - 7;
+                int cb1 = int(((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2)) * 2 - 7;
+                f3b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f3b));
+            }
+            low += f3a + f3b;
+            return;
+        }
+        if (fb & 4u) {
+            float f4a = 0.0f, f4b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned id0 = (planes.lo >> (8 * i)) & 255u;
+                f4a = fmaf(float(int(id0 & 15u) * 2 - 15), x2[i].x, fmaf(float(int(id0 >> 4) * 2 - 15), x2[i].y, f4a));
+                unsigned id1 = (planes.hi >> (8 * i)) & 255u;
+                f4b = fmaf(float(int(id1 & 15u) * 2 - 15), x2[i + 4].x, fmaf(float(int(id1 >> 4) * 2 - 15), x2[i + 4].y, f4b));
+            }
+            low += f4a + f4b;
+        }
+        if (fb & 2u) {
+            float f2a = 0.0f, f2b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                int ca0 = int((planes.two >> (4 * i)) & 3u) * 2 - 3;
+                int cb0 = int((planes.two >> (4 * i + 2)) & 3u) * 2 - 3;
+                f2a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f2a));
+                int ca1 = int((planes.two >> (4 * (i + 1))) & 3u) * 2 - 3;
+                int cb1 = int((planes.two >> (4 * (i + 1) + 2)) & 3u) * 2 - 3;
+                f2b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f2b));
+            }
+            if (fb >= 4u) high += f2a + f2b;
+            else low += f2a + f2b;
+        }
+        if (fb & 1u) {
+            float f1a = 0.0f, f1b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                f1a += ((planes.one >> (2 * i)) & 1u) ? x2[i].x : -x2[i].x;
+                f1a += ((planes.one >> (2 * i + 1)) & 1u) ? x2[i].y : -x2[i].y;
+                f1b += ((planes.one >> (2 * (i + 1))) & 1u) ? x2[i + 1].x : -x2[i + 1].x;
+                f1b += ((planes.one >> (2 * (i + 1) + 1)) & 1u) ? x2[i + 1].y : -x2[i + 1].y;
+            }
+            if (fb == 1u) low += f1a + f1b;
+            else high += f1a + f1b;
+        }
+    }
+}
+
+template<int FB_STATIC, bool FullTile, class X>
+static __device__ __forceinline__ void dot_tile_h2(
+    const X *x, unsigned valid, const uint32_t *lut_h2, const FineStorageH2<FB_STATIC> &fs,
+    const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
+    float &coarse, float &low, float &high) {
+    float2 x2[8];
+    if constexpr (std::is_same<X, float>::value) {
+        if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            const float4 *v = reinterpret_cast<const float4 *>(x);
+            float4 a = v[0], b = v[1], c = v[2], d = v[3];
+            x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+            x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+            x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+            x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+        } else {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                x2[i] = {
+                    (2u * i < valid) ? x[2u * i] : 0.0f,
+                    (2u * i + 1u < valid) ? x[2u * i + 1u] : 0.0f
+                };
+            }
+        }
+    } else {
+        if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+            const uint4 *v = reinterpret_cast<const uint4 *>(x);
+            uint4 a = v[0], b = v[1];
+            x2[0] = __half22float2(as_half2(a.x)); x2[1] = __half22float2(as_half2(a.y));
+            x2[2] = __half22float2(as_half2(a.z)); x2[3] = __half22float2(as_half2(a.w));
+            x2[4] = __half22float2(as_half2(b.x)); x2[5] = __half22float2(as_half2(b.y));
+            x2[6] = __half22float2(as_half2(b.z)); x2[7] = __half22float2(as_half2(b.w));
+        } else {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                __half2 h = __halves2half2(__ushort_as_half(2u * i < valid ? x[2u * i] : 0),
+                                           __ushort_as_half(2u * i + 1u < valid ? x[2u * i + 1u] : 0));
+                x2[i] = __half22float2(h);
+            }
+        }
+    }
+    /* Accumulate in FP32 to avoid intermediate half rounding/overflow before row scaling. */
+    float c_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint32_t h = states[i] * 0x61C88647u;
+        float2 w2 = __half22float2(as_half2(lut_h2[(h >> w.lut_shift) & w.lut_mask] ^ (h & 0x80008000u)));
+        c_sum = fmaf(w2.x, x2[i].x, fmaf(w2.y, x2[i].y, c_sum));
+    }
+    coarse += c_sum;
+    if constexpr (FB_STATIC != 0) {
+        if (fb == 3u) {
+            float f3 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                unsigned idx = ((planes.two >> (4 * i)) & 15u) | (((planes.one >> (2 * i)) & 3u) << 4);
+                float2 fv = __half22float2(as_half2(fs.ft.f3_h2[idx]));
+                f3 = fmaf(fv.x, x2[i].x, fmaf(fv.y, x2[i].y, f3));
+            }
+            low += f3;
+            return;
+        }
+        if (fb & 4u) {
+            float f4 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 va = __half22float2(as_half2(fs.ft.f4_h2[(planes.lo >> (8 * i)) & 255u]));
+                float2 vb = __half22float2(as_half2(fs.ft.f4_h2[(planes.hi >> (8 * i)) & 255u]));
+                f4 = fmaf(va.x, x2[i].x, fmaf(va.y, x2[i].y, f4));
+                f4 = fmaf(vb.x, x2[i + 4].x, fmaf(vb.y, x2[i + 4].y, f4));
+            }
+            low += f4;
+        }
+        if (fb & 2u) {
+            float f2 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float2 fv = __half22float2(as_half2(fs.ft.f2_h2[(planes.two >> (4 * i)) & 15u]));
+                f2 = fmaf(fv.x, x2[i].x, fmaf(fv.y, x2[i].y, f2));
+            }
+            if (fb >= 4u) high += f2;
+            else low += f2;
+        }
+        if (fb & 1u) {
+            float f1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float2 fv = __half22float2(as_half2(fs.ft.f1_h2[(planes.one >> (2 * i)) & 3u]));
+                f1 = fmaf(fv.x, x2[i].x, fmaf(fv.y, x2[i].y, f1));
+            }
+            if (fb == 1u) low += f1;
+            else high += f1;
+        }
     }
 }
 
@@ -533,6 +1046,139 @@ static __device__ __forceinline__ void load_states_halfwarp(
     }
 }
 
+template<int H2_WARPS, bool UseSm>
+struct TileSmStorage {
+    __device__ __forceinline__ uint32_t *row(unsigned) { return nullptr; }
+};
+template<int H2_WARPS>
+struct TileSmStorage<H2_WARPS, true> {
+    uint32_t buf[H2_WARPS][128];
+    __device__ __forceinline__ uint32_t *row(unsigned warp) { return buf[warp]; }
+};
+
+// Single warp-coalesced sweep across two consecutive FullTile tiles via warp-private staging SMEM (or register-only shuffle).
+template<int NC_STATIC, int FB_STATIC>
+static __device__ __forceinline__ void load_tile_pair_coalesced(
+    const uint32_t *base, unsigned first, unsigned lane, unsigned r,
+    uint32_t *sm_warp, unsigned (&states)[8], Planes &planes) {
+    (void)sm_warp;
+    if constexpr (NC_STATIC == 32 && FB_STATIC == 0) {
+        planes = Planes{};
+        uint32_t curr = (base + size_t(first) * 16u)[lane];
+        uint32_t prev = __shfl_sync(full, curr, (lane & 16u) | ((r - 1u) & 15u));
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        }
+        return;
+    }
+    if constexpr (NC_STATIC == 32 && FB_STATIC == 4) {
+        const uint32_t *pair_w = base + size_t(first) * 48u + lane;
+        const uint32_t a = pair_w[0], b = pair_w[32], c = pair_w[64];
+        const uint32_t curr = (lane < 16u) ? a : b;
+        planes = Planes{};
+        planes.lo = __shfl_xor_sync(full, (lane < 16u) ? c : a, 16);
+        planes.hi = (lane < 16u) ? b : c;
+        const unsigned prev_lane = (lane & 16u) | ((r - 1u) & 15u);
+        const uint32_t prev = __shfl_sync(full, curr, prev_lane);
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        }
+        return;
+    }
+    constexpr unsigned N = unsigned(NC_STATIC >> 1);
+    constexpr unsigned TW = N + 8u * unsigned(FB_STATIC);
+    constexpr unsigned TW2 = TW * 2u;
+    static_assert(TW2 <= 128u, "Tile pair exceeds register 4-load capacity");
+    const uint32_t *pair_base = base + size_t(first) * TW;
+    const uint32_t v0 = (TW2 >= 32u || lane < TW2) ? pair_base[lane] : 0u;
+    uint32_t v1 = 0u, v2 = 0u, v3 = 0u;
+    if constexpr (TW2 > 32u) v1 = (TW2 >= 64u || (32u + lane) < TW2) ? pair_base[32u + lane] : 0u;
+    if constexpr (TW2 > 64u) v2 = (TW2 >= 96u || (64u + lane) < TW2) ? pair_base[64u + lane] : 0u;
+    if constexpr (TW2 > 96u) v3 = (TW2 >= 128u || (96u + lane) < TW2) ? pair_base[96u + lane] : 0u;
+
+    auto fetch = [&](unsigned idx) -> uint32_t {
+        if constexpr (TW2 <= 32u) {
+            return __shfl_sync(full, v0, idx & 31u);
+        } else if constexpr (TW2 <= 64u) {
+            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+            return (idx < 32u) ? r0 : r1;
+        } else if constexpr (TW2 <= 96u) {
+            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+            const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+            return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
+        } else {
+            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+            const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+            const uint32_t r3 = __shfl_sync(full, v3, idx & 31u);
+            if (idx < 64u) return (idx < 32u) ? r0 : r1;
+            return (idx < 96u) ? r2 : r3;
+        }
+    };
+
+    const unsigned tile_off = (lane >> 4) * TW;
+    planes = Planes{};
+    if constexpr (FB_STATIC != 0) {
+        unsigned f_off = tile_off + N;
+        if constexpr ((FB_STATIC & 4) != 0) {
+            planes.lo = fetch(f_off + r);
+            planes.hi = fetch(f_off + 16u + r);
+            f_off += 32u;
+        }
+        if constexpr ((FB_STATIC & 2) != 0) {
+            planes.two = fetch(f_off + r);
+            f_off += 16u;
+        }
+        if constexpr ((FB_STATIC & 1) != 0) {
+            const uint32_t ow = fetch(f_off + (r >> 1));
+            planes.one = (r & 1u) ? (ow >> 16) : (ow & 0xffffu);
+        }
+    }
+    if constexpr (NC_STATIC == 32) {
+        const uint32_t curr = fetch(tile_off + r);
+        const uint32_t prev = fetch(tile_off + ((r - 1u) & 15u));
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        }
+    } else {
+        const unsigned end0 = ((8u * r + 1u) * unsigned(NC_STATIC)) >> 3;
+        const unsigned wi_min = (end0 - 1u) >> 5;
+        const unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
+        const unsigned idx1 = wi_min;
+        const unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
+        const uint32_t w0 = fetch(tile_off + idx0);
+        const uint32_t w1 = fetch(tile_off + idx1);
+        const uint32_t w2 = fetch(tile_off + idx2);
+        if constexpr (NC_STATIC <= 36 || NC_STATIC == 40) {
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
+                const unsigned wi = (end_i - 1u) >> 5;
+                const bool step = (wi != wi_min);
+                const uint32_t curr = step ? w2 : w1;
+                const uint32_t prev = step ? w1 : w0;
+                states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+            }
+        } else {
+            const unsigned idx3 = (idx2 + 1u < N) ? (idx2 + 1u) : 0u;
+            const uint32_t w3 = fetch(tile_off + idx3);
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
+                const unsigned wi = (end_i - 1u) >> 5;
+                const unsigned d = wi - wi_min;
+                const uint32_t curr = (d == 0u) ? w1 : ((d == 1u) ? w2 : w3);
+                const uint32_t prev = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+                states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
+            }
+        }
+    }
+}
 
 // Decode and reconstruct a full 16-col weight tile (FP32) once to amortize LUT/bit-unpack overhead across multi-token fused GEMM.
 static __device__ __forceinline__ void decode_weight_tile_f32(
@@ -548,7 +1194,7 @@ static __device__ __forceinline__ void decode_weight_tile_f32(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             unsigned idx = ((planes.two >> (4 * i)) & 15u) | (((planes.one >> (2 * i)) & 3u) << 4);
-            float2 fv = __half22float2(as_half2(ft.f3_sm[idx]));
+            float2 fv = ft.f3_sm[idx];
             w2[i].x = fmaf(delta, fv.x, w2[i].x);
             w2[i].y = fmaf(delta, fv.y, w2[i].y);
         }
@@ -557,13 +1203,13 @@ static __device__ __forceinline__ void decode_weight_tile_f32(
     if (fb & 4u) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float2 fv = __half22float2(as_half2(ft.f4_sm[(planes.lo >> (8 * i)) & 255u]));
+            float2 fv = ft.f4_sm[(planes.lo >> (8 * i)) & 255u];
             w2[i].x = fmaf(delta, fv.x, w2[i].x);
             w2[i].y = fmaf(delta, fv.y, w2[i].y);
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float2 fv = __half22float2(as_half2(ft.f4_sm[(planes.hi >> (8 * i)) & 255u]));
+            float2 fv = ft.f4_sm[(planes.hi >> (8 * i)) & 255u];
             w2[i + 4].x = fmaf(delta, fv.x, w2[i + 4].x);
             w2[i + 4].y = fmaf(delta, fv.y, w2[i + 4].y);
         }
@@ -572,7 +1218,7 @@ static __device__ __forceinline__ void decode_weight_tile_f32(
         float sc = (fb >= 4u) ? (16.0f * delta) : delta;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            float2 fv = __half22float2(as_half2(ft.f2_sm[(planes.two >> (4 * i)) & 15u]));
+            float2 fv = ft.f2_sm[(planes.two >> (4 * i)) & 15u];
             w2[i].x = fmaf(sc, fv.x, w2[i].x);
             w2[i].y = fmaf(sc, fv.y, w2[i].y);
         }
@@ -581,13 +1227,11 @@ static __device__ __forceinline__ void decode_weight_tile_f32(
         float sc = (fb == 1u) ? delta : ((fb >= 4u) ? (16.0f * delta) : (4.0f * delta));
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            uint2 q = ft.f1_sm4[(planes.one >> (4 * i)) & 15u];
-            float2 v0 = __half22float2(as_half2(q.x));
-            float2 v1 = __half22float2(as_half2(q.y));
-            w2[2 * i].x = fmaf(sc, v0.x, w2[2 * i].x);
-            w2[2 * i].y = fmaf(sc, v0.y, w2[2 * i].y);
-            w2[2 * i + 1].x = fmaf(sc, v1.x, w2[2 * i + 1].x);
-            w2[2 * i + 1].y = fmaf(sc, v1.y, w2[2 * i + 1].y);
+            float4 q = ft.f1_sm4[(planes.one >> (4 * i)) & 15u];
+            w2[2 * i].x = fmaf(sc, q.x, w2[2 * i].x);
+            w2[2 * i].y = fmaf(sc, q.y, w2[2 * i].y);
+            w2[2 * i + 1].x = fmaf(sc, q.z, w2[2 * i + 1].x);
+            w2[2 * i + 1].y = fmaf(sc, q.w, w2[2 * i + 1].y);
         }
     }
 }
@@ -613,6 +1257,25 @@ static __device__ __forceinline__ void mma_m16n8k16_f16_f32(
 #endif
 }
 
+static __device__ __forceinline__ void mma_m16n8k16_f16_f16(
+    uint32_t &d0, uint32_t &d1,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, "
+        "{%2, %3, %4, %5}, "
+        "{%6, %7}, "
+        "{%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    __trap();
+#endif
+}
+
 template<int FB_STATIC>
 static __device__ __forceinline__ uint32_t decode_mma_a_pair_h2(
     const uint32_t *lut_sm, unsigned s, FineWarpWords fw, unsigned fb,
@@ -631,6 +1294,66 @@ static __device__ __forceinline__ uint32_t decode_mma_a_pair_h2(
         unpack_fine_pair_warp_t<FB_STATIC>(fw, fb, r, i, ca, cb);
         return pack_pair(fmaf(fine_delta, float(ca) - half_range, v.x),
                          fmaf(fine_delta, float(cb) - half_range, v.y));
+    }
+}
+
+template<int FB_STATIC>
+static __device__ __forceinline__ uint32_t decode_mma_a_pair_h2_fast(
+    const uint32_t *lut_sm, unsigned s, FineRowWords fr, unsigned fb,
+    unsigned i, unsigned lut_shift, unsigned lut_mask,
+    __half2 delta_h2, __half2 bias_h2) {
+    uint32_t h = s * 0x61C88647u;
+    uint32_t raw = lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+    if constexpr (FB_STATIC == 0) {
+        return raw;
+    } else {
+        if (fb == 0u) return raw;
+        unsigned ca = 0u, cb = 0u;
+        unpack_fine_pair_from_row_t<FB_STATIC, true>(fr, fb, i, ca, cb);
+        __half2 c_h2 = __halves2half2(__int2half_rn(int(ca)), __int2half_rn(int(cb)));
+        __half2 out = __hfma2(c_h2, delta_h2, __hadd2(as_half2(raw), bias_h2));
+        return *reinterpret_cast<const uint32_t *>(&out);
+    }
+}
+
+template<int FB_STATIC>
+static __device__ __forceinline__ uint32_t decode_mma_a_pair_h2_lut(
+    const uint32_t *lut_sm, const FineStorageH2<FB_STATIC> &fs_h2,
+    unsigned s, FineRowWords fr, unsigned fb, unsigned i,
+    unsigned lut_shift, unsigned lut_mask,
+    __half2 delta_h2, __half2 bias_h2) {
+    if constexpr (FB_STATIC == 0) {
+        uint32_t h = s * 0x61C88647u;
+        return lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+    } else if constexpr (FB_STATIC == 1) {
+        uint32_t h = s * 0x61C88647u;
+        uint32_t raw = lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        uint32_t fine = fs_h2.ft.f1_h2[(fr.one >> (2u * i)) & 3u];
+        __half2 out = __hadd2(as_half2(raw), as_half2(fine));
+        return *reinterpret_cast<const uint32_t *>(&out);
+    } else if constexpr (FB_STATIC == 2) {
+        uint32_t h = s * 0x61C88647u;
+        uint32_t raw = lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        uint32_t fine = fs_h2.ft.f2_h2[(fr.two >> (4u * i)) & 15u];
+        __half2 out = __hadd2(as_half2(raw), as_half2(fine));
+        return *reinterpret_cast<const uint32_t *>(&out);
+    } else if constexpr (FB_STATIC == 3) {
+        uint32_t h = s * 0x61C88647u;
+        uint32_t raw = lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        unsigned idx = ((fr.two >> (4u * i)) & 15u) | (((fr.one >> (2u * i)) & 3u) << 4);
+        uint32_t fine = fs_h2.ft.f3_h2[idx];
+        __half2 out = __hadd2(as_half2(raw), as_half2(fine));
+        return *reinterpret_cast<const uint32_t *>(&out);
+    } else if constexpr (FB_STATIC == 4) {
+        uint32_t h = s * 0x61C88647u;
+        uint32_t raw = lut_sm[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+        uint32_t word = (i < 4u) ? fr.lh_lo : fr.lh_hi;
+        uint32_t fine = fs_h2.ft.f4_h2[(word >> (8u * (i & 3u))) & 255u];
+        __half2 out = __hadd2(as_half2(raw), as_half2(fine));
+        return *reinterpret_cast<const uint32_t *>(&out);
+    } else {
+        return decode_mma_a_pair_h2_fast<FB_STATIC>(
+            lut_sm, s, fr, fb, i, lut_shift, lut_mask, delta_h2, bias_h2);
     }
 }
 
@@ -703,6 +1426,260 @@ static __device__ __forceinline__ uint16_t decode_mma_i8_pair_u16(
         a = max(-127, min(127, a));
         b = max(-127, min(127, b));
         return pack_i8x2(a, b);
+    }
+}
+
+template<int FB_STATIC>
+static __device__ __forceinline__ uint16_t decode_mma_i8_pair_fast_u16(
+    const uint16_t *lut_signed_sm, unsigned s, FineRowWords fr, unsigned fb,
+    unsigned i, unsigned lut_shift, unsigned lut_mask,
+    int fine_base, int fine_step) {
+    uint32_t h = s * 0x61C88647u;
+    unsigned idx = (h >> lut_shift) & lut_mask;
+    unsigned sg = ((h >> 15) & 1u) | ((h >> 30) & 2u);
+    uint16_t p = lut_signed_sm[(idx << 2) | sg];
+    if constexpr (FB_STATIC == 0) {
+        return p;
+    } else {
+        if (fb == 0u) return p;
+        unsigned ca = 0u, cb = 0u;
+        unpack_fine_pair_from_row_t<FB_STATIC, false>(fr, fb, i, ca, cb);
+        // W8A8 eligibility guarantees (coarse + fine) stays within [-127, 127], so byte-wise
+        // two's complement addition is exact without sign-extension or clamping.
+        uint32_t da = uint32_t(fine_base + int(ca) * fine_step);
+        uint32_t db = uint32_t(fine_base + int(cb) * fine_step);
+        uint32_t lo = (uint32_t(p) + da) & 0xFFu;
+        uint32_t hi = ((uint32_t(p) & 0xFF00u) + (db << 8)) & 0xFF00u;
+        return uint16_t(lo | hi);
+    }
+}
+
+// Element-wise packed int8 addition without cross-byte carry (valid when every sum stays in [-127, 127]).
+static __device__ __forceinline__ uint32_t add_i8x4_nowrap(uint32_t a, uint32_t b) {
+    return ((a & 0x7F7F7F7Fu) + (b & 0x7F7F7F7Fu)) ^ ((a ^ b) & 0x80808080u);
+}
+
+template<int FB> struct FineI8Storage { uint16_t unused; };
+template<> struct FineI8Storage<1> { uint16_t f1[4]; };
+template<> struct FineI8Storage<2> { uint16_t f2[16]; };
+template<> struct FineI8Storage<-1> { uint16_t f1[4]; uint16_t f2[16]; };
+
+template<int FB>
+static __device__ __forceinline__ void init_fine_i8_lut(
+    FineI8Storage<FB> &fi, unsigned fb, int fine_base, int fine_step) {
+    if constexpr (FB == 1 || FB < 0) {
+        if (fb == 1u) {
+            for (unsigned i = threadIdx.x; i < 4u; i += blockDim.x) {
+                fi.f1[i] = pack_i8x2(fine_base + int(i & 1u) * fine_step,
+                                     fine_base + int(i >> 1) * fine_step);
+            }
+        }
+    }
+    if constexpr (FB == 2 || FB < 0) {
+        if (fb == 2u) {
+            for (unsigned i = threadIdx.x; i < 16u; i += blockDim.x) {
+                fi.f2[i] = pack_i8x2(fine_base + int(i & 3u) * fine_step,
+                                     fine_base + int(i >> 2) * fine_step);
+            }
+        }
+    }
+}
+
+template<int NC_STATIC, int FB_STATIC>
+static __device__ __forceinline__ void decode_w8_tile_pairs_fast(
+    const uint32_t *words, const uint16_t *lut_signed, const FineI8Storage<FB_STATIC> &fi,
+    unsigned fb, unsigned lut_shift, unsigned lut_mask, int fine_base, int fine_step,
+    unsigned lane, unsigned gid, unsigned t, uint32_t &out0, uint32_t &out1) {
+    uint32_t w_lane = 0u;
+    FineRowWords fr0{}, fr1{};
+    constexpr unsigned N_C = (NC_STATIC > 0) ? unsigned(NC_STATIC >> 1) : 0u;
+    constexpr unsigned TW = (NC_STATIC > 0 && FB_STATIC >= 0) ? (N_C + 8u * unsigned(FB_STATIC)) : 0u;
+    if constexpr (NC_STATIC > 0 && FB_STATIC == 1 && TW <= 32u) {
+        uint32_t v0 = (lane < TW) ? words[lane] : 0u;
+        w_lane = v0;
+        uint32_t f0_w = __shfl_sync(full, v0, N_C + (gid >> 1));
+        uint32_t f1_w = __shfl_sync(full, v0, N_C + ((gid + 8u) >> 1));
+        const unsigned sh = (gid & 1u) * 16u;
+        fr0.one = (f0_w >> sh) & 0xffffu;
+        fr1.one = (f1_w >> sh) & 0xffffu;
+    } else if constexpr (NC_STATIC > 0 && FB_STATIC == 2 && TW <= 32u) {
+        uint32_t v0 = words[lane];
+        w_lane = v0;
+        fr0.two = __shfl_sync(full, v0, N_C + gid);
+        fr1.two = __shfl_sync(full, v0, N_C + 8u + gid);
+    } else if constexpr (NC_STATIC > 0 && FB_STATIC == 2 && TW > 32u && TW <= 48u) {
+        uint32_t v0 = words[lane];
+        uint32_t v1 = (lane < (TW - 32u)) ? words[32u + lane] : 0u;
+        w_lane = v0;
+        fr0.two = __shfl_sync(full, v0, N_C + gid);
+        const unsigned idx1 = N_C + 8u + gid;
+        uint32_t a1 = __shfl_sync(full, v0, idx1 & 31u);
+        uint32_t b1 = __shfl_sync(full, v1, idx1 & 31u);
+        fr1.two = (idx1 < 32u) ? a1 : b1;
+    } else {
+        w_lane = load_coarse_word_warp_t<NC_STATIC>(words, 0u, lane);
+        if constexpr (FB_STATIC != 0) {
+            FineWarpWords fw = load_fine_warp_t<FB_STATIC>(words + unsigned(NC_STATIC >> 1), fb, lane);
+            fr0 = load_fine_row_warp_t<FB_STATIC, false>(fw, fb, gid, t >= 2u);
+            fr1 = load_fine_row_warp_t<FB_STATIC, false>(fw, fb, gid + 8u, t >= 2u);
+        }
+    }
+    unsigned s0_lo = 0u, s0_hi = 0u, s1_lo = 0u, s1_hi = 0u;
+    extract_state_pair_warp_t<NC_STATIC>(w_lane, 0u, 0u, 8u * gid + 2u * t, s0_lo, s0_hi);
+    extract_state_pair_warp_t<NC_STATIC>(w_lane, 0u, 0u, 8u * (gid + 8u) + 2u * t, s1_lo, s1_hi);
+    if constexpr (FB_STATIC == 1 || FB_STATIC == 2) {
+        auto lookup_c = [&](unsigned s) -> uint32_t {
+            uint32_t h = s * 0x61C88647u;
+            unsigned idx = (h >> lut_shift) & lut_mask;
+            unsigned sg = ((h >> 15) & 1u) | ((h >> 30) & 2u);
+            return uint32_t(lut_signed[(idx << 2) | sg]);
+        };
+        uint32_t c0 = lookup_c(s0_lo) | (lookup_c(s0_hi) << 16);
+        uint32_t c1 = lookup_c(s1_lo) | (lookup_c(s1_hi) << 16);
+        if constexpr (FB_STATIC == 1) {
+            uint32_t f0 = uint32_t(fi.f1[(fr0.one >> (4u * t)) & 3u]) |
+                          (uint32_t(fi.f1[(fr0.one >> (4u * t + 2u)) & 3u]) << 16);
+            uint32_t f1 = uint32_t(fi.f1[(fr1.one >> (4u * t)) & 3u]) |
+                          (uint32_t(fi.f1[(fr1.one >> (4u * t + 2u)) & 3u]) << 16);
+            out0 = add_i8x4_nowrap(c0, f0);
+            out1 = add_i8x4_nowrap(c1, f1);
+        } else {
+            uint32_t f0 = uint32_t(fi.f2[(fr0.two >> (8u * t)) & 15u]) |
+                          (uint32_t(fi.f2[(fr0.two >> (8u * t + 4u)) & 15u]) << 16);
+            uint32_t f1 = uint32_t(fi.f2[(fr1.two >> (8u * t)) & 15u]) |
+                          (uint32_t(fi.f2[(fr1.two >> (8u * t + 4u)) & 15u]) << 16);
+            out0 = add_i8x4_nowrap(c0, f0);
+            out1 = add_i8x4_nowrap(c1, f1);
+        }
+    } else {
+        uint16_t p0_lo = decode_mma_i8_pair_fast_u16<FB_STATIC>(lut_signed, s0_lo, fr0, fb, 2u * t,      lut_shift, lut_mask, fine_base, fine_step);
+        uint16_t p0_hi = decode_mma_i8_pair_fast_u16<FB_STATIC>(lut_signed, s0_hi, fr0, fb, 2u * t + 1u, lut_shift, lut_mask, fine_base, fine_step);
+        uint16_t p1_lo = decode_mma_i8_pair_fast_u16<FB_STATIC>(lut_signed, s1_lo, fr1, fb, 2u * t,      lut_shift, lut_mask, fine_base, fine_step);
+        uint16_t p1_hi = decode_mma_i8_pair_fast_u16<FB_STATIC>(lut_signed, s1_hi, fr1, fb, 2u * t + 1u, lut_shift, lut_mask, fine_base, fine_step);
+        out0 = uint32_t(p0_lo) | (uint32_t(p0_hi) << 16);
+        out1 = uint32_t(p1_lo) | (uint32_t(p1_hi) << 16);
+    }
+}
+
+// Single 128B warp coalesced load covering two consecutive tiles (tc2, tc2+1) for NC=32, FB=0.
+static __device__ __forceinline__ void decode_w8_tile_pair_2x_nc32_fb0(
+    const uint32_t *words0, const uint16_t *lut_signed,
+    unsigned lut_shift, unsigned lut_mask,
+    unsigned lane, unsigned gid, unsigned t,
+    uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
+    const uint32_t w_both = words0[lane];
+    auto lookup_p = [&](unsigned s) -> uint32_t {
+        uint32_t h = s * 0x61C88647u;
+        unsigned idx = (h >> lut_shift) & lut_mask;
+        unsigned sg = ((h >> 15) & 1u) | ((h >> 30) & 2u);
+        return uint32_t(lut_signed[(idx << 2) | sg]);
+    };
+    const unsigned sh_lo = 28u - 8u * t;
+    const unsigned sh_hi = 24u - 8u * t;
+    const unsigned r_prev0 = (gid - 1u) & 15u;
+    const uint32_t c0a = __shfl_sync(full, w_both, gid);
+    const uint32_t p0a = __shfl_sync(full, w_both, r_prev0);
+    const uint32_t c0b = __shfl_sync(full, w_both, gid + 8u);
+    const uint32_t p0b = __shfl_sync(full, w_both, gid + 7u);
+    a0 = lookup_p(__funnelshift_r(c0a, p0a, sh_lo) & 0xffffu) |
+         (lookup_p(__funnelshift_r(c0a, p0a, sh_hi) & 0xffffu) << 16);
+    a1 = lookup_p(__funnelshift_r(c0b, p0b, sh_lo) & 0xffffu) |
+         (lookup_p(__funnelshift_r(c0b, p0b, sh_hi) & 0xffffu) << 16);
+
+    const uint32_t c1a = __shfl_sync(full, w_both, 16u + gid);
+    const uint32_t p1a = __shfl_sync(full, w_both, 16u + r_prev0);
+    const uint32_t c1b = __shfl_sync(full, w_both, 24u + gid);
+    const uint32_t p1b = __shfl_sync(full, w_both, 23u + gid);
+    a2 = lookup_p(__funnelshift_r(c1a, p1a, sh_lo) & 0xffffu) |
+         (lookup_p(__funnelshift_r(c1a, p1a, sh_hi) & 0xffffu) << 16);
+    a3 = lookup_p(__funnelshift_r(c1b, p1b, sh_lo) & 0xffffu) |
+         (lookup_p(__funnelshift_r(c1b, p1b, sh_hi) & 0xffffu) << 16);
+}
+
+// Single coalesced warp sweep covering two consecutive tiles (tc2, tc2+1) for any static (NC, FB).
+template<int NC_STATIC, int FB_STATIC>
+static __device__ __forceinline__ void decode_w8_tile_pair_2x(
+    const uint32_t *words0, const uint16_t *lut_signed, const FineI8Storage<FB_STATIC> &fi,
+    unsigned fb, unsigned lut_shift, unsigned lut_mask, int fine_base, int fine_step,
+    unsigned lane, unsigned gid, unsigned t,
+    uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
+    if constexpr (NC_STATIC == 32 && FB_STATIC == 0) {
+        (void)fi; (void)fb; (void)fine_base; (void)fine_step;
+        decode_w8_tile_pair_2x_nc32_fb0(words0, lut_signed, lut_shift, lut_mask, lane, gid, t, a0, a1, a2, a3);
+        return;
+    } else if constexpr (NC_STATIC > 0 && FB_STATIC >= 0 && FB_STATIC <= 2) {
+        constexpr unsigned N_C = unsigned(NC_STATIC >> 1);
+        constexpr unsigned TW = N_C + 8u * unsigned(FB_STATIC);
+        constexpr unsigned TW2 = TW * 2u;
+        static_assert(TW2 <= 96u, "Tile pair exceeds register 3-load capacity");
+        const uint32_t v0 = (TW2 >= 32u || lane < TW2) ? words0[lane] : 0u;
+        uint32_t v1 = 0u, v2 = 0u;
+        if constexpr (TW2 > 32u) {
+            v1 = (TW2 >= 64u || (32u + lane) < TW2) ? words0[32u + lane] : 0u;
+        }
+        if constexpr (TW2 > 64u) {
+            v2 = ((64u + lane) < TW2) ? words0[64u + lane] : 0u;
+        }
+        auto fetch_2x = [&](unsigned idx) -> uint32_t {
+            if constexpr (TW2 <= 32u) {
+                return __shfl_sync(full, v0, idx & 31u);
+            } else if constexpr (TW2 <= 64u) {
+                const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+                const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+                return (idx < 32u) ? r0 : r1;
+            } else {
+                const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+                const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+                const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+                return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
+            }
+        };
+        auto lookup_c = [&](unsigned s) -> uint32_t {
+            uint32_t h = s * 0x61C88647u;
+            unsigned idx = (h >> lut_shift) & lut_mask;
+            unsigned sg = ((h >> 15) & 1u) | ((h >> 30) & 2u);
+            return uint32_t(lut_signed[(idx << 2) | sg]);
+        };
+        auto finish_tile = [&](uint32_t w_lane, unsigned f_base, uint32_t &out0, uint32_t &out1) {
+            unsigned s0_lo = 0u, s0_hi = 0u, s1_lo = 0u, s1_hi = 0u;
+            extract_state_pair_warp_t<NC_STATIC>(w_lane, 0u, 0u, 8u * gid + 2u * t, s0_lo, s0_hi);
+            extract_state_pair_warp_t<NC_STATIC>(w_lane, 0u, 0u, 8u * (gid + 8u) + 2u * t, s1_lo, s1_hi);
+            const uint32_t c0 = lookup_c(s0_lo) | (lookup_c(s0_hi) << 16);
+            const uint32_t c1 = lookup_c(s1_lo) | (lookup_c(s1_hi) << 16);
+            if constexpr (FB_STATIC == 0) {
+                (void)f_base;
+                out0 = c0;
+                out1 = c1;
+            } else if constexpr (FB_STATIC == 1) {
+                const uint32_t fw0 = fetch_2x(f_base + (gid >> 1));
+                const uint32_t fw1 = fetch_2x(f_base + ((gid + 8u) >> 1));
+                const unsigned sh = (gid & 1u) * 16u;
+                const unsigned fr0_one = (fw0 >> sh) & 0xffffu;
+                const unsigned fr1_one = (fw1 >> sh) & 0xffffu;
+                const uint32_t f0 = uint32_t(fi.f1[(fr0_one >> (4u * t)) & 3u]) |
+                                    (uint32_t(fi.f1[(fr0_one >> (4u * t + 2u)) & 3u]) << 16);
+                const uint32_t f1 = uint32_t(fi.f1[(fr1_one >> (4u * t)) & 3u]) |
+                                    (uint32_t(fi.f1[(fr1_one >> (4u * t + 2u)) & 3u]) << 16);
+                out0 = add_i8x4_nowrap(c0, f0);
+                out1 = add_i8x4_nowrap(c1, f1);
+            } else {
+                const uint32_t fr0_two = fetch_2x(f_base + gid);
+                const uint32_t fr1_two = fetch_2x(f_base + 8u + gid);
+                const uint32_t f0 = uint32_t(fi.f2[(fr0_two >> (8u * t)) & 15u]) |
+                                    (uint32_t(fi.f2[(fr0_two >> (8u * t + 4u)) & 15u]) << 16);
+                const uint32_t f1 = uint32_t(fi.f2[(fr1_two >> (8u * t)) & 15u]) |
+                                    (uint32_t(fi.f2[(fr1_two >> (8u * t + 4u)) & 15u]) << 16);
+                out0 = add_i8x4_nowrap(c0, f0);
+                out1 = add_i8x4_nowrap(c1, f1);
+            }
+        };
+        finish_tile(v0, N_C, a0, a1);
+        const uint32_t w_lane1 = fetch_2x(min(TW + lane, TW2 - 1u));
+        finish_tile(w_lane1, TW + N_C, a2, a3);
+    } else {
+        constexpr unsigned TW = unsigned((NC_STATIC / 2) + 8 * FB_STATIC);
+        decode_w8_tile_pairs_fast<NC_STATIC, FB_STATIC>(words0, lut_signed, fi, fb, lut_shift, lut_mask, fine_base, fine_step, lane, gid, t, a0, a1);
+        decode_w8_tile_pairs_fast<NC_STATIC, FB_STATIC>(words0 + TW, lut_signed, fi, fb, lut_shift, lut_mask, fine_base, fine_step, lane, gid, t, a2, a3);
     }
 }
 
@@ -783,7 +1760,7 @@ static __device__ __forceinline__ void fp16_row_scale_from_amax(
         return;
     }
     int e = 0;
-    (void)frexpf(amax / 4096.0f, &e);
+    (void)frexpf(amax / fminf(safe_limit, 4096.0f), &e);
     if (e < 1) e = 1;
     if (e > 126) e = 126;
     scale_out = ldexpf(1.0f, e);
@@ -842,15 +1819,41 @@ static inline bool align256_size(size_t n, size_t *out) {
     return true;
 }
 
+static __device__ __forceinline__ int32_t resolve_moe_slot(
+    int32_t raw_id, const int32_t *d_expert_to_slot, uint32_t n_logical_experts,
+    uint32_t max_slots, const uint8_t *d_slot_valid) {
+    if (raw_id < 0) return -1;
+    int32_t s = raw_id;
+    if (d_expert_to_slot) {
+        if (uint32_t(raw_id) >= n_logical_experts) return -1;
+        s = d_expert_to_slot[raw_id];
+        if (s < 0) return -1;
+    }
+    if (uint32_t(s) >= max_slots || !d_slot_valid[s]) return -1;
+    return s;
+}
+
+#define FTQ_RATE14_CASES(M) \
+    M(32, 0); M(32, 1); M(32, 2); M(32, 3); M(32, 4); M(32, 5); M(32, 6); \
+    M(40, 0); M(40, 1); M(40, 2); M(40, 3); M(40, 4); M(40, 5); M(44, 0)
+#define FTQ_RATE6_EXTRA_CASES(M) M(24, 0); M(28, 0); M(36, 0); M(36, 2); M(38, 1); M(42, 0)
+#define FTQ_RATE20_CASES(M) FTQ_RATE14_CASES(M); FTQ_RATE6_EXTRA_CASES(M)
+
 } // namespace ftq_cuda_internal
 
 
 struct ftq_cuda_ctx {
+    static constexpr unsigned splitk_ring_slots = 4u;
+    static constexpr unsigned splitk_max_tr = 256u;
+    static constexpr unsigned splitk_max_k = 8u;
     int device;
     unsigned sm_count;
     bool mempool_supported = false;
     cudaDeviceProp prop;
     cudaMemPool_t scratch_pool = nullptr;
+    ftq_cuda_internal::Buffer<float> splitk_partials;
+    ftq_cuda_internal::Buffer<uint32_t> splitk_counters;
+    std::atomic<uint32_t> splitk_ring{0u};
     std::mutex lut_cache_mtx;
     std::vector<std::unique_ptr<ftq_cuda_internal::BuiltinLutCacheEntry>> builtin_luts;
 };
@@ -899,6 +1902,12 @@ struct ftq_cuda_moe_table {
     bool any_fp16_mma_safe = false;
     bool all_w8a8_eligible = false;
     bool any_w8a8_eligible = false;
+    bool uniform_fixed = false;
+    bool uniform_all_rot_in = false;
+    uint8_t uniform_nc = 0u;
+    uint8_t uniform_fb = 0u;
+    uint8_t uniform_lut_bits = 0u;
+    const uint32_t *uniform_lut_h2 = nullptr;
 
     ftq_cuda_internal::Buffer<ftq_cuda_internal::Weights> d_experts;
     ftq_cuda_internal::Buffer<unsigned> d_expert_pr;
@@ -995,6 +2004,9 @@ ftq_status launch_fwht_f32_to_f32_post_batch(const float *out_f32, float *y_f32,
 ftq_status launch_fwht_f64_to_f32_post_batch(const double *out_f64, float *y_f32, ptrdiff_t ld_y,
                                              unsigned valid_rows, uint32_t batch, size_t blocks_per_row,
                                              const uint8_t *signs, cudaStream_t stream);
+ftq_status launch_prep_f32_to_f16_rows(const float *x_f32, ptrdiff_t ld_x, unsigned valid_cols,
+                                       uint32_t batch, float safe_limit, uint16_t *x_f16,
+                                       float *scales, cudaStream_t stream);
 
 // Cross-TU internal kernel launchers implemented in ftq_cuda_gemm.cu
 ftq_status launch_gemm_w8a8_strided(
@@ -1015,11 +2027,57 @@ ftq_status launch_gemm_f32_simt_strided(
     const float *x_scales, size_t x_scale_stride_elems,
     bool acc_f64, bool y_is_f64, cudaStream_t stream);
 
-// Cross-TU internal kernel launcher implemented in ftq_cuda_decode.cu
+// Cross-TU internal kernel launchers implemented in ftq_cuda_decode.cu
 ftq_status launch_precompute_i8_row_params(
     Weights w, unsigned total_tr, unsigned tpr_valid, unsigned rows, unsigned cols,
     float *out_scales, float *out_inv, bool fused, uint8_t i8_grid_mode,
     const uint8_t *tile_row_i8_grid_eligible);
+ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
+                       float *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count = 0u);
+ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
+                       uint16_t *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count = 0u);
+ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
+                       float *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count = 0u);
+ftq_status launch_gemm_f16_bm2_strided(
+    Weights v, unsigned pr, uint32_t batch,
+    const uint16_t *x, ptrdiff_t ld_x, unsigned nx,
+    void *y, ptrdiff_t ld_y, unsigned ny, int y_kind, cudaStream_t stream,
+    const float *x_scales, size_t x_scale_stride_elems, bool ieee_f64_epilogue);
+
+// Cross-TU internal kernel launchers implemented in ftq_cuda_moe_table.cu
+void launch_moe_gemv_f32(
+    const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    bool skip_missing, cudaStream_t stream);
+void launch_moe_gemv_h2(
+    const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    bool skip_missing, unsigned sm_count, cudaStream_t stream);
+void launch_moe_fwht_pre_pairs_f32(
+    const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
+    uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, float *d_x_rot,
+    cudaStream_t stream);
+void launch_moe_fwht_post_pairs_f32(
+    const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
+    uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot, const float *d_y_rot,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    bool skip_missing, cudaStream_t stream);
 
 } // namespace ftq_cuda_internal
 
