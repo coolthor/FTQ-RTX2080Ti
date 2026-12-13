@@ -1,0 +1,41 @@
+# FTQ vs GGUF Benchmarks
+
+Concise benchmark suite comparing FTQ against bpw-equivalent GGUF quantization formats across full core-layer forward-pass graphs for **Qwen4-35B-A3B (`qwen4`)** and **Inkling-2-Mini (`inkling2-mini`)** on `ggml-cuda`:
+- **Weight SQNR (`G-SQNR` / `F-SQNR` / `dSQNR`)**: parameter-weighted reconstruction SQNR across all physical projections of the model.
+- **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative L2 error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU.
+- **Full-Model Cold-VRAM Speed (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: full-model latency in milliseconds (`ms`), scaled by the exact active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
+
+## Build
+
+```bash
+cmake -S benchmarks -B benchmarks/build -DCMAKE_BUILD_TYPE=Release \
+  -DFTQ_BUILD_DIR=./build \
+  -DLLAMA_CPP_DIR=../llama.cpp \
+  -DLLAMA_BUILD_DIR=../llama.cpp/build-ftq
+
+cmake --build benchmarks/build -j 8
+```
+
+## Quick Standalone Run (CPU-encoded)
+
+```bash
+./benchmarks/build/bench_vs_gguf --gpu 0 --model all --prefill 128 --cold-mb 128 --iters 2
+```
+
+## Full GPU-EXACT Model Comparison
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
+  --model qwen4 --out-dir benchmarks/.cache/qwen4_exact --dist gaussian
+
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
+  --model inkling2-mini --out-dir benchmarks/.cache/inkling2_exact --dist gaussian
+
+# Decode (M=1) + Prefill (M=512)
+./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
+./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512
+
+# With FTQ W8A8 MMA enabled
+GGML_CUDA_FTQ_W8A8=1 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
+GGML_CUDA_FTQ_W8A8=1 ./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512
+```
