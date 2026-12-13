@@ -39,7 +39,12 @@ class TorchEncodeTests(unittest.TestCase):
         w_np = rng.standard_normal((64, 128)).astype(np.float32)
         w_f32 = torch.from_numpy(w_np).to(self.device)
 
-        # 1. FP32, FP16, BF16
+        # 1. FP32, FP16, BF16 (rotation off by default unless hadamard=True)
+        t_default = ftq.encode_torch(w_f32, bpw=4.0, device=self.device)
+        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_F_ROT_BOTH_128, 0)
+        self.assertIsNone(t_default.signs_in)
+        self.assertIsNone(t_default.signs_out)
+
         for dt in (torch.float32, torch.float16, torch.bfloat16):
             t = ftq.encode_torch(w_f32.to(dt), bpw=4.0, hadamard=True, device=self.device)
             blob = t.to_bytes()

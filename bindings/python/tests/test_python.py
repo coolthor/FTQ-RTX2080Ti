@@ -40,7 +40,7 @@ class BindingSafetyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.w = np.random.default_rng(17).standard_normal((17, 17), dtype=np.float32)
         cls.tensor = ftq.encode(cls.w, rate_q3=32, row_rates_q3=[8, 16] * 4,
-                                fit_custom_lut=True, quality=ftq.FTQ_QUALITY_FAST)
+                                hadamard=True, fit_custom_lut=True, quality=ftq.FTQ_QUALITY_FAST)
 
     def test_rate_validation(self):
         for kwargs in ({"bpw": 8193}, {"bpw": -8191}, {"bpw": 1.01},
@@ -70,7 +70,12 @@ class BindingSafetyTests(unittest.TestCase):
                            ("row_rates_q3", 65544), ("row_rates_q3", 8.5),
                            ("row_bpws", 8193)):
             with self.assertRaises(ValueError):
-                ftq.encode(self.w, **{key: [value] * 8})
+                ftq.encode(self.w, hadamard=True, **{key: [value] * 8})
+        t_default = ftq.encode(self.w, quality=ftq.FTQ_QUALITY_FAST)
+        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_F_ROT_BOTH_128, 0)
+        self.assertIsNone(t_default.signs_in)
+        self.assertIsNone(t_default.signs_out)
+        self.assertEqual(ftq.blob_size_for_format(17, 17), len(t_default.to_bytes()))
 
     def test_constructor_rejects_invalid_sections(self):
         sections = {k: getattr(self.tensor, k) for k in

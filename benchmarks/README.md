@@ -38,7 +38,7 @@ cmake --build benchmarks/build -j 4
 ./benchmarks/build/bench_vs_gguf --model all --prefill 128 --cold-mb 256 --iters 3 --threads 4
 ```
 
-## Full GPU-EXACT Model Comparison
+## Full GPU-EXACT Model Comparison (Unrotated Default; pass `--rot` to enable FWHT-128)
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \

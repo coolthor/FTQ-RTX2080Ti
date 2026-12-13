@@ -14,7 +14,7 @@ static void usage() {
     printf("ftq-cli v%s — Flexible Trellis Quantization CLI\n", ftq_version_string());
     printf("Usage:\n");
     printf("  ftq-cli info                         Show CPU ISA and full 57-rate 1.0..8.0 bpw table\n");
-    printf("  ftq-cli bench <rows> <cols> <bpw>    Encode/decode/GEMV quick benchmark on synthetic uniform weights\n");
+    printf("  ftq-cli bench <rows> <cols> <bpw> [--rot]   Encode/decode/GEMV quick benchmark on synthetic uniform weights\n");
 }
 
 int main(int argc, char **argv) {
@@ -40,6 +40,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Invalid bench arguments: rows/cols must be in [1..65536], bpw in [1.0..8.0]\n");
                 return 1;
             }
+            bool enable_rot = false;
+            for (int ai = 5; ai < argc; ++ai) {
+                if (std::strcmp(argv[ai], "--rot") == 0) enable_rot = true;
+            }
             uint32_t R = (uint32_t)r_in;
             uint32_t C = (uint32_t)c_in;
             uint16_t q3 = (uint16_t)std::llround(bpw * 8.0);
@@ -51,7 +55,7 @@ int main(int argc, char **argv) {
                 v = ((s >> 40) / 16777216.0f - 0.5f) * 2.0f;
             }
             auto t0 = std::chrono::steady_clock::now();
-            auto enc = ftq::encode_f32(W.data(), R, C, q3, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_BALANCED, &pool);
+            auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_F_ROT_BOTH_128 : 0u, FTQ_QUALITY_BALANCED, &pool);
             auto t1 = std::chrono::steady_clock::now();
             auto tv = enc.view();
             ftq::check(ftq_decode_f32(&tv, 0, 0, Wrec.data(), (ptrdiff_t)C * (ptrdiff_t)sizeof(float), 0, nullptr));

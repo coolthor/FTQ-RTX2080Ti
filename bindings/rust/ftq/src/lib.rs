@@ -99,8 +99,8 @@ impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
             rate_q3: 32, // 4.000 bpw
-            rot_in: true,
-            rot_out: true,
+            rot_in: false,
+            rot_out: false,
             lut_kind: FTQ_LUT_DEFAULT,
             scale_kind: sys::FTQ_SCALE_FP16,
             quality: sys::FTQ_QUALITY_EXACT,
@@ -580,7 +580,14 @@ mod tests {
     #[test]
     fn owned_blob_accepts_any_alignment_and_outlives_input() {
         let w = gen_normal(17 * 16, 123);
+        let default_opts = EncodeOptions::default();
+        assert!(!default_opts.rot_in && !default_opts.rot_out);
+        let t_default = OwnedTensor::encode_f32(&w, 17, 16, &default_opts, None).unwrap();
+        assert_eq!(t_default.fmt().flags & sys::FTQ_F_ROT_BOTH_128, 0);
+
         let opts = EncodeOptions {
+            rot_in: true,
+            rot_out: true,
             fit_custom_lut: true,
             lut_kind: sys::FTQ_LUT_FP16_512,
             quality: sys::FTQ_QUALITY_FAST,

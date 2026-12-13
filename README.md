@@ -77,7 +77,7 @@ cmake --build --preset windows-msvc-cuda -j 4
 std::vector<float> W(128 * 256), x(256), y(128);
 ftq::ThreadPool pool(4);
 auto encoded = ftq::encode_f32(W.data(), 128, 256, FTQ_BPW_4_000,
-                               FTQ_F_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool);
+                               0u, FTQ_QUALITY_EXACT, &pool); // add FTQ_F_ROT_BOTH_128 to opt into FWHT-128
 auto tv = encoded.view();
 ftq::check(ftq_gemv_f32(&tv, x.data(), y.data(), nullptr));
 ```
@@ -96,7 +96,7 @@ import ftq
 W = np.random.randn(128, 256).astype(np.float32)
 x = np.random.randn(256).astype(np.float32)
 pool = ftq.ThreadPool(4)
-t = ftq.encode(W, bpw=4.0, hadamard=True, pool=pool)
+t = ftq.encode(W, bpw=4.0, pool=pool)  # set hadamard=True to enable FWHT-128 rotation
 y = t.gemv(x)
 
 # Multi-writer (.ftq or HuggingFace Safetensors v1) + unified zero-copy reader:

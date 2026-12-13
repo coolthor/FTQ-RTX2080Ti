@@ -425,7 +425,7 @@ def encode_torch(
     bpw: Optional[float] = None,
     *,
     rate_q3: Optional[int] = None,
-    hadamard: bool = True,
+    hadamard: bool = False,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
     lut_kind: Optional[int] = None,

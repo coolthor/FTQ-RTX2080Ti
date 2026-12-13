@@ -113,7 +113,7 @@ struct OwnedTensor {
 
 inline OwnedTensor encode_f32(
     const float *w, uint32_t rows, uint32_t cols, uint16_t rate_q3,
-    uint32_t flags = FTQ_F_ROT_BOTH_128,
+    uint32_t flags = 0u,
     uint32_t quality = FTQ_QUALITY_EXACT,
     ThreadPool *pool = nullptr,
     const ftq_encode_opts *custom_opts = nullptr,

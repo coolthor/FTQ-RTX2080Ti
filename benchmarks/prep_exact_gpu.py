@@ -34,13 +34,14 @@ def main() -> None:
     ap.add_argument("--model", required=True, choices=tuple(MODEL_SHAPES.keys()), help="Target model preset")
     ap.add_argument("--out-dir", required=True, help="Output directory for meta.txt, w_<r>x<c>.f32, and ftq_r<q3>_<r>x<c>.ftq")
     ap.add_argument("--dist", choices=("gaussian", "outlier"), default="gaussian")
-    ap.add_argument("--no-rot", action="store_true", help="Disable dual FWHT-128 rotation")
+    ap.add_argument("--rot", action="store_true", help="Enable dual FWHT-128 rotation (disabled by default)")
+    ap.add_argument("--no-rot", action="store_false", dest="rot", help=argparse.SUPPRESS)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "meta.txt").write_text(f"model={args.model}\ndist={args.dist}\n", encoding="utf-8")
+    (out_dir / "meta.txt").write_text(f"model={args.model}\ndist={args.dist}\nrot={1 if args.rot else 0}\n", encoding="utf-8")
 
     t_all = time.perf_counter()
     shapes = MODEL_SHAPES[args.model]
@@ -64,7 +65,7 @@ def main() -> None:
             ten = ftq.encode_torch(
                 w_dev,
                 rate_q3=q3,
-                hadamard=not args.no_rot,
+                hadamard=args.rot,
                 lut_kind=ftq.FTQ_LUT_DEFAULT,
             )
             raw = ten.to_bytes()
