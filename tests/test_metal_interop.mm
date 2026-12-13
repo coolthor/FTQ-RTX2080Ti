@@ -437,6 +437,97 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     }
     std::printf("[INFO] 15b. Dense fused epilogue parity (single/dual/packed, 5 GLU ops, rotations, M=1/6/64) verified\n");
 
+    /* 15e. Split-K M=1 GEMV variants: K = 38 tiles (8-SG variant, tile pairs not a multiple of 8) and K = 65 tiles
+     * (16-SG variant, odd tile count) for dense single/dual/packed and MoE decode single/dual/packed. */
+    for (uint32_t kc : {600u, 1030u}) {
+        /* [0] up16, [1] gate16 (distinct rate/LUT), [2] packed32, [3] up19, [4] gate19, [5] packed38 */
+        const uint32_t sk_rows[6] = {16u, 16u, 32u, 19u, 19u, 38u};
+        EpTensors sk;
+        for (uint32_t i = 0; i < 6u; ++i) {
+            if (ep_make_dense(ctx, pool, sk_rows[i], kc, 0u, 60u + i, (uint16_t)(i == 1u ? 24u : 32u),
+                              (uint8_t)(i == 1u ? FTQ_LUT_INT8_512 : FTQ_LUT_DEFAULT), sk) != 0)
+                return 1;
+        }
+        for (const DenseCase &cs : cases) {
+            if (cs.alias == 2) continue; /* x/y overlap takes the general path */
+            if (run_dense(sk, cs, 1u, FTQ_GEMM_DEFAULT, kc, 0u) != 0) return 1;
+        }
+
+        /* MoE decode (T=1, top_k=2): 3-slot tables replicating one encoding; pairs route to slots 2 and 0. */
+        const uint32_t SK_TOPK = 2u, SK_NS = 3u;
+        std::vector<id<MTLBuffer>> skeep;
+        std::vector<ftq::OwnedTensor> s_up(SK_NS, sk.host[0]), s_gate(SK_NS, sk.host[1]), s_pk(SK_NS, sk.host[2]);
+        ftq_metal_moe_table *m_up = nullptr, *m_gate = nullptr, *m_pk = nullptr;
+        if (ep_make_moe_table(dev, ctx, s_up, 0u, skeep, &m_up) || ep_make_moe_table(dev, ctx, s_gate, 0u, skeep, &m_gate) ||
+            ep_make_moe_table(dev, ctx, s_pk, 0u, skeep, &m_pk))
+            return 1;
+        struct SkMoeCase {
+            const char *name;
+            uint32_t glu, ep_flags, bk;
+            ftq_metal_moe_table *a, *g;
+            int ha, hg;
+        };
+        const SkMoeCase skm[] = {
+            {"sk moe single+bcast", FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, m_up, nullptr, 0, -1},
+            {"sk moe dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, m_up, m_gate, 0, 1},
+            {"sk moe packed geglu", FTQ_GLU_GEGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, m_pk, nullptr, 2, -1},
+        };
+        const int32_t sk_ids[2] = {2, 0};
+        const uint32_t R = sk_rows[0];
+        std::vector<float> hx(kc), hb(R);
+        fill(hx, kc, 0.3f);
+        fill(hb, 3u, 0.2f);
+        id<MTLBuffer> bids = newbuf(sizeof(sk_ids)), bx = newbuf(hx.size() * 4u), bb = newbuf(hb.size() * 4u);
+        std::memcpy(bids.contents, sk_ids, sizeof(sk_ids));
+        std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+        std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+        for (const SkMoeCase &cs : skm) {
+            id<MTLBuffer> by = newbuf((size_t)SK_TOPK * R * 4u);
+            ftq_moe_gemm_desc d{};
+            d.struct_size = sizeof(d);
+            d.n_tokens = 1u;
+            d.top_k = SK_TOPK;
+            d.n_x_slots = 1u;
+            ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk, FTQ_BIAS_NONE);
+            id<MTLCommandBuffer> cmd = [q commandBuffer];
+            MCHECK(ftq_metal_encode_moe_gemm_f32_ex(ctx, cs.a, cs.g, (__bridge void *)cmd, &d, (__bridge void *)bids, 0u,
+                                                    nullptr, 0u, (__bridge void *)bx, 0u,
+                                                    cs.bk ? (__bridge void *)bb : nullptr, 0u, nullptr, 0u, &ep,
+                                                    (__bridge void *)by, 0u) == FTQ_OK,
+                   "sk moe encode");
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "sk moe cmd completed");
+            auto av = sk.host[cs.ha].view();
+            ftq_tensor gv{};
+            if (cs.hg >= 0) gv = sk.host[cs.hg].view();
+            std::vector<float> ref(R), uu(av.fmt.rows), gg(R, 0.0f);
+            MCHECK(ftq_gemm_f32_ex(&av, cs.hg >= 0 ? &gv : nullptr, 1u, hx.data(), (ptrdiff_t)kc * 4,
+                                   cs.bk ? hb.data() : nullptr, nullptr, &ep, ref.data(), (ptrdiff_t)R * 4, nullptr) == FTQ_OK,
+                   "sk moe cpu reference");
+            MCHECK(ftq_gemv_f32(&av, hx.data(), uu.data(), nullptr) == FTQ_OK, "sk moe cpu up");
+            if (cs.hg >= 0) MCHECK(ftq_gemv_f32(&gv, hx.data(), gg.data(), nullptr) == FTQ_OK, "sk moe cpu gate");
+            const bool packed = (cs.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+            const float *gy = (const float *)by.contents;
+            for (uint32_t k = 0; k < SK_TOPK; ++k) {
+                for (uint32_t r = 0; r < R; ++r) {
+                    float u = std::fabs(uu[(packed ? R : 0u) + r]);
+                    float g = packed ? std::fabs(uu[r]) : std::fabs(gg[r]);
+                    float v = gy[(size_t)k * R + r];
+                    if (!(std::isfinite(v) && std::fabs(v - ref[r]) <= 3e-4f * (1.0f + u + g + u * g))) {
+                        std::fprintf(stderr, "case %s K=%u k=%u r=%u gpu=%.7g ref=%.7g\n", cs.name, kc, k, r, v, ref[r]);
+                        MCHECK(false, "sk moe parity vs ftq_gemm_f32_ex");
+                    }
+                }
+            }
+        }
+        ftq_metal_moe_table_destroy(m_up);
+        ftq_metal_moe_table_destroy(m_gate);
+        ftq_metal_moe_table_destroy(m_pk);
+        for (ftq_metal_tensor *t : sk.dev) ftq_metal_tensor_destroy(t);
+    }
+    std::printf("[INFO] 15e. Split-K GEMV variants (K = 38 / 65 tiles, dense + MoE decode) verified\n");
+
     /* 15c. MoE parity: T={1,40} x {F32, ALLOW_FP16} x {zero, SKIP_MISSING} x single/dual/packed + bias kinds */
     {
         const uint32_t MR = 48u, MC = 72u, NS = 6u, NL = 8u, TOPK = 4u, GROT = 2u;
