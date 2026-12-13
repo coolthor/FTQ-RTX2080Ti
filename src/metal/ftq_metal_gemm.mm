@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+// Dense GEMV / GEMM entry points: synchronous M=1 GEMV (F32 / F16), async encoders for M=1 GEMV (F16 / F32) and
+// batched GEMM (batch8 / simdgroup MMA / Metal 4 tensor ops), and the synchronous GEMV benchmark.
+#include "ftq_metal_internal.hpp"
+
+using namespace ftq_metal_internal;
+
+namespace {
+bool rotate(ftq_metal_ctx *c, Command cmd, Buffer data, Buffer signs, size_t signsOffset, uint32_t length, uint32_t lines,
+            uint32_t step, uint32_t lineStride, bool preSign) {
+    Encoder e = [cmd computeCommandEncoder];
+    if (!e)
+        return false;
+    uint32_t blocks_per_line = length / 128u;
+    uint32_t flags = (preSign ? 1u : 0u) | (signs ? 2u : 0u);
+    uint32_t cfg[4] = {step, lineStride, flags, lines};
+    [e setComputePipelineState:c->fwht];
+    [e setBuffer:data offset:0 atIndex:0];
+    [e setBuffer:(signs ? signs : data) offset:(signs ? signsOffset : 0) atIndex:1];
+    [e setBytes:cfg length:sizeof(cfg) atIndex:2];
+    [e setBytes:&blocks_per_line length:sizeof(blocks_per_line) atIndex:3];
+    if (lines == 1u) {
+        dispatch(e, (blocks_per_line + 7u) / 8u, 1u, 256u);
+    } else {
+        dispatch(e, blocks_per_line, (lines + 7u) / 8u, 256u);
+    }
+    return true;
+}
+
+struct GemvWork {
+    Buffer input, x, y;
+    bool halfSafe;
+};
+
+bool prepare(ftq_metal_ctx *c, const ftq_metal_tensor *w, GemvWork &b, const float *input) {
+    b.x = allocate(c, size_t(w->pc) * 4);
+    b.y = allocate(c, size_t(w->pr) * 4);
+    b.input = w->inSigns ? allocate(c, b.x.length) : b.x;
+    if (!b.input || !b.x || !b.y)
+        return false;
+    auto *padded = static_cast<float *>(b.input.contents);
+    std::fill(padded + w->fmt.cols, padded + w->pc, 0.0f);
+    if (input)
+        memcpy(b.input.contents, input, size_t(w->fmt.cols) * 4);
+    else
+        std::fill_n(static_cast<float *>(b.input.contents), w->fmt.cols, 1.0f);
+    // Bound the eight local half FMAs, including possible FWHT amplification.
+    float peak = 0;
+    for (uint32_t i = 0; i < w->fmt.cols; ++i) peak = std::max(peak, std::fabs(padded[i]));
+    float limit = 65000.f / (8.f * std::max(7.5f, w->maxLut));
+    b.halfSafe = peak >= 0x1p-14f && peak <= limit / (w->inSigns ? 11.314f : 1.f);
+    return true;
+}
+
+bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWork &b, Buffer payload,
+          size_t offset, bool preciseOnly) {
+    if (w->inSigns) {
+        id<MTLBlitCommandEncoder> copy = [cmd blitCommandEncoder];
+        if (!copy)
+            return false;
+        [copy copyFromBuffer:b.input sourceOffset:0 toBuffer:b.x destinationOffset:0 size:b.x.length];
+        [copy endEncoding];
+        if (!rotate(c, cmd, b.x, w->inSigns, w->inSignsOffset, w->pc, 1, 1, 0, true))
+            return false;
+    }
+    Encoder e = [cmd computeCommandEncoder];
+    if (!e)
+        return false;
+    uint32_t cfg[2] = {w->pc / 16, w->pr};
+    const bool use_opt = (preciseOnly || !b.halfSafe);
+    id<MTLComputePipelineState> pso = use_opt ? w->gemv_f32_opt : w->gemv_f32_default;
+    const unsigned gemv_threads = use_opt ? 128u : 512u;
+    const uint32_t gemv_groups = w->pr / 16u;
+    [e setComputePipelineState:pso];
+    [e setBuffer:payload offset:offset atIndex:0];
+    [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+    [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+    [e setBuffer:w->scales offset:0 atIndex:3];
+    [e setBuffer:b.x offset:0 atIndex:4];
+    [e setBuffer:b.y offset:0 atIndex:5];
+    [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+    if (!use_opt) [e setBuffer:w->lut32 offset:0 atIndex:7];
+    dispatch(e, gemv_groups, 1, gemv_threads);
+    return !w->outSigns || rotate(c, cmd, b.y, w->outSigns, w->outSignsOffset, w->pr, 1, 1, 0, false);
+}
+} // namespace
+
+ftq_status ftq_metal_gemv_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, const float *x, float *y) {
+    if (!c || !w || w->owner != c || !x || !y)
+        return FTQ_E_INVALID_ARG;
+    @autoreleasepool {
+        GemvWork b{};
+        if (!prepare(c, w, b, x))
+            return FTQ_E_OUT_OF_MEMORY;
+        Command cmd = [c->queue commandBuffer];
+        /* Always use true FP32 accumulation on the FP32 API to avoid half4 cancellation loss. */
+        if (!gemv(c, cmd, w, b, w->payload, w->payload_offset_bytes, true))
+            return FTQ_E_BACKEND;
+        ftq_status st = finish(cmd);
+        if (st == FTQ_OK)
+            memcpy(y, b.y.contents, size_t(w->fmt.rows) * 4);
+        return st;
+    }
+}
+
+ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                     void *mtl_cmd_buf,
+                                     void *mtl_buf_x, size_t off_x,
+                                     void *mtl_buf_y, size_t off_y) {
+    if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
+        return FTQ_E_INVALID_ARG;
+    size_t x_bytes = 0, y_bytes = 0;
+    if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(uint16_t), &x_bytes) ||
+        !ftq_internal::safe_mul_size((size_t)w->fmt.rows, sizeof(uint16_t), &y_bytes))
+        return FTQ_E_BAD_SHAPE;
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLBuffer> bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        id<MTLBuffer> by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        if (cmd.device != c->device || bx.device != c->device || by.device != c->device)
+            return FTQ_E_INVALID_ARG;
+        if ((off_x & 1u) != 0u || (off_y & 1u) != 0u)
+            return FTQ_E_BAD_ALIGNMENT;
+        if (!check_mtl_span(bx, c->device, off_x, x_bytes, 2u) ||
+            !check_mtl_span(by, c->device, off_y, y_bytes, 2u))
+            return FTQ_E_BUFFER_TOO_SMALL;
+        bool overlap = (bx == by) &&
+                       ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_bytes,
+                                                         (uint64_t)off_y, (uint64_t)y_bytes);
+        if (w->gemv_f16_fast != nil && !w->inSigns && !w->outSigns && !overlap &&
+            w->pc == w->fmt.cols && w->pr == w->fmt.rows &&
+            (off_x & 7u) == 0u &&
+            check_mtl_span(bx, c->device, off_x, size_t(w->pc) * 2u, 8u) &&
+            check_mtl_span(by, c->device, off_y, size_t(w->pr) * 2u, 2u)) {
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:w->gemv_f16_fast];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:bx offset:off_x atIndex:4];
+            [e setBuffer:by offset:off_y atIndex:5];
+            dispatch_end(e, enc_owned, w->pr / 16, 1, 512);
+            return FTQ_OK;
+        }
+        uint32_t cfg[2] = {w->pc / 16u, w->outSigns ? w->pr : w->fmt.rows};
+        if (!w->inSigns && !overlap && w->pc == w->fmt.cols && (off_x & 7u) == 0u &&
+            check_mtl_span(bx, c->device, off_x, size_t(w->pc) * 2u, 8u)) {
+            if (!w->outSigns) {
+                bool enc_owned = true, enc_conc = false;
+                Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+                if (!e) return FTQ_E_BACKEND;
+                [e setComputePipelineState:w->gemv_f32_precise_f16_io];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:bx offset:off_x atIndex:4];
+                [e setBuffer:by offset:off_y atIndex:5];
+                [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+                [e setBuffer:w->lut32 offset:0 atIndex:7];
+                dispatch_end(e, enc_owned, w->pr / 16, 1, 256);
+                return FTQ_OK;
+            }
+            Buffer yf = checkout_scratch(c, cmd, size_t(w->pr) * 4u);
+            if (!yf) return FTQ_E_OUT_OF_MEMORY;
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:w->gemv_f32_precise_f16_to_f32];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:bx offset:off_x atIndex:4];
+            [e setBuffer:yf offset:0 atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e setBuffer:w->lut32 offset:0 atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(w->pr / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            stage_barrier(e, enc_conc, yf);
+            uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+            [e setComputePipelineState:c->fwht128F32ToF16];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+            [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+            dispatch_end(e, enc_owned, (w->pr / 128u + 7u) / 8u, 1u, 256u);
+            return FTQ_OK;
+        }
+        Buffer xf = checkout_scratch(c, cmd, size_t(w->pc) * 4u);
+        if (!xf) return FTQ_E_OUT_OF_MEMORY;
+        Buffer yf = w->outSigns ? checkout_scratch(c, cmd, size_t(w->pr) * 4u) : nil;
+        if (w->outSigns && !yf) return FTQ_E_OUT_OF_MEMORY;
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_E_BACKEND;
+        {
+            uint32_t xcfg[2] = {w->fmt.cols, w->pc};
+            if (w->inSigns) {
+                [e setComputePipelineState:c->f16ToF32PadFwht];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:2];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((w->pc / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            } else {
+                [e setComputePipelineState:c->f16ToF32Pad];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake((w->pc + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        stage_barrier(e, enc_conc, xf);
+        {
+            [e setComputePipelineState:(w->outSigns ? w->gemv_f32_precise : w->gemv_f32_precise_f32_to_f16)];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:xf offset:0 atIndex:4];
+            [e setBuffer:(w->outSigns ? yf : by) offset:(w->outSigns ? 0 : off_y) atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e setBuffer:w->lut32 offset:0 atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(w->pr / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (w->outSigns) {
+            stage_barrier(e, enc_conc, yf);
+            uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+            [e setComputePipelineState:c->fwht128F32ToF16];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+            [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((w->pr / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
+        if (enc_owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
+ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                     void *mtl_cmd_buf,
+                                     void *mtl_buf_x, size_t off_x,
+                                     void *mtl_buf_y, size_t off_y) {
+    if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
+        return FTQ_E_INVALID_ARG;
+    size_t x_bytes = 0, y_bytes = 0;
+    if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(float), &x_bytes) ||
+        !ftq_internal::safe_mul_size((size_t)w->fmt.rows, sizeof(float), &y_bytes))
+        return FTQ_E_BAD_SHAPE;
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLBuffer> bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        id<MTLBuffer> by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        if (cmd.device != c->device || bx.device != c->device || by.device != c->device)
+            return FTQ_E_INVALID_ARG;
+        if ((off_x & 3u) != 0u || (off_y & 3u) != 0u)
+            return FTQ_E_BAD_ALIGNMENT;
+        if (!check_mtl_span(bx, c->device, off_x, x_bytes, 4u) ||
+            !check_mtl_span(by, c->device, off_y, y_bytes, 4u))
+            return FTQ_E_BUFFER_TOO_SMALL;
+        const bool overlap = (bx == by) &&
+                             ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_bytes,
+                                                               (uint64_t)off_y, (uint64_t)y_bytes);
+        const bool aligned_x16 = (off_x & 15u) == 0u;
+        const uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
+        const uint32_t cfg[2] = {w->pc / 16u, out_rows_lim};
+        const uint32_t gemv_groups = (out_rows_lim + 15u) / 16u;
+
+        // Fast direct path: consume bx directly without extra padding/rotation when 16B aligned and non-overlapping.
+        if (!w->inSigns && !overlap && w->pc == w->fmt.cols && aligned_x16 &&
+            check_mtl_span(bx, c->device, off_x, size_t(w->pc) * sizeof(float), 16u)) {
+            Buffer yf = w->outSigns ? checkout_scratch(c, cmd, size_t(w->pr) * sizeof(float)) : nil;
+            if (w->outSigns && !yf) return FTQ_E_OUT_OF_MEMORY;
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:w->gemv_f32_opt];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:bx offset:off_x atIndex:4];
+            [e setBuffer:(w->outSigns ? yf : by) offset:(w->outSigns ? 0u : off_y) atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(gemv_split_threads(w->gemv_f32_opt, cfg[0], gemv_groups), 1u, 1u)];
+            if (w->outSigns) {
+                stage_barrier(e, enc_conc, yf);
+                uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+                [e setComputePipelineState:c->fwht128F32Crop];
+                [e setBuffer:yf offset:0 atIndex:0];
+                [e setBuffer:by offset:off_y atIndex:1];
+                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((w->pr / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
+            if (enc_owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        // Fused FWHT128_in + GEMV fast path when input/output do not alias (no intermediate xf scratch or barrier).
+        if (w->inSigns && !overlap && w->gemv_f32_opt_rot_in) {
+            Buffer yf = w->outSigns ? checkout_scratch(c, cmd, size_t(w->pr) * sizeof(float)) : nil;
+            if (w->outSigns && !yf) return FTQ_E_OUT_OF_MEMORY;
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_E_BACKEND;
+            const uint32_t rcfg[4] = {w->pc / 16u, out_rows_lim, w->fmt.cols, w->pc};
+            [e setComputePipelineState:w->gemv_f32_opt_rot_in];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:bx offset:off_x atIndex:4];
+            [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:5];
+            [e setBuffer:(w->outSigns ? yf : by) offset:(w->outSigns ? 0u : off_y) atIndex:6];
+            [e setBytes:rcfg length:sizeof(rcfg) atIndex:7];
+            const unsigned rot_threads = gemv_split_threads(w->gemv_f32_opt_rot_in, rcfg[0], gemv_groups);
+            [e setThreadgroupMemoryLength:(rot_threads / 32u) * 128u * sizeof(float) atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(rot_threads, 1u, 1u)];
+            if (w->outSigns) {
+                stage_barrier(e, enc_conc, yf);
+                uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+                [e setComputePipelineState:c->fwht128F32Crop];
+                [e setBuffer:yf offset:0 atIndex:0];
+                [e setBuffer:by offset:off_y atIndex:1];
+                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((w->pr / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
+            if (enc_owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        // Stage/rotate x into 16B-aligned scratch when padding, input rotation, or x/y aliasing is present.
+        Buffer xf = checkout_scratch(c, cmd, size_t(w->pc) * sizeof(float));
+        if (!xf) return FTQ_E_OUT_OF_MEMORY;
+        Buffer yf = w->outSigns ? checkout_scratch(c, cmd, size_t(w->pr) * sizeof(float)) : nil;
+        if (w->outSigns && !yf) return FTQ_E_OUT_OF_MEMORY;
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_E_BACKEND;
+        {
+            uint32_t xcfg[2] = {w->fmt.cols, w->pc};
+            if (w->inSigns) {
+                [e setComputePipelineState:c->f32PadFwht];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:2];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((w->pc / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            } else {
+                [e setComputePipelineState:c->f32Pad];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:xf offset:0 atIndex:1];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake((w->pc + 255u) / 256u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
+        }
+        stage_barrier(e, enc_conc, xf);
+        {
+            [e setComputePipelineState:w->gemv_f32_opt];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:xf offset:0 atIndex:4];
+            [e setBuffer:(w->outSigns ? yf : by) offset:(w->outSigns ? 0u : off_y) atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(gemv_split_threads(w->gemv_f32_opt, cfg[0], gemv_groups), 1u, 1u)];
+        }
+        if (w->outSigns) {
+            stage_barrier(e, enc_conc, yf);
+            uint32_t ocfg[2] = {w->fmt.rows, w->pr};
+            [e setComputePipelineState:c->fwht128F32Crop];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+            [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((w->pr / 128u + 7u) / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
+        if (enc_owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
+ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                     void *mtl_cmd_buf, uint32_t batch,
+                                     void *mtl_buf_x, size_t off_x,
+                                     ptrdiff_t x_row_stride_bytes,
+                                     void *mtl_buf_y, size_t off_y,
+                                     ptrdiff_t y_row_stride_bytes,
+                                     uint32_t gemm_flags) {
+    if (!c || !w || w->owner != c || !mtl_cmd_buf)
+        return FTQ_E_INVALID_ARG;
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u)
+        return FTQ_E_UNSUPPORTED;
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0)
+        return FTQ_E_INVALID_ARG;
+    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0)
+        return FTQ_E_BAD_ALIGNMENT;
+    const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols)
+                                                     : (x_row_stride_bytes / ptrdiff_t(sizeof(float)));
+    const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.rows)
+                                                     : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows))
+        return FTQ_E_INVALID_ARG;
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        if (cmd.device != c->device)
+            return FTQ_E_INVALID_ARG;
+        if (batch == 0u)
+            return FTQ_OK;
+        if (batch > UINT32_MAX - 15u)
+            return FTQ_E_BAD_SHAPE;
+        if (!mtl_buf_x || !mtl_buf_y)
+            return FTQ_E_INVALID_ARG;
+
+        size_t x_span = 0u, y_span = 0u;
+        if (!compute_2d_span(batch, w->fmt.cols, sizeof(float), ptrdiff_t(ld_x) * ptrdiff_t(sizeof(float)), &x_span) ||
+            !compute_2d_span(batch, w->fmt.rows, sizeof(float), ptrdiff_t(ld_y) * ptrdiff_t(sizeof(float)), &y_span))
+            return FTQ_E_BAD_SHAPE;
+
+        id<MTLBuffer> bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        id<MTLBuffer> by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        if (bx.device != c->device || by.device != c->device)
+            return FTQ_E_INVALID_ARG;
+        if ((off_x & 3u) != 0u || (off_y & 3u) != 0u)
+            return FTQ_E_BAD_ALIGNMENT;
+        if (!check_mtl_span(bx, c->device, off_x, x_span, 4u) ||
+            !check_mtl_span(by, c->device, off_y, y_span, 4u))
+            return FTQ_E_BUFFER_TOO_SMALL;
+
+        if (batch == 1u) {
+            return ftq_metal_encode_gemv_f32(c, w, mtl_cmd_buf, mtl_buf_x, off_x, mtl_buf_y, off_y);
+        }
+
+        const bool overlap = (bx == by) &&
+                             ftq_internal::byte_ranges_overlap((uint64_t)off_x, (uint64_t)x_span,
+                                                               (uint64_t)off_y, (uint64_t)y_span);
+        const bool need_y_scratch = (w->outSigns != nil) || overlap;
+        const bool use_mma = (batch > 8u) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u);
+        const uint32_t yf_row_stride = w->outSigns ? w->pr : w->fmt.rows;
+
+        Buffer yf = nil;
+        if (need_y_scratch) {
+            size_t yf_elems = 0u, yf_bytes = 0u;
+            if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)yf_row_stride, &yf_elems) ||
+                !ftq_internal::safe_mul_size(yf_elems, sizeof(float), &yf_bytes))
+                return FTQ_E_BAD_SHAPE;
+            yf = checkout_scratch(c, cmd, yf_bytes);
+            if (!yf) return FTQ_E_OUT_OF_MEMORY;
+        }
+
+        if (use_mma) {
+            size_t xf_elems = 0u, xf_bytes = 0u, xs_bytes = 0u;
+            if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)w->pc, &xf_elems) ||
+                !ftq_internal::safe_mul_size(xf_elems, sizeof(uint16_t), &xf_bytes) ||
+                !ftq_internal::safe_mul_size((size_t)batch, sizeof(float), &xs_bytes))
+                return FTQ_E_BAD_SHAPE;
+            Buffer x_f16 = checkout_scratch(c, cmd, xf_bytes);
+            Buffer x_scales = checkout_scratch(c, cmd, xs_bytes);
+            if (!x_f16 || !x_scales) return FTQ_E_OUT_OF_MEMORY;
+
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_E_BACKEND;
+            {
+                uint32_t xcfg[4] = {w->fmt.cols, w->pc, batch, w->inSigns ? 1u : 0u};
+                uint64_t ld_x_u64 = (uint64_t)ld_x;
+                const bool prep_norot = !w->inSigns && w->pc <= 4096u && c->f32StridedPadScaleF16Batch;
+                [e setComputePipelineState:(prep_norot ? c->f32StridedPadScaleF16Batch : c->f32StridedPadFwhtScaleF16Batch)];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:x_f16 offset:0 atIndex:1];
+                [e setBuffer:x_scales offset:0 atIndex:2];
+                [e setBuffer:(w->inSigns ? w->inSigns : bx) offset:(w->inSigns ? w->inSignsOffset : off_x) atIndex:3];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:4];
+                [e setBytes:&ld_x_u64 length:sizeof(ld_x_u64) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(batch, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+            stage_barrier(e, enc_conc, x_f16, x_scales);
+            {
+                uint32_t out_rows_lim = w->outSigns ? w->pr : w->fmt.rows;
+                uint32_t cfg[4] = {w->pc / 16u, out_rows_lim, batch, 0u};
+                uint32_t dims_pad[2] = {w->pc, w->pr};
+                uint64_t ld_y_u64 = need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y;
+                const bool use_tensor = (w->gemm_f16_tensor != nil);
+                const uint32_t tile_m = use_tensor ? 64u : 32u;
+                [e setComputePipelineState:(use_tensor ? w->gemm_f16_tensor : w->gemm_f16_mma)];
+                [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:x_f16 offset:0 atIndex:4];
+                [e setBuffer:x_scales offset:0 atIndex:5];
+                [e setBuffer:(yf ? yf : by) offset:(yf ? 0u : off_y) atIndex:6];
+                [e setBytes:cfg length:sizeof(cfg) atIndex:7];
+                [e setBytes:dims_pad length:sizeof(dims_pad) atIndex:8];
+                [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake((out_rows_lim + 63u) / 64u, (batch + tile_m - 1u) / tile_m, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+            if (w->outSigns) {
+                stage_barrier(e, enc_conc, yf);
+                uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, 0u};
+                uint64_t ld_y_u64 = (uint64_t)ld_y;
+                [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+                [e setBuffer:yf offset:0 atIndex:0];
+                [e setBuffer:by offset:off_y atIndex:1];
+                [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+                [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+                [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(w->pr / 128u, (batch + 7u) / 8u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            } else if (overlap) {
+                stage_barrier(e, enc_conc, yf);
+                uint32_t dims[2] = {w->fmt.rows, batch};
+                uint64_t strides[2] = {(uint64_t)yf_row_stride, (uint64_t)ld_y};
+                [e setComputePipelineState:c->f32Copy2d];
+                [e setBuffer:yf offset:0 atIndex:0];
+                [e setBuffer:by offset:off_y atIndex:1];
+                [e setBytes:dims length:sizeof(dims) atIndex:2];
+                [e setBytes:strides length:sizeof(strides) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 15u) / 16u, (batch + 15u) / 16u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+            }
+            if (enc_owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        Buffer xf = nil;
+        if (w->inSigns) {
+            size_t xf_elems = 0u, xf_bytes = 0u;
+            if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)w->pc, &xf_elems) ||
+                !ftq_internal::safe_mul_size(xf_elems, sizeof(float), &xf_bytes))
+                return FTQ_E_BAD_SHAPE;
+            xf = checkout_scratch(c, cmd, xf_bytes);
+            if (!xf) return FTQ_E_OUT_OF_MEMORY;
+        }
+
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_E_BACKEND;
+        if (w->inSigns) {
+            uint32_t xcfg[4] = {w->fmt.cols, w->pc, batch, 0u};
+            uint64_t ld_x_u64 = (uint64_t)ld_x;
+            [e setComputePipelineState:c->f32StridedPadFwhtBatch];
+            [e setBuffer:bx offset:off_x atIndex:0];
+            [e setBuffer:xf offset:0 atIndex:1];
+            [e setBuffer:w->inSigns offset:w->inSignsOffset atIndex:2];
+            [e setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+            [e setBytes:&ld_x_u64 length:sizeof(ld_x_u64) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(w->pc / 128u, (batch + 7u) / 8u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, enc_conc, xf);
+        }
+        {
+            uint32_t cfg[4] = {
+                w->pc / 16u,
+                w->inSigns ? w->pc : w->fmt.cols,
+                w->outSigns ? w->pr : w->fmt.rows,
+                batch,
+            };
+            uint64_t strides[2] = {
+                w->inSigns ? (uint64_t)w->pc : (uint64_t)ld_x,
+                need_y_scratch ? (uint64_t)yf_row_stride : (uint64_t)ld_y,
+            };
+            [e setComputePipelineState:w->gemm_f32_batch8];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:2];
+            [e setBuffer:(xf ? xf : bx) offset:(xf ? 0u : off_x) atIndex:3];
+            [e setBuffer:(yf ? yf : by) offset:(yf ? 0u : off_y) atIndex:4];
+            [e setBuffer:w->lut32 offset:0 atIndex:5];
+            [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [e setBytes:strides length:sizeof(strides) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(w->pr / 16u, (batch + 7u) / 8u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
+
+        if (w->outSigns) {
+            stage_barrier(e, enc_conc, yf);
+            uint32_t ocfg[4] = {w->fmt.rows, w->pr, batch, 0u};
+            uint64_t ld_y_u64 = (uint64_t)ld_y;
+            [e setComputePipelineState:c->fwht128BatchF32CropStrided];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBuffer:w->outSigns offset:w->outSignsOffset atIndex:2];
+            [e setBytes:ocfg length:sizeof(ocfg) atIndex:3];
+            [e setBytes:&ld_y_u64 length:sizeof(ld_y_u64) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(w->pr / 128u, (batch + 7u) / 8u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        } else if (overlap) {
+            stage_barrier(e, enc_conc, yf);
+            uint32_t dims[2] = {w->fmt.rows, batch};
+            uint64_t strides[2] = {(uint64_t)yf_row_stride, (uint64_t)ld_y};
+            [e setComputePipelineState:c->f32Copy2d];
+            [e setBuffer:yf offset:0 atIndex:0];
+            [e setBuffer:by offset:off_y atIndex:1];
+            [e setBytes:dims length:sizeof(dims) atIndex:2];
+            [e setBytes:strides length:sizeof(strides) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((w->fmt.rows + 15u) / 16u, (batch + 15u) / 16u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        }
+        if (enc_owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
+ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w, const uint16_t *x, uint16_t *y) {
+    if (!c || !w || w->owner != c || !x || !y)
+        return FTQ_E_INVALID_ARG;
+    @autoreleasepool {
+        Buffer bx = allocate(c, size_t(w->pc) * sizeof(uint16_t));
+        Buffer by = allocate(c, size_t(w->pr) * sizeof(uint16_t));
+        if (!bx || !by)
+            return FTQ_E_OUT_OF_MEMORY;
+        auto *xp = static_cast<uint16_t *>(bx.contents);
+        memcpy(xp, x, size_t(w->fmt.cols) * sizeof(uint16_t));
+        if (w->pc > w->fmt.cols)
+            std::fill(xp + w->fmt.cols, xp + w->pc, uint16_t(0));
+        Command cmd = [c->queue commandBuffer];
+        ftq_status st = ftq_metal_encode_gemv_f16(c, w, (__bridge void *)cmd,
+                                                  (__bridge void *)bx, 0,
+                                                  (__bridge void *)by, 0);
+        if (st != FTQ_OK) return st;
+        st = finish(cmd);
+        if (st == FTQ_OK)
+            memcpy(y, by.contents, size_t(w->fmt.rows) * sizeof(uint16_t));
+        return st;
+    }
+}
+
+ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uint32_t iters, double *out_us,
+                                double *out_payload_gbytes_per_sec) {
+    if (!c || !w || w->owner != c || !iters || !out_us || !out_payload_gbytes_per_sec)
+        return FTQ_E_INVALID_ARG;
+    @autoreleasepool {
+        const size_t bytes = w->packed_payload_bytes;
+        const size_t coldBytes = 768ull << 20;
+        const size_t count = std::max<size_t>(2, (coldBytes + bytes - 1) / bytes);
+        // Pack small copies together to keep the number of Metal resources bounded.
+        size_t perSlab =
+            std::max<size_t>(1, std::min<size_t>(64ull << 20, c->device.maxBufferLength) / bytes);
+        NSMutableArray<id<MTLBuffer>> *slabs = [NSMutableArray new];
+        for (size_t i = 0; i < count; i += perSlab) {
+            size_t n = std::min(perSlab, count - i);
+            Buffer slab = allocate(c, n * bytes);
+            if (!slab)
+                return FTQ_E_OUT_OF_MEMORY;
+            char *p = static_cast<char *>(slab.contents);
+            memcpy(p, static_cast<const char *>(w->payload.contents) + w->payload_offset_bytes, bytes);
+            for (size_t filled = 1; filled < n; filled *= 2)
+                memcpy(p + filled * bytes, p, std::min(filled, n - filled) * bytes);
+            [slabs addObject:slab];
+        }
+        // Measure the fused GEMV kernel directly in the stored (rotated) weight domain.
+        const bool half = w->gemv_f16_fast != nil;
+        const size_t elementBytes = half ? sizeof(uint16_t) : sizeof(float);
+        Buffer x = allocate(c, w->pc * elementBytes), y = allocate(c, w->pr * elementBytes);
+        if (!x || !y) return FTQ_E_OUT_OF_MEMORY;
+        if (half) std::fill_n(static_cast<uint16_t *>(x.contents), w->fmt.cols, uint16_t(0x3c00));
+        else std::fill_n(static_cast<float *>(x.contents), w->fmt.cols, 1.f);
+        double best = std::numeric_limits<double>::infinity();
+        uint32_t cfg[2] = {w->pc / 16u, w->pr};
+        uint32_t batches = std::max(4u, std::min(iters, 16u));
+        // Four cold sweeps give a sustained layer workload in a single command
+        // buffer. Cap its encoding size for tiny tensors and continue from the
+        // next slot across batches. Reuse always follows a full pool traversal.
+        const size_t batchCopies = 4 * std::min<size_t>(count, 1024);
+        size_t slot = 0;
+        for (uint32_t batch = 0; batch < batches + 2; ++batch) {
+            @autoreleasepool {
+                Command cmd = [c->queue commandBuffer];
+                Encoder e = [cmd computeCommandEncoder];
+                if (!e) return FTQ_E_BACKEND;
+                [e setComputePipelineState:(half ? w->gemv_f16_fast : w->gemv_f32_default)];
+                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+                [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
+                [e setBuffer:w->scales offset:0 atIndex:3];
+                [e setBuffer:x offset:0 atIndex:4];
+                [e setBuffer:y offset:0 atIndex:5];
+                if (!half) {
+                    [e setBytes:cfg length:sizeof(cfg) atIndex:6];
+                    [e setBuffer:w->lut32 offset:0 atIndex:7];
+                }
+                const unsigned bench_threads = half ? 512u : 256u;
+                for (size_t i = 0; i < batchCopies; ++i) {
+                    [e setBuffer:slabs[slot / perSlab] offset:(slot % perSlab)*bytes atIndex:0];
+                    if (++slot == count) slot = 0;
+                    [e dispatchThreadgroups:MTLSizeMake(w->pr / 16, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(bench_threads, 1, 1)];
+                }
+                [e endEncoding];
+                ftq_status st = finish(cmd);
+                if (st != FTQ_OK) return st;
+                if (batch >= 2) {
+                    double us = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e6 / batchCopies;
+                    if (!(us > 0) || !std::isfinite(us)) return FTQ_E_BACKEND;
+                    best = std::min(best, us);
+                }
+            }
+        }
+        *out_us = best;
+        *out_payload_gbytes_per_sec = double(bytes) / (best * 1000.0);
+        return FTQ_OK;
+    }
+}

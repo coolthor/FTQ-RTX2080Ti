@@ -110,6 +110,215 @@ int ep_make_moe_table(id<MTLDevice> dev, ftq_metal_ctx *ctx, std::vector<ftq::Ow
     return 0;
 }
 
+/* 15f. Non-nc=32 / high fine-bit parity guardrails for the fused epilogue: q3 = 27 (nc != 32 -> EP_CLUT_KEY
+ * constant LUT), q3 = 44 (fine_bits = 3 compile-time specialization) and q3 = 64 (fine_bits = 6 factored path).
+ * Dense: single+bias, dual GLU sharing the up LUT (own_b = false) and dual GLU with a distinct gate LUT
+ * (own_b = true) at M = 1 / 6. MoE (q3 = 27 / 44, uniform-rate 2-slot tables reusing the dense encodings):
+ * T = 1 decode and T = 12 / 24 grouped prefill where every slot receives all T tokens (m_len = 12 -> 16 x 64 and
+ * m_len = 24 -> 32 x 64 matmul2d tiles), F32 and ALLOW_FP16 (+ forced simdgroup MMA). Error metric:
+ * max|gpu - ref| / max|ref| against ftq_gemm_f32_ex (per routed pair for MoE). F32 paths must stay below 1e-4.
+ * FP16 grouped prefill rounds activations and decoded weights to half precision (measured up to ~2.1e-3 at this
+ * shape on M5 Ultra), so it is bounded at 1e-2. Encode cost scales with cols, so tensors are 64 x 64 to keep the
+ * section fast. */
+int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MCHECK(q != nil, "15f cmd queue");
+    ftq::ThreadPool pool(4);
+    auto fill = [](std::vector<float> &v, uint32_t seed, float amp) {
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = amp * std::sin((float)(i * 13 + seed * 7 + 3)) + 0.02f * std::cos((float)(i + seed));
+    };
+    auto newbuf = [&](size_t bytes) {
+        return [dev newBufferWithLength:std::max<size_t>(bytes, 16u) options:MTLResourceStorageModeShared];
+    };
+    auto ep_init = [](uint32_t glu, uint32_t bk) {
+        ftq_epilogue_desc ep;
+        ftq_epilogue_desc_init(&ep);
+        ep.glu_op = glu;
+        ep.bias_kind = bk;
+        return ep;
+    };
+    auto other_lut = [](uint16_t q3) {
+        return (uint8_t)(ftq_default_lut_kind(q3) == FTQ_LUT_FP16_1024 ? FTQ_LUT_INT8_1024 : FTQ_LUT_FP16_1024);
+    };
+    /* Accumulates max|v - ref| and max|ref| over one case. */
+    struct RelErr {
+        double num = 0.0, den = 0.0;
+        bool finite = true;
+        void add(float v, float ref) {
+            finite = finite && std::isfinite(v);
+            num = std::max(num, (double)std::fabs(v - ref));
+            den = std::max(den, (double)std::fabs(ref));
+        }
+        double value() const { return num / std::max(den, 1e-6); }
+    };
+    const double kF32Tol = 1e-4, kF16GroupedTol = 1e-2;
+    double worst_dense = 0.0, worst_moe_f32 = 0.0, worst_moe_f16 = 0.0;
+
+    const uint32_t R = 64u, K = 64u, TOPK = 2u;
+    for (uint16_t q3 : {(uint16_t)27u, (uint16_t)44u, (uint16_t)64u}) {
+        /* [0] up, [1] gate (same LUT kind -> own_b = false), [2] gate (other LUT kind -> own_b = true) */
+        EpTensors set;
+        if (ep_make_dense(ctx, pool, R, K, 0u, 70u + q3, q3, FTQ_LUT_DEFAULT, set) != 0 ||
+            ep_make_dense(ctx, pool, R, K, 0u, 71u + q3, q3, FTQ_LUT_DEFAULT, set) != 0 ||
+            ep_make_dense(ctx, pool, R, K, 0u, 72u + q3, q3, other_lut(q3), set) != 0)
+            return 1;
+        {
+            ftq_rate_spec rs{};
+            MCHECK(ftq_rate_info(q3, &rs) == FTQ_OK, "15f rate info");
+            for (const ftq::OwnedTensor &h : set.host) {
+                auto tv = h.view();
+                MCHECK(tv.fmt.rate_q3 == q3 && (tv.fmt.flags & FTQ_F_VAR_RATE) == 0u, "15f static-rate tensor");
+            }
+            if (q3 == 27u) MCHECK(rs.nc != 32u && rs.fine_bits == 1u, "15f q3=27 -> nc != 32, fine_bits = 1");
+            if (q3 == 44u) MCHECK(rs.fine_bits == 3u, "15f q3=44 -> fine_bits = 3");
+            if (q3 == 64u) MCHECK(rs.fine_bits == 6u, "15f q3=64 -> fine_bits = 6");
+        }
+
+        /* ---- Dense ---- */
+        struct DCase {
+            const char *name;
+            uint32_t glu, bk;
+            int g_idx;
+        };
+        const DCase dcases[] = {
+            {"single+bcast", FTQ_GLU_NONE, FTQ_BIAS_BCAST, -1},
+            {"single+full", FTQ_GLU_NONE, FTQ_BIAS_FULL, -1},
+            {"dual swiglu shared-lut", FTQ_GLU_SWIGLU, FTQ_BIAS_BCAST, 1},
+            {"dual geglu own-lut", FTQ_GLU_GEGLU, FTQ_BIAS_NONE, 2},
+        };
+        for (const DCase &cs : dcases) {
+            for (uint32_t M : {1u, 6u}) {
+                ftq_tensor wv = set.host[0].view();
+                ftq_tensor gv{};
+                if (cs.g_idx >= 0) gv = set.host[cs.g_idx].view();
+                std::vector<float> hx((size_t)M * K), hb;
+                fill(hx, M + q3, 0.35f);
+                if (cs.bk != FTQ_BIAS_NONE) {
+                    hb.assign(cs.bk == FTQ_BIAS_BCAST ? R : (size_t)M * R, 0.0f);
+                    fill(hb, 33u + q3, 0.2f);
+                }
+                ftq_epilogue_desc ep = ep_init(cs.glu, cs.bk);
+                std::vector<float> yref((size_t)M * R);
+                MCHECK(ftq_gemm_f32_ex(&wv, cs.g_idx >= 0 ? &gv : nullptr, M, hx.data(), (ptrdiff_t)K * 4,
+                                       hb.empty() ? nullptr : hb.data(), nullptr, &ep, yref.data(), (ptrdiff_t)R * 4,
+                                       nullptr) == FTQ_OK,
+                       "15f dense cpu reference");
+                id<MTLBuffer> bx = newbuf(hx.size() * 4u), by = newbuf(yref.size() * 4u);
+                id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * 4u);
+                std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                if (bb) std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+                id<MTLCommandBuffer> cmd = [q commandBuffer];
+                MCHECK(ftq_metal_encode_gemm_f32_ex(ctx, set.dev[0], cs.g_idx >= 0 ? set.dev[cs.g_idx] : nullptr,
+                                                    (__bridge void *)cmd, M, (__bridge void *)bx, 0u, 0,
+                                                    bb ? (__bridge void *)bb : nullptr, 0u, nullptr, 0u, &ep,
+                                                    (__bridge void *)by, 0u, 0, FTQ_GEMM_DEFAULT) == FTQ_OK,
+                       "15f dense encode");
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15f dense cmd completed");
+                RelErr re;
+                const float *gy = (const float *)by.contents;
+                for (size_t i = 0; i < yref.size(); ++i) re.add(gy[i], yref[i]);
+                worst_dense = std::max(worst_dense, re.value());
+                if (!(re.finite && re.value() < kF32Tol)) {
+                    std::fprintf(stderr, "15f dense q3=%u %s M=%u rel_err=%.3g\n", q3, cs.name, M, re.value());
+                    MCHECK(false, "15f dense parity (rel_err < 1e-4)");
+                }
+            }
+        }
+
+        /* ---- MoE: uniform 2-slot tables over the shared-LUT encodings (gate table = slots rotated by one) ---- */
+        if (q3 != 64u) {
+            std::vector<ftq::OwnedTensor> slots = {set.host[0], set.host[1]};
+            const uint32_t NS = (uint32_t)slots.size();
+            std::vector<id<MTLBuffer>> keep;
+            ftq_metal_moe_table *t_up = nullptr, *t_gate = nullptr;
+            if (ep_make_moe_table(dev, ctx, slots, 0u, keep, &t_up) || ep_make_moe_table(dev, ctx, slots, 1u, keep, &t_gate))
+                return 1;
+            struct MCase {
+                const char *name;
+                uint32_t glu, bk;
+                bool dual;
+            };
+            const MCase mcases[] = {
+                {"moe single+bcast", FTQ_GLU_NONE, FTQ_BIAS_BCAST, false},
+                {"moe dual swiglu", FTQ_GLU_SWIGLU, FTQ_BIAS_BCAST, true},
+            };
+            for (const MCase &cs : mcases) {
+                for (uint32_t T : {1u, 12u, 24u}) {
+                    for (uint32_t f16 : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                        for (int force = 0; force < ((f16 && T > 1u) ? 2 : 1); ++force) {
+                            /* k = 0 -> slot 0 and k = 1 -> slot 1 for every token (m_len = T per slot). */
+                            std::vector<int32_t> ids((size_t)T * TOPK);
+                            for (uint32_t t = 0; t < T; ++t) {
+                                ids[(size_t)t * TOPK] = 0;
+                                ids[(size_t)t * TOPK + 1u] = 1;
+                            }
+                            std::vector<float> hx((size_t)T * K), hb(R);
+                            fill(hx, 5u * T + q3, 0.3f);
+                            fill(hb, 11u, 0.2f);
+                            id<MTLBuffer> bids = newbuf(ids.size() * 4u), bx = newbuf(hx.size() * 4u),
+                                          bb = newbuf(hb.size() * 4u), by = newbuf((size_t)T * TOPK * R * 4u);
+                            std::memcpy(bids.contents, ids.data(), ids.size() * 4u);
+                            std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                            std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+                            ftq_moe_gemm_desc d{};
+                            d.struct_size = sizeof(d);
+                            d.flags = f16;
+                            d.n_tokens = T;
+                            d.top_k = TOPK;
+                            d.n_x_slots = 1u;
+                            ftq_epilogue_desc ep = ep_init(cs.glu, cs.bk);
+                            if (force) setenv("FTQ_METAL_EPILOGUE_FORCE_MMA", "1", 1);
+                            id<MTLCommandBuffer> cmd = [q commandBuffer];
+                            ftq_status st = ftq_metal_encode_moe_gemm_f32_ex(
+                                ctx, t_up, cs.dual ? t_gate : nullptr, (__bridge void *)cmd, &d, (__bridge void *)bids,
+                                0u, nullptr, 0u, (__bridge void *)bx, 0u, (__bridge void *)bb, 0u, nullptr, 0u, &ep,
+                                (__bridge void *)by, 0u);
+                            if (force) unsetenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
+                            MCHECK(st == FTQ_OK, "15f moe encode");
+                            [cmd commit];
+                            [cmd waitUntilCompleted];
+                            MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15f moe cmd completed");
+                            RelErr re;
+                            const float *gy = (const float *)by.contents;
+                            for (uint32_t k = 0; k < TOPK; ++k) {
+                                auto av = slots[k].view();
+                                auto gv = slots[(k + 1u) % NS].view();
+                                std::vector<float> ref((size_t)T * R);
+                                MCHECK(ftq_gemm_f32_ex(&av, cs.dual ? &gv : nullptr, T, hx.data(), (ptrdiff_t)K * 4,
+                                                       hb.data(), nullptr, &ep, ref.data(), (ptrdiff_t)R * 4,
+                                                       nullptr) == FTQ_OK,
+                                       "15f moe cpu reference");
+                                for (uint32_t t = 0; t < T; ++t)
+                                    for (uint32_t r = 0; r < R; ++r)
+                                        re.add(gy[((size_t)t * TOPK + k) * R + r], ref[(size_t)t * R + r]);
+                            }
+                            const bool f16_grouped = f16 && T > 1u;
+                            const double tol = f16_grouped ? kF16GroupedTol : kF32Tol;
+                            double &worst = f16_grouped ? worst_moe_f16 : worst_moe_f32;
+                            worst = std::max(worst, re.value());
+                            if (!(re.finite && re.value() < tol)) {
+                                std::fprintf(stderr, "15f moe q3=%u %s T=%u fp16=%u force_mma=%d rel_err=%.3g (tol %.0e)\n",
+                                             q3, cs.name, T, f16 ? 1u : 0u, force, re.value(), tol);
+                                MCHECK(false, "15f moe parity");
+                            }
+                        }
+                    }
+                }
+            }
+            ftq_metal_moe_table_destroy(t_up);
+            ftq_metal_moe_table_destroy(t_gate);
+        }
+        for (ftq_metal_tensor *t : set.dev) ftq_metal_tensor_destroy(t);
+    }
+    std::printf("[INFO] 15f. q3=27/44/64 fused epilogue (nc!=32 const LUT, fb=3, fb=6): dense GLU own_b=0/1 + bias "
+                "M=1/6 max rel_err %.2e; MoE T=1/12/24 (m_len=12/24) F32 %.2e, FP16 grouped %.2e verified\n",
+                worst_dense, worst_moe_f32, worst_moe_f16);
+    return 0;
+}
+
 int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     MCHECK(q != nil, "ep cmd queue");
@@ -527,6 +736,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         for (ftq_metal_tensor *t : sk.dev) ftq_metal_tensor_destroy(t);
     }
     std::printf("[INFO] 15e. Split-K GEMV variants (K = 38 / 65 tiles, dense + MoE decode) verified\n");
+
+    if (ep_run_section15f(dev, ctx) != 0) return 1;
 
     /* 15c. MoE parity: T={1,40} x {F32, ALLOW_FP16} x {zero, SKIP_MISSING} x single/dual/packed + bias kinds */
     {
