@@ -41,6 +41,782 @@ float f16_to_f32(uint16_t bits) {
     return static_cast<float>(h);
 }
 
+/* ---------- 15. Fused epilogue (ftq_metal_encode_gemm_f32_ex / ftq_metal_encode_moe_gemm_f32_ex) ---------- */
+
+struct EpTensors {
+    std::vector<ftq::OwnedTensor> host;
+    std::vector<ftq_metal_tensor *> dev;
+};
+
+int ep_make_dense(ftq_metal_ctx *ctx, ftq::ThreadPool &pool, uint32_t rows, uint32_t cols, uint32_t flags,
+                  uint32_t seed, uint16_t q3, uint8_t lut, EpTensors &out) {
+    std::vector<float> w((size_t)rows * cols);
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = 0.3f * std::sin((float)(i * 7 + seed * 131 + 1)) + 0.05f * std::cos((float)(i * 3 + seed));
+    ftq_encode_opts eo{};
+    ftq_encode_opts_init(&eo);
+    eo.quality = FTQ_QUALITY_FAST;
+    out.host.push_back(ftq::encode_f32(w.data(), rows, cols, q3, flags, FTQ_QUALITY_FAST, &pool, &eo, lut));
+    auto tv = out.host.back().view();
+    ftq_metal_tensor *mt = nullptr;
+    MCHECK(ftq_metal_tensor_create(ctx, &tv, &mt) == FTQ_OK && mt != nullptr, "ep dense tensor create");
+    out.dev.push_back(mt);
+    return 0;
+}
+
+/* Zero-copy dense tensor wrapping a serialized blob placed at a non-zero byte offset of a shared MTLBuffer. */
+int ep_make_blob_tensor(id<MTLDevice> dev, ftq_metal_ctx *ctx, const ftq::OwnedTensor &h, size_t byte_off,
+                        std::vector<id<MTLBuffer>> &keep, ftq_metal_tensor **out) {
+    auto tv = h.view();
+    uint64_t sz = 0u;
+    MCHECK(ftq_blob_size(&tv, &sz) == FTQ_OK, "ep blob tensor size");
+    std::vector<uint8_t> blob(sz);
+    MCHECK(ftq_blob_write(&tv, blob.data(), sz, &sz) == FTQ_OK, "ep blob tensor write");
+    id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)sz + byte_off options:MTLResourceStorageModeShared];
+    std::memcpy((uint8_t *)buf.contents + byte_off, blob.data(), (size_t)sz);
+    keep.push_back(buf);
+    MCHECK(ftq_metal_tensor_from_blob_buffer(ctx, blob.data(), (__bridge void *)buf, byte_off, sz, out) == FTQ_OK &&
+               *out != nullptr,
+           "ep blob tensor from_blob_buffer");
+    return 0;
+}
+
+/* Builds a tight-packed MoE table (blob_stride_bytes == 0) from host slot tensors. */
+/* Slot s of the table holds host tensor slots[(s + rot) % n] (rot > 0 reuses encodings for a distinct gate table). */
+int ep_make_moe_table(id<MTLDevice> dev, ftq_metal_ctx *ctx, std::vector<ftq::OwnedTensor> &slots, size_t rot,
+                      std::vector<id<MTLBuffer>> &keep, ftq_metal_moe_table **out) {
+    std::vector<uint8_t> headers(slots.size() * 64u, 0u);
+    std::vector<std::vector<uint8_t>> blobs(slots.size());
+    uint64_t total = 0u;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        auto tv = slots[(s + rot) % slots.size()].view();
+        uint64_t sz = 0u;
+        MCHECK(ftq_blob_size(&tv, &sz) == FTQ_OK, "ep moe blob size");
+        blobs[s].resize(sz);
+        MCHECK(ftq_blob_write(&tv, blobs[s].data(), sz, &sz) == FTQ_OK, "ep moe blob write");
+        std::memcpy(headers.data() + s * 64u, blobs[s].data(), 64u);
+        total += sz;
+    }
+    id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)total + 64u options:MTLResourceStorageModeShared];
+    uint64_t cur = 64u;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        std::memcpy((uint8_t *)buf.contents + cur, blobs[s].data(), blobs[s].size());
+        cur += blobs[s].size();
+    }
+    keep.push_back(buf);
+    MCHECK(ftq_metal_moe_table_from_blob_buffer(ctx, (uint32_t)slots.size(), headers.data(), (__bridge void *)buf,
+                                                64u, 0u, out) == FTQ_OK && *out != nullptr,
+           "ep moe table create");
+    return 0;
+}
+
+int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MCHECK(q != nil, "ep cmd queue");
+    ftq::ThreadPool pool(4);
+    const uint32_t EC = 136u;
+    const float kSent = -555.5f;
+    auto fill = [](std::vector<float> &v, uint32_t seed, float amp) {
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = amp * std::sin((float)(i * 13 + seed * 7 + 3)) + 0.02f * std::cos((float)(i + seed));
+    };
+    auto newbuf = [&](size_t bytes) {
+        return [dev newBufferWithLength:std::max<size_t>(bytes, 16u) options:MTLResourceStorageModeShared];
+    };
+    auto ep_init = [](uint32_t glu, uint32_t flags, uint32_t bk, uint32_t gbk) {
+        ftq_epilogue_desc ep;
+        ftq_epilogue_desc_init(&ep);
+        ep.glu_op = glu;
+        ep.flags = flags;
+        ep.bias_kind = bk;
+        ep.gate_bias_kind = gbk;
+        return ep;
+    };
+
+    /* Base unrotated dense tensors: [0] up64, [1] gate64, [2] packed128, [3] up43, [4] gate43, [5] packed86. */
+    const uint32_t kDenseRows[6] = {64u, 64u, 128u, 43u, 43u, 86u};
+    EpTensors base;
+    {
+        const uint32_t *rr = kDenseRows;
+        for (uint32_t i = 0; i < 6u; ++i) {
+            if (ep_make_dense(ctx, pool, rr[i], EC, 0u, 10u + i, (uint16_t)(i == 1u ? 24u : 32u),
+                              (uint8_t)(i == 1u ? FTQ_LUT_INT8_512 : FTQ_LUT_DEFAULT), base) != 0)
+                return 1;
+        }
+    }
+
+    /* 15a. Validation / error contracts */
+    {
+        id<MTLBuffer> bx = newbuf((size_t)8u * EC * sizeof(float));
+        id<MTLBuffer> by = newbuf((size_t)8u * 128u * sizeof(float));
+        id<MTLBuffer> bb = newbuf((size_t)8u * 128u * sizeof(float));
+        id<MTLBuffer> bsmall = newbuf(16u);
+        id<MTLCommandBuffer> ec = [q commandBuffer];
+        ftq_metal_tensor *up = base.dev[0], *gate = base.dev[1], *packed = base.dev[2], *gate75 = base.dev[4];
+        void *X = (__bridge void *)bx, *Y = (__bridge void *)by, *B = (__bridge void *)bb, *CB = (__bridge void *)ec;
+        auto call = [&](const ftq_metal_tensor *w, const ftq_metal_tensor *wg, const ftq_epilogue_desc *ep,
+                        void *bias, size_t offb, void *gbias, size_t offg, void *ybuf, size_t offy, uint32_t batch) {
+            return ftq_metal_encode_gemm_f32_ex(ctx, w, wg, CB, batch, X, 0u, 0, bias, offb, gbias, offg, ep,
+                                                ybuf, offy, 0, FTQ_GEMM_DEFAULT);
+        };
+        ftq_epilogue_desc ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(up, gate, nullptr, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG,
+               "ex: NULL epilogue rejects w_gate");
+        MCHECK(call(up, nullptr, nullptr, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG,
+               "ex: NULL epilogue rejects bias buffer");
+        MCHECK(call(up, nullptr, nullptr, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_OK,
+               "ex: NULL epilogue delegates to encode_gemm_f32");
+        ep.struct_size = 60u;
+        MCHECK(call(up, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_ABI_MISMATCH, "ex: struct_size < 64");
+        ep.struct_size = 5000u;
+        MCHECK(call(up, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_ABI_MISMATCH, "ex: struct_size > 4096");
+        struct ExtEp {
+            ftq_epilogue_desc base;
+            uint64_t tail;
+        } ext{};
+        ftq_epilogue_desc_init(&ext.base);
+        ext.base.struct_size = sizeof(ext);
+        ext.tail = 1u;
+        MCHECK(call(up, nullptr, &ext.base, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: non-zero tail");
+        ext.tail = 0u;
+        ext.base.bias_kind = FTQ_BIAS_BCAST;
+        MCHECK(call(up, nullptr, &ext.base, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_OK, "ex: zero tail accepted");
+        ep = ep_init(6u, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown glu_op");
+        ep = ep_init(FTQ_GLU_SWIGLU, 1u << 5, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown flags");
+        ep = ep_init(FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_SWAPPED, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(packed, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED,
+               "ex: PACKED_SWAPPED requires PACKED_GATE_UP");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE);
+        ep.bias_dtype = 7u;
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: bad bias_dtype");
+        ep = ep_init(FTQ_GLU_NONE, 0u, 4u, FTQ_BIAS_NONE);
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown bias_kind");
+        ep = ep_init(FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_NONE, 9u);
+        MCHECK(call(up, gate, &ep, nullptr, 0u, B, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown gate_bias_kind");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE);
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: dense rejects BIAS_EXPERT");
+        ep = ep_init(FTQ_GLU_NONE, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(packed, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: packed requires GLU");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE);
+        MCHECK(call(up, gate, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: GLU_NONE rejects w_gate");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_BCAST);
+        MCHECK(call(up, nullptr, &ep, B, 0u, B, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: GLU_NONE rejects gate bias");
+        ep = ep_init(FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(up, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: dual GLU needs w_gate");
+        MCHECK(call(up, gate75, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_BAD_SHAPE, "ex: mismatched w_gate shape");
+        ep = ep_init(FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(packed, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: packed rejects w_gate");
+        MCHECK(call(base.dev[3], nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_BAD_SHAPE, "ex: packed odd rows");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: BIAS_NONE with buffer");
+        MCHECK(call(up, nullptr, &ep, nullptr, 4u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: NULL bias with offset");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE);
+        MCHECK(call(up, nullptr, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: BCAST needs buffer");
+        ep.bias_row_stride_bytes = 400u;
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG, "ex: BCAST rejects row stride");
+        ep = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE);
+        ep.bias_row_stride_bytes = 258u;
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_BAD_ALIGNMENT, "ex: FULL unaligned row stride");
+        ep.bias_row_stride_bytes = 252u;
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: FULL short row stride");
+        ep.bias_row_stride_bytes = 0u;
+        ep.bias_token_stride_bytes = 4096u;
+        MCHECK(call(up, nullptr, &ep, B, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: dense FULL token stride");
+        ep.bias_token_stride_bytes = 0u;
+        MCHECK(call(up, nullptr, &ep, B, 2u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_BAD_ALIGNMENT, "ex: unaligned bias offset");
+        MCHECK(call(up, nullptr, &ep, (__bridge void *)bsmall, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_BUFFER_TOO_SMALL,
+               "ex: bias buffer too small");
+        MCHECK(call(up, nullptr, &ep, Y, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_OK, "ex: exact in-place residual accepted");
+        MCHECK(call(up, nullptr, &ep, Y, 4u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: shifted bias/y alias rejected");
+        ep.bias_row_stride_bytes = 64u * 4u + 16u;
+        MCHECK(call(up, nullptr, &ep, Y, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: in-place stride mismatch rejected");
+        ep = ep_init(FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE);
+        MCHECK(call(up, gate, &ep, Y, 0u, nullptr, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: GLU bias aliasing y rejected");
+        ep = ep_init(FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_NONE, FTQ_BIAS_BCAST);
+        MCHECK(call(up, gate, &ep, nullptr, 0u, Y, 0u, Y, 0u, 2u) == FTQ_E_INVALID_ARG, "ex: gate bias aliasing y rejected");
+        MCHECK(ftq_metal_encode_gemm_f32_ex(ctx, up, gate, CB, 1u, X, 0u, 0, nullptr, 0u, B, 0u, &ep, Y, 0u, 0,
+                                            FTQ_MOE_SKIP_MISSING) == FTQ_E_UNSUPPORTED,
+               "ex: dense rejects FTQ_MOE_SKIP_MISSING");
+        MCHECK(ftq_metal_encode_gemm_f32_ex(ctx, up, gate, CB, 1u, X, 0u, 2, nullptr, 0u, B, 0u, &ep, Y, 0u, 0,
+                                            FTQ_GEMM_DEFAULT) == FTQ_E_BAD_ALIGNMENT,
+               "ex: unaligned x stride");
+        MCHECK(ftq_metal_encode_gemm_f32_ex(ctx, up, gate, CB, 0u, X, 0u, 0, nullptr, 0u, B, 0u, &ep, Y, 0u, 0,
+                                            FTQ_GEMM_DEFAULT) == FTQ_OK,
+               "ex: batch 0 no-op");
+        [ec commit];
+        [ec waitUntilCompleted];
+    }
+
+    /* 15b. Dense parity vs ftq_gemm_f32_ex: rotations x M={1,6,64} x {F32, ALLOW_FP16} x single/dual/packed */
+    struct DenseCase {
+        const char *name;
+        uint32_t glu, ep_flags, bk, gbk;
+        int w_idx, g_idx; /* tensor indices within a set (-1 = none) */
+        float alpha, limit;
+        int alias;        /* 0 none, 1 bias == y in-place residual, 2 x/y overlap */
+    };
+    const DenseCase cases[] = {
+        {"single+bcast", FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, -1, 0.f, 0.f, 0},
+        {"single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 3, -1, 0.f, 0.f, 0},
+        {"single+residual", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 0, -1, 0.f, 0.f, 1},
+        {"dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_FULL, 3, 4, 0.f, 0.f, 0},
+        {"dual geglu", FTQ_GLU_GEGLU, 0u, FTQ_BIAS_FULL, FTQ_BIAS_BCAST, 0, 1, 0.f, 0.f, 0},
+        {"dual geglu_erf", FTQ_GLU_GEGLU_ERF, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 3, 4, 0.f, 0.f, 0},
+        {"dual swiglu_oai", FTQ_GLU_SWIGLU_OAI, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_BCAST, 0, 1, 1.5f, 0.75f, 0},
+        {"dual swiglu_clamp", FTQ_GLU_SWIGLU_CLAMP, 0u, FTQ_BIAS_NONE, FTQ_BIAS_BCAST, 0, 1, 0.f, 0.5f, 0},
+        {"packed swiglu", FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_BCAST, FTQ_BIAS_FULL, 2, -1, 0.f, 0.f, 0},
+        {"packed swapped geglu_erf", FTQ_GLU_GEGLU_ERF, FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED,
+         FTQ_BIAS_FULL, FTQ_BIAS_NONE, 2, -1, 0.f, 0.f, 0},
+        {"packed75 swiglu_oai", FTQ_GLU_SWIGLU_OAI, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_BCAST, 5, -1, 0.f, 0.f, 0},
+        {"dual swiglu x/y overlap", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, 1, 0.f, 0.f, 2},
+        {"single+bcast x/y overlap", FTQ_GLU_NONE, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 3, -1, 0.f, 0.f, 2},
+    };
+
+    auto run_dense = [&](EpTensors &set, const DenseCase &cs, uint32_t M, uint32_t gflags, uint32_t ec,
+                         size_t boff) -> int {
+        ftq_tensor wv = set.host[cs.w_idx].view();
+        ftq_tensor gv{};
+        if (cs.g_idx >= 0) gv = set.host[cs.g_idx].view();
+        const bool packed = (cs.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+        const uint32_t R = packed ? wv.fmt.rows / 2u : wv.fmt.rows;
+        const uint32_t ld_x = ec + 8u;
+        const uint32_t ld_y = (cs.alias == 2) ? ld_x : R + 5u;
+        const uint32_t ld_b = (cs.alias == 1) ? ld_y : R + 3u;
+        const uint32_t ld_g = R + 2u;
+        std::vector<float> hx((size_t)M * ld_x, 0.0f), hb, hg;
+        fill(hx, M * 3u + gflags, 0.35f);
+        if (cs.bk != FTQ_BIAS_NONE) {
+            hb.assign(cs.bk == FTQ_BIAS_BCAST ? R : (size_t)M * ld_b, 0.0f);
+            fill(hb, 77u, 0.2f);
+        }
+        if (cs.gbk != FTQ_BIAS_NONE) {
+            hg.assign(cs.gbk == FTQ_BIAS_BCAST ? R : (size_t)M * ld_g, 0.0f);
+            fill(hg, 91u, 0.2f);
+        }
+        ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk, cs.gbk);
+        ep.glu_alpha = cs.alpha;
+        ep.glu_limit = cs.limit;
+        if (cs.bk == FTQ_BIAS_FULL) ep.bias_row_stride_bytes = (uint64_t)ld_b * sizeof(float);
+        if (cs.gbk == FTQ_BIAS_FULL) ep.gate_bias_row_stride_bytes = (uint64_t)ld_g * sizeof(float);
+
+        /* CPU reference (and per-element tolerance scale from the raw up/gate GEMM outputs). */
+        std::vector<float> yref((size_t)M * ld_y, kSent);
+        if (cs.alias == 1) {
+            for (uint32_t m = 0; m < M; ++m)
+                for (uint32_t r = 0; r < R; ++r) yref[(size_t)m * ld_y + r] = hb[(size_t)m * ld_b + r];
+        }
+        const void *ref_bias = cs.bk == FTQ_BIAS_NONE ? nullptr : (cs.alias == 1 ? (const void *)yref.data() : hb.data());
+        MCHECK(ftq_gemm_f32_ex(&wv, cs.g_idx >= 0 ? &gv : nullptr, M, hx.data(), (ptrdiff_t)ld_x * 4, ref_bias,
+                               cs.gbk == FTQ_BIAS_NONE ? nullptr : hg.data(), &ep, yref.data(), (ptrdiff_t)ld_y * 4,
+                               nullptr) == FTQ_OK,
+               "ep cpu ftq_gemm_f32_ex reference");
+        std::vector<float> uu((size_t)M * wv.fmt.rows), gg;
+        MCHECK(ftq_gemm_f32(&wv, M, hx.data(), (ptrdiff_t)ld_x * 4, uu.data(), (ptrdiff_t)wv.fmt.rows * 4, nullptr) == FTQ_OK,
+               "ep cpu up gemm");
+        if (cs.g_idx >= 0) {
+            gg.resize((size_t)M * R);
+            MCHECK(ftq_gemm_f32(&gv, M, hx.data(), (ptrdiff_t)ld_x * 4, gg.data(), (ptrdiff_t)R * 4, nullptr) == FTQ_OK,
+                   "ep cpu gate gemm");
+        }
+
+        /* GPU */
+        id<MTLBuffer> bx = newbuf(hx.size() * sizeof(float) + boff);
+        id<MTLBuffer> by = newbuf((size_t)M * ld_y * sizeof(float) + boff);
+        id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * sizeof(float) + boff);
+        id<MTLBuffer> bg = hg.empty() ? nil : newbuf(hg.size() * sizeof(float) + boff);
+        std::memcpy((uint8_t *)bx.contents + boff, hx.data(), hx.size() * sizeof(float));
+        if (bb) std::memcpy((uint8_t *)bb.contents + boff, hb.data(), hb.size() * sizeof(float));
+        if (bg) std::memcpy((uint8_t *)bg.contents + boff, hg.data(), hg.size() * sizeof(float));
+        std::vector<float> yinit((size_t)M * ld_y, kSent);
+        if (cs.alias == 1) {
+            for (uint32_t m = 0; m < M; ++m)
+                for (uint32_t r = 0; r < R; ++r) yinit[(size_t)m * ld_y + r] = hb[(size_t)m * ld_b + r];
+        }
+        id<MTLBuffer> ybuf = (cs.alias == 2) ? bx : by;
+        if (cs.alias != 2) std::memcpy((uint8_t *)by.contents + boff, yinit.data(), yinit.size() * sizeof(float));
+        void *bias_arg = cs.alias == 1 ? (__bridge void *)by : (bb ? (__bridge void *)bb : nullptr);
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        ftq_status st = ftq_metal_encode_gemm_f32_ex(
+            ctx, set.dev[cs.w_idx], cs.g_idx >= 0 ? set.dev[cs.g_idx] : nullptr, (__bridge void *)cmd, M,
+            (__bridge void *)bx, boff, (ptrdiff_t)ld_x * 4, bias_arg, bias_arg ? boff : 0u,
+            bg ? (__bridge void *)bg : nullptr, bg ? boff : 0u, &ep, (__bridge void *)ybuf, boff, (ptrdiff_t)ld_y * 4,
+            gflags);
+        if (st != FTQ_OK) std::fprintf(stderr, "case %s M=%u flags=%u -> %d\n", cs.name, M, gflags, (int)st);
+        MCHECK(st == FTQ_OK, "ep encode_gemm_f32_ex ok");
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "ep dense cmd completed");
+        const float *gy = (const float *)((const uint8_t *)ybuf.contents + boff);
+        const bool fp16 = (M > 8u) && (gflags & FTQ_GEMM_ALLOW_FP16);
+        const float rel = fp16 ? 3e-2f : 3e-4f;
+        const uint32_t u_off = packed ? ((cs.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) ? 0u : R) : 0u;
+        const uint32_t g_off = packed ? ((cs.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) ? R : 0u) : 0u;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t r = 0; r < R; ++r) {
+                float u = std::fabs(uu[(size_t)m * wv.fmt.rows + u_off + r]);
+                float g = 0.0f;
+                if (cs.glu != FTQ_GLU_NONE)
+                    g = std::fabs(packed ? uu[(size_t)m * wv.fmt.rows + g_off + r] : gg[(size_t)m * R + r]);
+                float scale = 1.0f + u + g + u * g;
+                float v = gy[(size_t)m * ld_y + r], ref = yref[(size_t)m * ld_y + r];
+                if (!(std::isfinite(v) && std::fabs(v - ref) <= rel * scale)) {
+                    std::fprintf(stderr, "case %s M=%u flags=%u m=%u r=%u gpu=%.7g ref=%.7g\n", cs.name, M, gflags, m,
+                                 r, v, ref);
+                    MCHECK(false, "ep dense parity vs ftq_gemm_f32_ex");
+                }
+            }
+            if (cs.alias != 2) {
+                for (uint32_t r = R; r < ld_y; ++r)
+                    MCHECK(gy[(size_t)m * ld_y + r] == kSent, "ep dense leaves y row padding untouched");
+            }
+        }
+        return 0;
+    };
+
+    const uint32_t rot_cfgs[3] = {0u, (uint32_t)FTQ_F_ROT_IN_128, (uint32_t)FTQ_F_ROT_BOTH_128};
+    for (uint32_t rc = 0; rc < 3u; ++rc) {
+        EpTensors rset;
+        EpTensors *set = &base;
+        if (rot_cfgs[rc] != 0u) {
+            /* Rotated sets encode only the R=64 up/gate/packed tensors (CPU encode dominates test time). */
+            for (uint32_t i = 0; i < 3u; ++i) {
+                if (ep_make_dense(ctx, pool, kDenseRows[i], EC, rot_cfgs[rc], 10u + i, (uint16_t)(i == 1u ? 24u : 32u),
+                                  (uint8_t)(i == 1u ? FTQ_LUT_INT8_512 : FTQ_LUT_DEFAULT), rset) != 0)
+                    return 1;
+            }
+            set = &rset;
+        }
+        for (const DenseCase &cs : cases) {
+            if (rot_cfgs[rc] != 0u && (cs.w_idx >= 3 || cs.g_idx >= 3)) continue;
+            for (uint32_t M : {1u, 6u, 64u}) {
+                for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                    if (run_dense(*set, cs, M, gf, EC, 0u) != 0) return 1;
+                    if (M > 8u && gf == FTQ_GEMM_ALLOW_FP16) {
+                        /* Second pass forcing the simdgroup-MMA kernels (tensor path masks them on M5). */
+                        setenv("FTQ_METAL_EPILOGUE_FORCE_MMA", "1", 1);
+                        int fr = run_dense(*set, cs, M, gf, EC, 0u);
+                        unsetenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
+                        if (fr != 0) return 1;
+                    }
+                }
+            }
+        }
+        if (rot_cfgs[rc] == FTQ_F_ROT_IN_128) {
+            /* Zero-copy blob-backed ROT_IN tensors (non-zero payload/sign offsets) with 20-byte buffer offsets. */
+            EpTensors bset;
+            std::vector<id<MTLBuffer>> bkeep;
+            for (uint32_t i = 0; i < 3u; ++i) {
+                bset.host.push_back(rset.host[i]);
+                ftq_metal_tensor *bt = nullptr;
+                if (ep_make_blob_tensor(dev, ctx, rset.host[i], 256u + 64u * i, bkeep, &bt) != 0) return 1;
+                bset.dev.push_back(bt);
+            }
+            for (const DenseCase &cs : cases) {
+                if (cs.w_idx >= 3 || cs.g_idx >= 3) continue;
+                for (uint32_t M : {1u, 6u, 64u})
+                    for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16})
+                        if (run_dense(bset, cs, M, gf, EC, 20u) != 0) return 1;
+            }
+            for (ftq_metal_tensor *t : bset.dev) ftq_metal_tensor_destroy(t);
+        }
+        for (ftq_metal_tensor *t : rset.dev) ftq_metal_tensor_destroy(t);
+    }
+
+    /* Mixed rotation dual GLU (up ROT_IN, gate unrotated; equal pc = 128 -> separate fused x streams). */
+    {
+        EpTensors mix;
+        if (ep_make_dense(ctx, pool, 64u, 128u, FTQ_F_ROT_IN_128, 41u, 32u, FTQ_LUT_DEFAULT, mix) != 0) return 1;
+        if (ep_make_dense(ctx, pool, 64u, 128u, 0u, 42u, 32u, FTQ_LUT_DEFAULT, mix) != 0) return 1;
+        const DenseCase mc = {"mixed-rot dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_BCAST, 0, 1, 0.f, 0.f, 0};
+        for (uint32_t M : {1u, 6u, 64u})
+            for (uint32_t gf : {(uint32_t)FTQ_GEMM_DEFAULT, (uint32_t)FTQ_GEMM_ALLOW_FP16})
+                if (run_dense(mix, mc, M, gf, 128u, 0u) != 0) return 1;
+        for (ftq_metal_tensor *t : mix.dev) ftq_metal_tensor_destroy(t);
+    }
+    std::printf("[INFO] 15b. Dense fused epilogue parity (single/dual/packed, 5 GLU ops, rotations, M=1/6/64) verified\n");
+
+    /* 15c. MoE parity: T={1,40} x {F32, ALLOW_FP16} x {zero, SKIP_MISSING} x single/dual/packed + bias kinds */
+    {
+        const uint32_t MR = 48u, MC = 72u, NS = 6u, NL = 8u, TOPK = 4u, GROT = 2u;
+        std::vector<ftq::OwnedTensor> up_s, pk_s, upr_s, uni_s, unipk_s;
+        auto make_slots = [&](std::vector<ftq::OwnedTensor> &dst, uint32_t rows, uint32_t flags, uint32_t seed,
+                              bool uniform = false) {
+            for (uint32_t s = 0; s < NS; ++s) {
+                std::vector<float> w((size_t)rows * MC);
+                for (size_t i = 0; i < w.size(); ++i)
+                    w[i] = 0.3f * std::sin((float)(i * 5 + s * 23 + seed * 101 + 1));
+                ftq_encode_opts eo{};
+                ftq_encode_opts_init(&eo);
+                eo.quality = FTQ_QUALITY_FAST;
+                uint16_t q3 = (uniform || s % 3u != 0u) ? 32u : 24u;
+                uint8_t lut = (uniform || s % 2u == 0u) ? FTQ_LUT_DEFAULT : FTQ_LUT_FP16_1024;
+                dst.push_back(ftq::encode_f32(w.data(), rows, MC, q3, flags, FTQ_QUALITY_FAST, &pool, &eo, lut));
+            }
+        };
+        make_slots(up_s, MR, 0u, 1u);
+        make_slots(pk_s, 2u * MR, 0u, 3u);
+        make_slots(upr_s, MR, FTQ_F_ROT_BOTH_128, 4u);
+        make_slots(uni_s, MR, 0u, 6u, true);   /* uniform-rate tables -> function-constant specialised pipelines */
+        make_slots(unipk_s, 2u * MR, 0u, 7u, true);
+        std::vector<id<MTLBuffer>> keep;
+        ftq_metal_moe_table *t_up = nullptr, *t_gate = nullptr, *t_pk = nullptr, *t_upr = nullptr, *t_gater = nullptr;
+        ftq_metal_moe_table *t_uni = nullptr, *t_unig = nullptr, *t_unipk = nullptr;
+        if (ep_make_moe_table(dev, ctx, up_s, 0u, keep, &t_up) || ep_make_moe_table(dev, ctx, up_s, GROT, keep, &t_gate) ||
+            ep_make_moe_table(dev, ctx, pk_s, 0u, keep, &t_pk) || ep_make_moe_table(dev, ctx, upr_s, 0u, keep, &t_upr) ||
+            ep_make_moe_table(dev, ctx, upr_s, GROT, keep, &t_gater) || ep_make_moe_table(dev, ctx, uni_s, 0u, keep, &t_uni) ||
+            ep_make_moe_table(dev, ctx, uni_s, GROT, keep, &t_unig) || ep_make_moe_table(dev, ctx, unipk_s, 0u, keep, &t_unipk))
+            return 1;
+        int32_t h_e2s[NL];
+        for (uint32_t e = 0; e < NL; ++e) h_e2s[e] = (e < NS) ? (int32_t)((e * 5u) % NS) : -1;
+        id<MTLBuffer> b_e2s = newbuf(sizeof(h_e2s));
+        std::memcpy(b_e2s.contents, h_e2s, sizeof(h_e2s));
+
+        /* MoE validation */
+        {
+            id<MTLBuffer> bids = newbuf((size_t)TOPK * 2u * MR * 4u), bx = newbuf((size_t)TOPK * MC * 4u),
+                          by = newbuf((size_t)TOPK * 2u * MR * 4u);
+            id<MTLBuffer> bb = newbuf((size_t)NL * MR * 4u);
+            id<MTLCommandBuffer> ec = [q commandBuffer];
+            ftq_moe_gemm_desc d{};
+            d.struct_size = sizeof(d);
+            d.n_tokens = 1u;
+            d.top_k = TOPK;
+            d.n_x_slots = 1u;
+            d.n_logical_experts = NL;
+            ftq_epilogue_desc ep = ep_init(FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE);
+            auto mcall = [&](const ftq_metal_moe_table *a, const ftq_metal_moe_table *g, const ftq_epilogue_desc *e,
+                             void *bias, void *gbias, void *ybuf) {
+                return ftq_metal_encode_moe_gemm_f32_ex(ctx, a, g, (__bridge void *)ec, &d, (__bridge void *)bids, 0u,
+                                                        (__bridge void *)b_e2s, 0u, (__bridge void *)bx, 0u, bias, 0u,
+                                                        gbias, 0u, e, ybuf, 0u);
+            };
+            MCHECK(mcall(t_up, t_gate, nullptr, nullptr, nullptr, (__bridge void *)by) == FTQ_E_INVALID_ARG,
+                   "moe ex: NULL epilogue rejects tbl_gate");
+            MCHECK(mcall(t_up, t_gate, &ep, (__bridge void *)bb, nullptr, (__bridge void *)by) == FTQ_OK,
+                   "moe ex: EXPERT bias accepted");
+            MCHECK(mcall(t_up, t_pk, &ep, (__bridge void *)bb, nullptr, (__bridge void *)by) == FTQ_E_BAD_SHAPE,
+                   "moe ex: mismatched tbl_gate shape");
+            MCHECK(mcall(t_up, nullptr, &ep, (__bridge void *)bb, nullptr, (__bridge void *)by) == FTQ_E_INVALID_ARG,
+                   "moe ex: dual GLU needs tbl_gate");
+            ftq_epilogue_desc ep2 = ep_init(FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+            MCHECK(mcall(t_pk, t_gate, &ep2, nullptr, nullptr, (__bridge void *)by) == FTQ_E_INVALID_ARG,
+                   "moe ex: packed rejects tbl_gate");
+            ep2 = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE);
+            ep2.bias_row_stride_bytes = MR * 4u;
+            ep2.bias_token_stride_bytes = MR * 4u * TOPK - 4u;
+            MCHECK(mcall(t_up, nullptr, &ep2, (__bridge void *)bb, nullptr, (__bridge void *)by) == FTQ_E_INVALID_ARG,
+                   "moe ex: FULL short token stride");
+            ep2.bias_token_stride_bytes = 0u;
+            ep2.bias_row_stride_bytes = MR * 4u + 4u;
+            MCHECK(mcall(t_up, nullptr, &ep2, (__bridge void *)by, nullptr, (__bridge void *)by) == FTQ_E_INVALID_ARG,
+                   "moe ex: in-place stride mismatch rejected");
+            ep2.bias_row_stride_bytes = 0u;
+            MCHECK(mcall(t_up, nullptr, &ep2, (__bridge void *)by, nullptr, (__bridge void *)by) == FTQ_OK,
+                   "moe ex: exact in-place residual accepted");
+            ep2 = ep_init(FTQ_GLU_NONE, 0u, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE);
+            id<MTLBuffer> bsmall = newbuf((size_t)(NL - 1u) * MR * 4u);
+            MCHECK(mcall(t_up, nullptr, &ep2, (__bridge void *)bsmall, nullptr, (__bridge void *)by) == FTQ_E_BUFFER_TOO_SMALL,
+                   "moe ex: EXPERT bias span covers n_logical_experts rows");
+            MCHECK(mcall(t_up, nullptr, &ep2, (__bridge void *)bb, nullptr, (__bridge void *)bids) == FTQ_E_INVALID_ARG,
+                   "moe ex: y aliasing ids rejected");
+            [ec commit];
+            [ec waitUntilCompleted];
+        }
+
+        struct MoeCase {
+            const char *name;
+            uint32_t glu, ep_flags, bk, gbk;
+            int kind;   /* 0 single, 1 dual, 2 packed, 3 rotated dual, 4 rotated single, 5/6/7 uniform single/dual/packed */
+            int alias;  /* 1 = bias == y in-place residual */
+        };
+        const MoeCase mcases[] = {
+            {"moe single+expert", FTQ_GLU_NONE, 0u, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE, 0, 0},
+            {"moe single+residual", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 0, 1},
+            {"moe dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_EXPERT, 1, 0},
+            {"moe dual geglu full", FTQ_GLU_GEGLU, 0u, FTQ_BIAS_FULL, FTQ_BIAS_FULL, 1, 0},
+            {"moe packed swiglu_oai", FTQ_GLU_SWIGLU_OAI, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_EXPERT, FTQ_BIAS_BCAST, 2, 0},
+            {"moe packed swapped geglu_erf", FTQ_GLU_GEGLU_ERF, FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED,
+             FTQ_BIAS_NONE, FTQ_BIAS_NONE, 2, 0},
+            {"moe rotated dual swiglu_clamp", FTQ_GLU_SWIGLU_CLAMP, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 3, 0},
+            {"moe rotated single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 4, 0},
+            {"moe uniform single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 5, 0},
+            {"moe uniform dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_EXPERT, 6, 0},
+            {"moe uniform packed geglu", FTQ_GLU_GEGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE, 7, 0},
+        };
+        auto tbl_a = [&](int kind) -> const ftq_metal_moe_table * {
+            const ftq_metal_moe_table *m[8] = {t_up, t_up, t_pk, t_upr, t_upr, t_uni, t_uni, t_unipk};
+            return m[kind];
+        };
+        auto tbl_g = [&](int kind) -> const ftq_metal_moe_table * {
+            return kind == 1 ? t_gate : (kind == 3 ? t_gater : (kind == 6 ? t_unig : nullptr));
+        };
+        auto host_a = [&](int kind) -> std::vector<ftq::OwnedTensor> & {
+            std::vector<ftq::OwnedTensor> *m[8] = {&up_s, &up_s, &pk_s, &upr_s, &upr_s, &uni_s, &uni_s, &unipk_s};
+            return *m[kind];
+        };
+        auto host_g = [&](int kind) -> std::vector<ftq::OwnedTensor> * {
+            return kind == 1 ? &up_s : (kind == 3 ? &upr_s : (kind == 6 ? &uni_s : nullptr));
+        };
+
+        struct MoeIo {
+            uint32_t T, nx, ld_xs, ld_xt, ld_ys, ld_yt, ld_bs, ld_bt;
+            bool use_e2s;
+            std::vector<int32_t> ids;
+            std::vector<float> hx, hb, hg, yinit;
+            id<MTLBuffer> bids, bx, by, bb, bg;
+        };
+        auto setup_io = [&](MoeIo &io, const MoeCase &cs, uint32_t T, uint32_t seed, uint32_t nx = 1u,
+                            bool use_e2s = true) {
+            io.T = T;
+            io.nx = nx;
+            io.use_e2s = use_e2s;
+            io.ld_xs = MC + 3u;
+            io.ld_xt = nx * io.ld_xs + 1u;
+            io.ld_ys = MR + 6u;
+            io.ld_yt = TOPK * io.ld_ys + 2u;
+            io.ld_bs = (cs.alias == 1) ? io.ld_ys : MR + 4u;
+            io.ld_bt = (cs.alias == 1) ? io.ld_yt : TOPK * io.ld_bs + 4u;
+            io.ids.resize((size_t)T * TOPK);
+            for (uint32_t t = 0; t < T; ++t)
+                for (uint32_t k = 0; k < TOPK; ++k) {
+                    const uint32_t n_ids = use_e2s ? NL : NS;
+                    int32_t id = (int32_t)((t * 3u + k * 7u + seed) % (n_ids + 1u));
+                    if (id == (int32_t)n_ids) id = -1;           /* negative id -> missing */
+                    if ((t + k) % 11u == 5u) id = (int32_t)n_ids + 3; /* out of range -> missing */
+                    io.ids[(size_t)t * TOPK + k] = id;
+                }
+            io.hx.assign((size_t)T * io.ld_xt, 0.0f);
+            fill(io.hx, seed + T, 0.3f);
+            auto bias_len = [&](uint32_t kind, uint32_t ld_s, uint32_t ld_t) -> size_t {
+                if (kind == FTQ_BIAS_BCAST) return MR;
+                if (kind == FTQ_BIAS_EXPERT) return (size_t)(use_e2s ? NL : NS) * ld_s;
+                if (kind == FTQ_BIAS_FULL) return (size_t)(T - 1u) * ld_t + (size_t)(TOPK - 1u) * ld_s + MR;
+                return 0u;
+            };
+            io.hb.assign(bias_len(cs.bk, io.ld_bs, io.ld_bt), 0.0f);
+            io.hg.assign(bias_len(cs.gbk, io.ld_bs, io.ld_bt), 0.0f);
+            fill(io.hb, 5u, 0.2f);
+            fill(io.hg, 9u, 0.2f);
+            io.yinit.assign((size_t)T * io.ld_yt, kSent);
+            if (cs.alias == 1) {
+                for (uint32_t t = 0; t < T; ++t)
+                    for (uint32_t k = 0; k < TOPK; ++k)
+                        for (uint32_t r = 0; r < MR; ++r)
+                            io.yinit[(size_t)t * io.ld_yt + (size_t)k * io.ld_ys + r] =
+                                io.hb[(size_t)t * io.ld_bt + (size_t)k * io.ld_bs + r];
+            }
+            io.bids = newbuf(io.ids.size() * 4u);
+            io.bx = newbuf(io.hx.size() * 4u);
+            io.by = newbuf(io.yinit.size() * 4u);
+            io.bb = io.hb.empty() ? nil : newbuf(io.hb.size() * 4u);
+            io.bg = io.hg.empty() ? nil : newbuf(io.hg.size() * 4u);
+            std::memcpy(io.bids.contents, io.ids.data(), io.ids.size() * 4u);
+            std::memcpy(io.bx.contents, io.hx.data(), io.hx.size() * 4u);
+            std::memcpy(io.by.contents, io.yinit.data(), io.yinit.size() * 4u);
+            if (io.bb) std::memcpy(io.bb.contents, io.hb.data(), io.hb.size() * 4u);
+            if (io.bg) std::memcpy(io.bg.contents, io.hg.data(), io.hg.size() * 4u);
+        };
+        auto make_desc = [&](const MoeIo &io, uint32_t flags) {
+            ftq_moe_gemm_desc d{};
+            d.struct_size = sizeof(d);
+            d.flags = flags;
+            d.n_tokens = io.T;
+            d.top_k = TOPK;
+            d.n_x_slots = io.nx;
+            d.n_logical_experts = io.use_e2s ? NL : 0u;
+            d.x_slot_stride_bytes = (uint64_t)io.ld_xs * 4u;
+            d.x_token_stride_bytes = (uint64_t)io.ld_xt * 4u;
+            d.y_slot_stride_bytes = (uint64_t)io.ld_ys * 4u;
+            d.y_token_stride_bytes = (uint64_t)io.ld_yt * 4u;
+            return d;
+        };
+        auto make_ep = [&](const MoeCase &cs, const MoeIo &io) {
+            ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk, cs.gbk);
+            if (cs.bk == FTQ_BIAS_FULL || cs.bk == FTQ_BIAS_EXPERT) ep.bias_row_stride_bytes = (uint64_t)io.ld_bs * 4u;
+            if (cs.bk == FTQ_BIAS_FULL) ep.bias_token_stride_bytes = (uint64_t)io.ld_bt * 4u;
+            if (cs.gbk == FTQ_BIAS_FULL || cs.gbk == FTQ_BIAS_EXPERT) ep.gate_bias_row_stride_bytes = (uint64_t)io.ld_bs * 4u;
+            if (cs.gbk == FTQ_BIAS_FULL) ep.gate_bias_token_stride_bytes = (uint64_t)io.ld_bt * 4u;
+            return ep;
+        };
+        auto encode_case = [&](id<MTLCommandBuffer> cmd, const MoeCase &cs, MoeIo &io, uint32_t flags) -> ftq_status {
+            const ftq_metal_moe_table *ta = tbl_a(cs.kind);
+            const ftq_metal_moe_table *tg = tbl_g(cs.kind);
+            ftq_moe_gemm_desc d = make_desc(io, flags);
+            ftq_epilogue_desc ep = make_ep(cs, io);
+            void *bias = cs.alias == 1 ? (__bridge void *)io.by : (io.bb ? (__bridge void *)io.bb : nullptr);
+            return ftq_metal_encode_moe_gemm_f32_ex(ctx, ta, tg, (__bridge void *)cmd, &d, (__bridge void *)io.bids, 0u,
+                                                    io.use_e2s ? (__bridge void *)b_e2s : nullptr, 0u,
+                                                    (__bridge void *)io.bx, 0u, bias, 0u,
+                                                    io.bg ? (__bridge void *)io.bg : nullptr, 0u, &ep,
+                                                    (__bridge void *)io.by, 0u);
+        };
+        auto verify_case = [&](const MoeCase &cs, const MoeIo &io, uint32_t flags) -> int {
+            const bool skip = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
+            const uint32_t n_pairs = io.T * TOPK;
+            const bool fp16 = (flags & FTQ_GEMM_ALLOW_FP16) && (n_pairs > NS || io.T >= 16u);
+            const float rel = fp16 ? 3e-2f : 3e-4f;
+            const float *gy = (const float *)io.by.contents;
+            std::vector<ftq::OwnedTensor> &A = host_a(cs.kind);
+            std::vector<ftq::OwnedTensor> *G = host_g(cs.kind);
+            const bool packed = (cs.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+            const bool swapped = (cs.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+            for (uint32_t t = 0; t < io.T; ++t) {
+                for (uint32_t k = 0; k < TOPK; ++k) {
+                    int32_t raw = io.ids[(size_t)t * TOPK + k];
+                    int32_t slot = io.use_e2s ? ((raw >= 0 && (uint32_t)raw < NL) ? h_e2s[raw] : -1)
+                                              : ((raw >= 0 && (uint32_t)raw < NS) ? raw : -1);
+                    const float *yp = gy + (size_t)t * io.ld_yt + (size_t)k * io.ld_ys;
+                    const float *y0 = io.yinit.data() + (size_t)t * io.ld_yt + (size_t)k * io.ld_ys;
+                    for (uint32_t r = MR; r < io.ld_ys; ++r)
+                        MCHECK(yp[r] == y0[r], "moe ex leaves y slot padding untouched");
+                    if (slot < 0) {
+                        for (uint32_t r = 0; r < MR; ++r) {
+                            if (skip) MCHECK(yp[r] == y0[r], "moe ex SKIP_MISSING preserves y");
+                            else MCHECK(yp[r] == 0.0f, "moe ex missing pair zeroed");
+                        }
+                        continue;
+                    }
+                    const float *xp = io.hx.data() + (size_t)t * io.ld_xt + (size_t)(k % io.nx) * io.ld_xs;
+                    auto bias_row = [&](uint32_t kind, const std::vector<float> &h) -> const float * {
+                        if (kind == FTQ_BIAS_BCAST) return h.data();
+                        if (kind == FTQ_BIAS_EXPERT) return h.data() + (size_t)raw * io.ld_bs;
+                        if (kind == FTQ_BIAS_FULL) return h.data() + (size_t)t * io.ld_bt + (size_t)k * io.ld_bs;
+                        return nullptr;
+                    };
+                    ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST,
+                                                   cs.gbk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST);
+                    auto av = A[slot].view();
+                    ftq_tensor gv{};
+                    if (G) gv = (*G)[((uint32_t)slot + GROT) % NS].view();
+                    std::vector<float> ref(MR), uu(av.fmt.rows), gg(MR, 0.0f);
+                    MCHECK(ftq_gemm_f32_ex(&av, G ? &gv : nullptr, 1u, xp, (ptrdiff_t)MC * 4, bias_row(cs.bk, io.hb),
+                                           bias_row(cs.gbk, io.hg), &ep, ref.data(), (ptrdiff_t)MR * 4, nullptr) == FTQ_OK,
+                           "moe ex cpu reference");
+                    MCHECK(ftq_gemv_f32(&av, xp, uu.data(), nullptr) == FTQ_OK, "moe ex cpu up");
+                    if (G) MCHECK(ftq_gemv_f32(&gv, xp, gg.data(), nullptr) == FTQ_OK, "moe ex cpu gate");
+                    for (uint32_t r = 0; r < MR; ++r) {
+                        float u = std::fabs(uu[(packed && !swapped ? MR : 0u) + r]);
+                        float g = 0.0f;
+                        if (cs.glu != FTQ_GLU_NONE) g = std::fabs(packed ? uu[(swapped ? MR : 0u) + r] : gg[r]);
+                        float scale = 1.0f + u + g + u * g;
+                        if (!(std::isfinite(yp[r]) && std::fabs(yp[r] - ref[r]) <= rel * scale)) {
+                            std::fprintf(stderr, "moe case %s T=%u flags=%u t=%u k=%u r=%u gpu=%.7g ref=%.7g\n", cs.name,
+                                         io.T, flags, t, k, r, yp[r], ref[r]);
+                            MCHECK(false, "moe ex parity");
+                        }
+                    }
+                }
+            }
+            return 0;
+        };
+
+        for (const MoeCase &cs : mcases) {
+            for (uint32_t T : {1u, 40u}) {
+                for (uint32_t skip : {0u, (uint32_t)FTQ_MOE_SKIP_MISSING}) {
+                    for (uint32_t f16 : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                        for (int force = 0; force < ((f16 && T > 1u) ? 2 : 1); ++force) {
+                            const uint32_t flags = skip | f16;
+                            MoeIo io;
+                            setup_io(io, cs, T, 17u + T + skip);
+                            if (force) setenv("FTQ_METAL_EPILOGUE_FORCE_MMA", "1", 1);
+                            id<MTLCommandBuffer> cmd = [q commandBuffer];
+                            ftq_status st = encode_case(cmd, cs, io, flags);
+                            if (force) unsetenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
+                            if (st != FTQ_OK) std::fprintf(stderr, "moe case %s T=%u flags=%u -> %d\n", cs.name, T, flags, (int)st);
+                            MCHECK(st == FTQ_OK, "moe ex encode ok");
+                            [cmd commit];
+                            [cmd waitUntilCompleted];
+                            MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "moe ex cmd completed");
+                            if (verify_case(cs, io, flags) != 0) return 1;
+                        }
+                    }
+                }
+            }
+        }
+        /* n_x_slots == top_k (per-slot x rows) and EXPERT bias indexed by raw slot id (no expert_to_slot). */
+        for (int ci : {0, 2, 4, 6, 9}) {
+            for (uint32_t T : {1u, 40u}) {
+                for (uint32_t f16 : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                    MoeIo io;
+                    setup_io(io, mcases[ci], T, 29u + T, TOPK, false);
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(encode_case(cmd, mcases[ci], io, f16) == FTQ_OK, "moe ex nx=top_k / no-e2s encode ok");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "moe ex nx=top_k cmd completed");
+                    if (verify_case(mcases[ci], io, f16) != 0) return 1;
+                }
+            }
+        }
+        std::printf("[INFO] 15c. MoE fused epilogue parity (single/dual/packed, BCAST/FULL/EXPERT, missing/SKIP, T=1/40) verified\n");
+
+        /* 15d. Concurrent encoder borrowing: dense dual + MoE decode + grouped MoE GLU in one concurrent encoder */
+        {
+            const MoeCase &c_dual = mcases[2];
+            const MoeCase &c_pk = mcases[4];
+            MoeIo io_dec, io_grp;
+            setup_io(io_dec, c_dual, 2u, 3u);
+            setup_io(io_grp, c_pk, 40u, 4u);
+            const uint32_t M = 6u, R = 64u;
+            std::vector<float> hx((size_t)M * EC);
+            fill(hx, 123u, 0.3f);
+            std::vector<float> hbias(R);
+            fill(hbias, 7u, 0.1f);
+            id<MTLBuffer> bx = newbuf(hx.size() * 4u), by = newbuf((size_t)M * R * 4u), bb = newbuf(R * 4u);
+            std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+            std::memcpy(bb.contents, hbias.data(), R * 4u);
+            ftq_epilogue_desc ep = ep_init(FTQ_GLU_GEGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE);
+
+            id<MTLCommandBuffer> cmd = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            MCHECK(enc != nil, "ep concurrent encoder");
+            MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)cmd, (__bridge void *)enc, 1u) == FTQ_OK, "ep set_encoder");
+            MCHECK(ftq_metal_encode_gemm_f32_ex(ctx, base.dev[0], base.dev[1], (__bridge void *)cmd, M, (__bridge void *)bx,
+                                                0u, 0, (__bridge void *)bb, 0u, nullptr, 0u, &ep, (__bridge void *)by, 0u, 0,
+                                                FTQ_GEMM_DEFAULT) == FTQ_OK,
+                   "ep conc dense dual");
+            MCHECK(encode_case(cmd, c_dual, io_dec, 0u) == FTQ_OK, "ep conc moe decode dual");
+            MCHECK(encode_case(cmd, c_pk, io_grp, FTQ_GEMM_ALLOW_FP16) == FTQ_OK, "ep conc moe grouped packed");
+            MoeIo io_rot;
+            setup_io(io_rot, mcases[6], 3u, 5u);
+            MCHECK(encode_case(cmd, mcases[6], io_rot, 0u) == FTQ_OK, "ep conc moe general path");
+            MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)cmd, nullptr, 0u) == FTQ_OK, "ep clear encoder");
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "ep conc cmd completed");
+
+            auto wv = base.host[0].view();
+            auto gv = base.host[1].view();
+            std::vector<float> yref((size_t)M * R);
+            MCHECK(ftq_gemm_f32_ex(&wv, &gv, M, hx.data(), (ptrdiff_t)EC * 4, hbias.data(), nullptr, &ep, yref.data(),
+                                   (ptrdiff_t)R * 4, nullptr) == FTQ_OK,
+                   "ep conc dense cpu");
+            const float *gy = (const float *)by.contents;
+            for (size_t i = 0; i < yref.size(); ++i)
+                MCHECK(std::fabs(gy[i] - yref[i]) <= 3e-4f * (1.0f + std::fabs(yref[i])) + 1e-3f, "ep conc dense parity");
+            if (verify_case(c_dual, io_dec, 0u) != 0) return 1;
+            if (verify_case(c_pk, io_grp, FTQ_GEMM_ALLOW_FP16) != 0) return 1;
+            if (verify_case(mcases[6], io_rot, 0u) != 0) return 1;
+        }
+
+        ftq_metal_moe_table_destroy(t_up);
+        ftq_metal_moe_table_destroy(t_gate);
+        ftq_metal_moe_table_destroy(t_pk);
+        ftq_metal_moe_table_destroy(t_upr);
+        ftq_metal_moe_table_destroy(t_gater);
+        ftq_metal_moe_table_destroy(t_uni);
+        ftq_metal_moe_table_destroy(t_unig);
+        ftq_metal_moe_table_destroy(t_unipk);
+    }
+
+    for (ftq_metal_tensor *t : base.dev) ftq_metal_tensor_destroy(t);
+    std::printf("[PASS] 15. Metal fused epilogue API (validation, dense/MoE parity, concurrent encoder) verified\n");
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_metal_interop(void) {
@@ -1578,6 +2354,8 @@ int ftq_test_metal_interop(void) {
             ftq_metal_moe_table_destroy(tbl_strided);
             ftq_metal_moe_table_destroy(tbl_tight);
         }
+
+        if (ep_run_section15(dev, ctx) != 0) return 1;
 
         ftq_metal_destroy(ctx);
         std::printf("[PASS] 6b. Metal zero-copy interop & regression suite (frac nc36/40/44, all rot decode, ScratchPool/dequant concurrency, overflow) verified\n");

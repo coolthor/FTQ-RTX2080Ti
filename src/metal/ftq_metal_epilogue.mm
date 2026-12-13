@@ -1,0 +1,2430 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+// FTQ Apple Metal backend: fused post-GEMM epilogue (bias / residual add and dual / packed GLU).
+// Contract mirrors ftq_gemm_f32_ex (CPU reference) and the CUDA *_ex entry points. Fused kernels read
+// x once for both GLU branches and write only out_rows to y (no intermediate gate/up DRAM buffers);
+// rotated-output weights, x/y aliasing and incompatible gate tables use a validated general path
+// (nested public GEMM calls into scratch followed by one epilogue kernel).
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+
+#include "ftq/ftq_metal.h"
+#include "ftq_internal.hpp"
+#include "ftq_metal_bridge.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+@interface FTQEpilogueState : NSObject {
+@public
+    std::mutex mu;
+    bool tried;
+    bool ok;
+    bool mmaTgMemOk;
+    id<MTLLibrary> lib;
+    id<MTLLibrary> libTensor;
+    id<MTLComputePipelineState> applyDense, applyMoe;
+    NSMutableDictionary<NSNumber *, NSArray *> *pipes; /* rate key -> specialised fused pipelines */
+}
+@end
+@implementation FTQEpilogueState
+@end
+
+namespace {
+
+namespace br = ftq_metal_bridge;
+using Buffer = id<MTLBuffer>;
+using Pipeline = id<MTLComputePipelineState>;
+using Command = id<MTLCommandBuffer>;
+using Encoder = id<MTLComputeCommandEncoder>;
+
+/* ---------- Host mirrors of the MSL argument structs ---------- */
+
+struct EpDenseArgs {
+    uint32_t mode;       /* 0 = single weight (+bias), 1 = GLU (A = up, B = gate) */
+    uint32_t glu_op;
+    float glu_alpha;     /* resolved defaults */
+    float glu_limit;
+    uint32_t bias_kind;
+    uint32_t gbias_kind;
+    uint32_t out_rows;
+    uint32_t batch;
+    uint32_t xa_limit;
+    uint32_t xb_limit;
+    uint32_t x_shared;
+    uint32_t b_lut_same;
+    uint32_t a_k_tiles;
+    uint32_t a_lshift;
+    uint32_t a_lmask;
+    uint32_t a_tr_off;
+    uint32_t b_k_tiles;
+    uint32_t b_lshift;
+    uint32_t b_lmask;
+    uint32_t b_tr_off;
+    uint32_t pc;
+    uint32_t pad0, pad1, pad2;
+    uint64_t ld_xa;
+    uint64_t ld_xb;
+    uint64_t ld_y;
+    uint64_t bias_row_s;  /* elements */
+    uint64_t gbias_row_s; /* elements */
+    uint64_t pad3;
+};
+static_assert(sizeof(EpDenseArgs) == 144, "EpDenseArgs layout");
+
+struct EpMoeArgs {
+    uint32_t mode;
+    uint32_t glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint32_t bias_kind;
+    uint32_t gbias_kind;
+    uint32_t out_rows;
+    uint32_t a_tr_off;
+    uint32_t b_tr_off;
+    uint32_t b_lut_same;
+    uint32_t pad0, pad1;
+    uint64_t bias_row_s; /* elements */
+    uint64_t bias_tok_s;
+    uint64_t gbias_row_s;
+    uint64_t gbias_tok_s;
+};
+static_assert(sizeof(EpMoeArgs) == 80, "EpMoeArgs layout");
+
+struct EpApplyArgs {
+    uint32_t glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint32_t bias_kind;
+    uint32_t gbias_kind;
+    uint32_t out_rows;
+    uint32_t n_rows;      /* dense batch or MoE n_pairs */
+    uint32_t u_off;
+    uint32_t g_off;
+    uint32_t has_g;
+    uint32_t skip_missing;
+    uint32_t u_from_y;    /* MoE: up/residual source is y itself (addressed by token/slot strides) */
+    uint64_t ld_u;
+    uint64_t ld_g;
+    uint64_t ld_y;        /* dense only (elements) */
+    uint64_t bias_row_s;
+    uint64_t bias_tok_s;
+    uint64_t gbias_row_s;
+    uint64_t gbias_tok_s;
+    uint64_t pad0;
+};
+static_assert(sizeof(EpApplyArgs) == 112, "EpApplyArgs layout");
+
+/* Mirrors MetalMoeArgs in ftq_metal.mm / shader_common (consumed by the shared routing kernels). */
+struct MoeArgsMirror {
+    uint32_t n_pairs;
+    uint32_t top_k;
+    uint32_t n_x_slots;
+    uint32_t n_slots;
+    uint32_t n_logical_experts;
+    uint32_t valid_rows;
+    uint32_t valid_cols;
+    uint32_t flags;
+    uint64_t ids_slot_s;
+    uint64_t ids_tok_s;
+    uint64_t x_slot_s;
+    uint64_t x_tok_s;
+    uint64_t y_slot_s;
+    uint64_t y_tok_s;
+    uint32_t x_is_rot_buf;
+    uint32_t y_is_rot_buf;
+    uint32_t pc_max;
+    uint32_t pr_max;
+    uint32_t max_m_tiles;
+    uint32_t pad2;
+};
+static_assert(sizeof(MoeArgsMirror) == 104, "MoeArgsMirror must match MetalMoeArgs");
+
+struct MoeTileMirror {
+    uint32_t slot, pos_start, m_len, pad;
+};
+static_assert(sizeof(MoeTileMirror) == 16, "MoeTileMirror must match MetalMoeTile");
+
+/* ---------- MSL sources (appended after the core shader_common prelude) ---------- */
+
+constexpr char ep_shader_common[] = R"FTQ(
+struct EpDenseArgs {
+    uint  mode;
+    uint  glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint  bias_kind;
+    uint  gbias_kind;
+    uint  out_rows;
+    uint  batch;
+    uint  xa_limit;
+    uint  xb_limit;
+    uint  x_shared;
+    uint  b_lut_same;
+    uint  a_k_tiles;
+    uint  a_lshift;
+    uint  a_lmask;
+    uint  a_tr_off;
+    uint  b_k_tiles;
+    uint  b_lshift;
+    uint  b_lmask;
+    uint  b_tr_off;
+    uint  pc;
+    uint  pad0, pad1, pad2;
+    ulong ld_xa;
+    ulong ld_xb;
+    ulong ld_y;
+    ulong bias_row_s;
+    ulong gbias_row_s;
+    ulong pad3;
+};
+
+struct EpMoeArgs {
+    uint  mode;
+    uint  glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint  bias_kind;
+    uint  gbias_kind;
+    uint  out_rows;
+    uint  a_tr_off;
+    uint  b_tr_off;
+    uint  b_lut_same;
+    uint  pad0, pad1;
+    ulong bias_row_s;
+    ulong bias_tok_s;
+    ulong gbias_row_s;
+    ulong gbias_tok_s;
+};
+
+struct EpApplyArgs {
+    uint  glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint  bias_kind;
+    uint  gbias_kind;
+    uint  out_rows;
+    uint  n_rows;
+    uint  u_off;
+    uint  g_off;
+    uint  has_g;
+    uint  skip_missing;
+    uint  u_from_y;
+    ulong ld_u;
+    ulong ld_g;
+    ulong ld_y;
+    ulong bias_row_s;
+    ulong bias_tok_s;
+    ulong gbias_row_s;
+    ulong gbias_tok_s;
+    ulong pad0;
+};
+
+// Rate / LUT parameters: function constants when the pipeline is specialised for one shared
+// (nc, fine_bits, LUT entries) key; runtime values from tile rows / slots / args otherwise.
+#define EP_NC(rt) (variable_rate ? uint(rt) : uint(static_nc))
+#define EP_FB(rt) (variable_rate ? uint(rt) : uint(static_fine_bits))
+#define EP_LSHIFT(rt) (variable_rate ? uint(rt) : lut_shift)
+#define EP_LMASK(rt) (variable_rate ? uint(rt) : lut_mask)
+
+// Abramowitz & Stegun 7.1.26 (|err| <= 1.5e-7); MSL has no erf builtin.
+inline float ep_erf(float x) {
+    float ax = fabs(x);
+    float t = 1.0f / fma(0.3275911f, ax, 1.0f);
+    float poly = t * fma(t, fma(t, fma(t, fma(t, 1.061405429f, -1.453152027f), 1.421413741f), -0.284496736f),
+                         0.254829592f);
+    float r = 1.0f - poly * exp(-ax * ax);
+    return copysign(r, x);
+}
+
+inline float ep_glu(uint op, float g, float u, float alpha, float limit) {
+    switch (op) {
+        case 1u:
+            return (g / (1.0f + exp(-g))) * u;
+        case 2u:
+            return 0.5f * g * (1.0f + tanh(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
+        case 3u:
+            return 0.5f * g * (1.0f + ep_erf(g * 0.70710678118654752440f)) * u;
+        case 4u:
+            g = fmin(g, limit);
+            u = fmax(fmin(u, limit), -limit);
+            return (g / (1.0f + exp(-g * alpha))) * (1.0f + u);
+        case 5u:
+            g = fmin(g, limit);
+            u = fmax(fmin(u, limit), -limit);
+            return (g / (1.0f + exp(-g))) * u;
+        default:
+            return u;
+    }
+}
+
+inline float ep_bias_dense(device const float *b, uint kind, ulong row_s, uint m, uint r) {
+    if (kind == 0u) return 0.0f;
+    if (kind == 1u) return b[r];
+    return b[ulong(m) * row_s + r];
+}
+
+inline float ep_bias_moe(device const float *b, uint kind, ulong row_s, ulong tok_s,
+                         uint t, uint s, int raw_id, uint r) {
+    if (kind == 0u) return 0.0f;
+    if (kind == 1u) return b[r];
+    if (kind == 3u) return b[ulong(uint(raw_id)) * row_s + r];
+    return b[ulong(t) * tok_s + ulong(s) * row_s + r];
+}
+
+inline int ep_load_raw_id(device const int *ids, constant MetalMoeArgs &ma, uint t, uint s) {
+    return *(device const int *)((device const uchar *)ids + ulong(t) * ma.ids_tok_s + ulong(s) * ma.ids_slot_s);
+}
+
+inline int ep_resolve_slot(int raw_id, device const int *e2s, constant MetalMoeArgs &ma,
+                           device const MetalMoeSlot *slots) {
+    int slot = raw_id;
+    if (ma.n_logical_experts > 0u) {
+        if (raw_id < 0 || uint(raw_id) >= ma.n_logical_experts) return -1;
+        slot = e2s[raw_id];
+    }
+    if (slot < 0 || uint(slot) >= ma.n_slots) return -1;
+    if (slots[slot].valid == 0u) return -1;
+    return slot;
+}
+
+inline device float *ep_moe_y_row(device float *y, constant MetalMoeArgs &ma, uint t, uint s) {
+    return (device float *)((device uchar *)y + ulong(t) * ma.y_tok_s + ulong(s) * ma.y_slot_s);
+}
+)FTQ";
+
+constexpr char ep_shader_main[] = R"FTQ(
+#include <metal_simdgroup_matrix>
+
+// Decode the 16 weights of tile row r (columns 0..15 as 8 float pairs) with runtime rate parameters.
+inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut2, uint r, uint half_base,
+                            uint prev_lane, uint nc, uint fb, float delta, thread const RingRowPlan &rp,
+                            uint lshift, uint lmask, thread float2 *w) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb) {
+        device const uint *plane = tile + (nc >> 1);
+        if (fb & 4u) {
+            f4_lo = plane[r];
+            f4_hi = plane[16u + r];
+            plane += 32;
+        }
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
+    float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        float2 v = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
+        if (fb) {
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint w4 = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w4, w4 >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w2 = f2_w >> (4u * p);
+                u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w1 = f1_m >> (2u * p);
+                u |= (uint2(w1, w1 >> 1u) & 1u) << (fb & 6u);
+            }
+            v = fma(float2(u) - bias, delta, v);
+        }
+        w[p] = v;
+    }
+}
+
+inline void ep_load_x16(device const float *xrow, uint c0, uint limit, thread float4 *xv) {
+    if (c0 + 16u <= limit && (ulong(xrow + c0) & 15ull) == 0ull) {
+        device const float4 *p4 = (device const float4 *)(xrow + c0);
+        xv[0] = p4[0];
+        xv[1] = p4[1];
+        xv[2] = p4[2];
+        xv[3] = p4[3];
+    } else {
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            #pragma unroll
+            for (uint e = 0u; e < 4u; ++e) {
+                uint c = c0 + 4u * j + e;
+                xv[j][e] = (c < limit) ? xrow[c] : 0.0f;
+            }
+        }
+    }
+}
+
+inline float ep_dot16(thread const float2 *w, thread const float4 *xv) {
+    float2 hc(0.0f);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        hc = fma(w[2u * j], xv[j].xy, hc);
+        hc = fma(w[2u * j + 1u], xv[j].zw, hc);
+    }
+    return hc.x + hc.y;
+}
+
+// Fused F32 dense GEMV/GEMM + epilogue: 16 output rows x MB batch rows per TG, 128 threads (4 SGs).
+// GLU mode decodes the up (A) and gate (B) tile rows for the same output rows and reads x once.
+template <uint MB>
+inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate *rr_a,
+                              device const uint4 *lut_a, device const float *sc_a,
+                              device const uint *pay_b, device const TileRowRate *rr_b,
+                              device const uint4 *lut_b, device const float *sc_b,
+                              device const float *xa, device const float *xb,
+                              device const float *bias, device const float *gbias,
+                              device float *y, constant EpDenseArgs &ea,
+                              threadgroup uint4 *tab_a, threadgroup uint4 *tab_b,
+                              threadgroup float *part_a, threadgroup float *part_b,
+                              uint2 group, uint sg, uint lane) {
+    const bool glu = ea.mode != 0u;
+    const bool own_b = glu && (ea.b_lut_same == 0u);
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
+    if (own_b) {
+        for (uint i = tid; i <= EP_LMASK(ea.b_lmask) / 4u; i += 128u) tab_b[i] = lut_b[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uint *l2a = (threadgroup const uint *)tab_a;
+    threadgroup const uint *l2b = own_b ? (threadgroup const uint *)tab_b : l2a;
+
+    uint r = lane & 15u;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    uint m_base = group.y * MB;
+    uint m_cnt = min(MB, ea.batch - m_base);
+    uint tr = group.x;
+
+    TileRowRate ra = rr_a[ea.a_tr_off + tr];
+    uint nca = EP_NC(ra.nc), fba = EP_FB(ra.fine_bits), swa = nca / 2u + 8u * fba;
+    RingRowPlan rpa{};
+    if (nca != 32u && nca <= 48u) rpa = make_ring_row_plan(r, nca);
+    TileRowRate rb{};
+    uint ncb = 0u, fbb = 0u, swb = 0u;
+    RingRowPlan rpb{};
+    if (glu) {
+        rb = rr_b[ea.b_tr_off + tr];
+        ncb = EP_NC(rb.nc);
+        fbb = EP_FB(rb.fine_bits);
+        swb = ncb / 2u + 8u * fbb;
+        if (ncb != 32u && ncb <= 48u) rpb = make_ring_row_plan(r, ncb);
+    }
+    device const uint *ta = pay_a + ra.word_offset;
+    device const uint *tb = pay_b + rb.word_offset;
+
+    float acc_a[MB], acc_b[MB];
+    #pragma unroll
+    for (uint m = 0u; m < MB; ++m) {
+        acc_a[m] = 0.0f;
+        acc_b[m] = 0.0f;
+    }
+    for (uint k = 2u * sg + (lane >> 4); k < ea.a_k_tiles; k += 8u) {
+        // Keep only one decoded tile row live at a time (register pressure dominates the dual-branch decode).
+        uint c0 = k * 16u;
+        float2 w[8];
+        ep_decode_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
+                        EP_LSHIFT(ea.a_lshift), EP_LMASK(ea.a_lmask), w);
+        if (MB == 1u) {
+            float4 xv[4];
+            ep_load_x16(xa + ulong(m_base) * ea.ld_xa, c0, ea.xa_limit, xv);
+            acc_a[0] += ep_dot16(w, xv);
+            if (glu) {
+                ep_decode_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
+                                EP_LSHIFT(ea.b_lshift), EP_LMASK(ea.b_lmask), w);
+                if (ea.x_shared == 0u) ep_load_x16(xb + ulong(m_base) * ea.ld_xb, c0, ea.xb_limit, xv);
+                acc_b[0] += ep_dot16(w, xv);
+            }
+        } else {
+            #pragma unroll
+            for (uint m = 0u; m < MB; ++m) {
+                if (m < m_cnt) {
+                    float4 xv[4];
+                    ep_load_x16(xa + ulong(m_base + m) * ea.ld_xa, c0, ea.xa_limit, xv);
+                    acc_a[m] += ep_dot16(w, xv);
+                }
+            }
+            if (glu) {
+                ep_decode_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
+                                EP_LSHIFT(ea.b_lshift), EP_LMASK(ea.b_lmask), w);
+                device const float *xbase = (ea.x_shared != 0u) ? xa : xb;
+                const ulong ldb = (ea.x_shared != 0u) ? ea.ld_xa : ea.ld_xb;
+                const uint limb = (ea.x_shared != 0u) ? ea.xa_limit : ea.xb_limit;
+                #pragma unroll
+                for (uint m = 0u; m < MB; ++m) {
+                    if (m < m_cnt) {
+                        float4 xv[4];
+                        ep_load_x16(xbase + ulong(m_base + m) * ldb, c0, limb, xv);
+                        acc_b[m] += ep_dot16(w, xv);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0u; m < MB; ++m) {
+        acc_a[m] += simd_shuffle_xor(acc_a[m], 16u);
+        if (glu) acc_b[m] += simd_shuffle_xor(acc_b[m], 16u);
+        if (lane < 16u) {
+            part_a[(sg * MB + m) * 16u + r] = acc_a[m];
+            if (glu) part_b[(sg * MB + m) * 16u + r] = acc_b[m];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < MB * 16u; idx += 128u) {
+        uint m = idx >> 4;
+        uint rr = idx & 15u;
+        uint o = 16u * tr + rr;
+        if (m >= m_cnt || o >= ea.out_rows) continue;
+        uint mg = m_base + m;
+        float sa = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) sa += part_a[(i * MB + m) * 16u + rr];
+        float u = sa * sc_a[16u * ea.a_tr_off + o] + ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+        float val = u;
+        if (glu) {
+            float sb = 0.0f;
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) sb += part_b[(i * MB + m) * 16u + rr];
+            float g = sb * sc_b[16u * ea.b_tr_off + o] + ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
+            val = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
+        }
+        y[ulong(mg) * ea.ld_y + o] = val;
+    }
+}
+
+#define EP_DENSE_F32_KERNEL(NAME, MB)                                                                    \
+kernel void NAME(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],   \
+                 device const uint4 *lut_a [[buffer(2)]], device const float *sc_a [[buffer(3)]],        \
+                 device const uint *pay_b [[buffer(4)]], device const TileRowRate *rr_b [[buffer(5)]],   \
+                 device const uint4 *lut_b [[buffer(6)]], device const float *sc_b [[buffer(7)]],        \
+                 device const float *xa [[buffer(8)]], device const float *xb [[buffer(9)]],             \
+                 device const float *bias [[buffer(10)]], device const float *gbias [[buffer(11)]],      \
+                 device float *y [[buffer(12)]], constant EpDenseArgs &ea [[buffer(13)]],                \
+                 uint2 group [[threadgroup_position_in_grid]],                                           \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {  \
+    threadgroup uint4 tab_a[256];                                                                        \
+    threadgroup uint4 tab_b[256];                                                                        \
+    threadgroup float part_a[4u * MB * 16u];                                                             \
+    threadgroup float part_b[4u * MB * 16u];                                                             \
+    ep_dense_f32_impl<MB>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb, bias, gbias, y,    \
+                          ea, tab_a, tab_b, part_a, part_b, group, sg, lane);                            \
+}
+
+EP_DENSE_F32_KERNEL(ep_dense_f32_m1, 1u)
+EP_DENSE_F32_KERNEL(ep_dense_f32_m8, 8u)
+
+// Simdgroup MMA dense GEMM + epilogue: TM=32 x TN=64 x TK=32, 128 threads (4 SGs).
+// Single mode: 64 output rows of A per TG. GLU mode: SG0-1 decode 32 up rows, SG2-3 the matching gate rows.
+kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
+                        device const uint4 *lut_a [[buffer(2)]], device const float *sc_a [[buffer(3)]],
+                        device const uint *pay_b [[buffer(4)]], device const TileRowRate *rr_b [[buffer(5)]],
+                        device const uint4 *lut_b [[buffer(6)]], device const float *sc_b [[buffer(7)]],
+                        device const half *x_f16 [[buffer(8)]], device const float *x_scales [[buffer(9)]],
+                        device const float *bias [[buffer(10)]], device const float *gbias [[buffer(11)]],
+                        device float *y [[buffer(12)]], constant EpDenseArgs &ea [[buffer(13)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar smem[16384];
+    threadgroup uint4 *tab_a = (threadgroup uint4 *)smem;
+    threadgroup uint4 *tab_b = (threadgroup uint4 *)(smem + 4096u);
+    threadgroup half *W_sm = (threadgroup half *)(smem + 8192u);
+    threadgroup half *X_sm = (threadgroup half *)(smem + 8192u + 5120u);
+
+    const bool glu = ea.mode != 0u;
+    const bool own_b = glu && (ea.b_lut_same == 0u);
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
+    if (own_b) {
+        for (uint i = tid; i <= EP_LMASK(ea.b_lmask) / 4u; i += 128u) tab_b[i] = lut_b[i];
+    }
+
+    uint m_base = group.y * 32u;
+    const bool use_b = glu && (sg >= 2u);
+    uint tr_local = glu ? (group.x * 2u + (sg & 1u)) : (group.x * 4u + sg);
+    bool valid_tr = tr_local < ((ea.out_rows + 15u) / 16u);
+    uint tr = tr_local + (use_b ? ea.b_tr_off : ea.a_tr_off);
+    device const TileRowRate *rr = use_b ? rr_b : rr_a;
+    device const uint *pay = use_b ? pay_b : pay_a;
+    threadgroup const uint *lut_tg = (threadgroup const uint *)((use_b && own_b) ? tab_b : tab_a);
+    uint lshift = EP_LSHIFT(use_b ? ea.b_lshift : ea.a_lshift);
+    uint lmask = EP_LMASK(use_b ? ea.b_lmask : ea.a_lmask);
+
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = rr[tr];
+        nc = EP_NC(row.nc);
+        fb = EP_FB(row.fine_bits);
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        #pragma unroll
+        for (uint ni = 0u; ni < 4u; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+    uint pc = ea.pc;
+    uint k_tiles = ea.a_k_tiles;
+    device const uint *tile_base = pay + (valid_tr ? row.word_offset : 0ull);
+    threadgroup uint *w_tg_u32 = (threadgroup uint *)(W_sm + (16u * sg + r) * 40u + half_id * 16u);
+
+    for (uint k0 = 0u; k0 < k_tiles; k0 += 2u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k = k0 + half_id;
+        if (valid_tr && k < k_tiles) {
+            decode_tile_to_half_sm(tile_base + ulong(k) * stride_words, r, half_base, prev_lane,
+                                   nc, fb, row.fine_delta, rp, lut_tg, lshift, lmask, w_tg_u32);
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) w_tg_u32[p] = 0u;
+        }
+        #pragma unroll
+        for (uint it = 0u; it < 2u; ++it) {
+            uint idx = tid + it * 128u;
+            uint xm = idx >> 3u;
+            uint xk = (idx & 7u) * 4u;
+            uint mg = m_base + xm;
+            uint kg = k0 * 16u + xk;
+            half4 hv = (mg < ea.batch && kg < pc) ? *(device const half4 *)(x_f16 + ulong(mg) * pc + kg)
+                                                  : half4(0.0h);
+            *(threadgroup half4 *)(X_sm + xm * 40u + xk) = hv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[2], b[4];
+            simdgroup_load(a[0], X_sm + (16u * sg_m + 0u) * 40u + kk, 40u, ulong2(0, 0), false);
+            simdgroup_load(a[1], X_sm + (16u * sg_m + 8u) * 40u + kk, 40u, ulong2(0, 0), false);
+            simdgroup_load(b[0], W_sm + (32u * sg_n + 0u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[1], W_sm + (32u * sg_n + 8u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[2], W_sm + (32u * sg_n + 16u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[3], W_sm + (32u * sg_n + 24u) * 40u + kk, 40u, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint mi = 0u; mi < 2u; ++mi) {
+                #pragma unroll
+                for (uint ni = 0u; ni < 4u; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *C_sm = (threadgroup float *)smem;
+    #pragma unroll
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        #pragma unroll
+        for (uint ni = 0u; ni < 4u; ++ni) {
+            simdgroup_store(acc[mi][ni], C_sm + (16u * sg_m + 8u * mi) * 64u + (32u * sg_n + 8u * ni),
+                            64u, ulong2(0, 0), false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!glu) {
+        for (uint idx = tid; idx < 2048u; idx += 128u) {
+            uint m = idx >> 6u;
+            uint o = group.x * 64u + (idx & 63u);
+            uint mg = m_base + m;
+            if (mg < ea.batch && o < ea.out_rows) {
+                y[ulong(mg) * ea.ld_y + o] = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg] +
+                                             ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+            }
+        }
+    } else {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint m = idx >> 5u;
+            uint j = idx & 31u;
+            uint o = group.x * 32u + j;
+            uint mg = m_base + m;
+            if (mg < ea.batch && o < ea.out_rows) {
+                float xs = x_scales[mg];
+                float u = C_sm[m * 64u + j] * sc_a[16u * ea.a_tr_off + o] * xs +
+                          ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                float g = C_sm[m * 64u + 32u + j] * sc_b[16u * ea.b_tr_off + o] * xs +
+                          ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
+                y[ulong(mg) * ea.ld_y + o] = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
+            }
+        }
+    }
+}
+
+// Fused MoE decode GEMV + epilogue (unrotated tables): 16 output rows per TG, one routed pair per TG row.
+kernel void ep_moe_gemv(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
+                        device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],
+                        device const MetalMoeSlot *slots_a [[buffer(4)]],
+                        device const uint *blob_b [[buffer(5)]], device const TileRowRate *rr_b [[buffer(6)]],
+                        device const float *sc_b [[buffer(7)]], device const uint *lut_b [[buffer(8)]],
+                        device const MetalMoeSlot *slots_b [[buffer(9)]],
+                        device const int *ids [[buffer(10)]], device const int *e2s [[buffer(11)]],
+                        device const float *x [[buffer(12)]],
+                        device const float *bias [[buffer(13)]], device const float *gbias [[buffer(14)]],
+                        device float *y [[buffer(15)]],
+                        constant MetalMoeArgs &ma [[buffer(16)]], constant EpMoeArgs &ep [[buffer(17)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 tab_a[256];
+    threadgroup uint4 tab_b[256];
+    threadgroup float part_a[4][16];
+    threadgroup float part_b[4][16];
+    uint p = group.y;
+    if (p >= ma.n_pairs) return;
+    uint t = p / ma.top_k;
+    uint s = p % ma.top_k;
+    uint sx = s % ma.n_x_slots;
+    int raw_id = ep_load_raw_id(ids, ma, t, s);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a);
+    uint r = lane & 15u;
+    uint o = 16u * group.x + r;
+    device float *y_dst = ep_moe_y_row(y, ma, t, s);
+    if (slot < 0) {
+        if (((ma.flags & 2u) == 0u) && sg == 0u && lane < 16u && o < ep.out_rows) y_dst[o] = 0.0f;
+        return;
+    }
+
+    const bool glu = ep.mode != 0u;
+    const bool own_b = glu && (ep.b_lut_same == 0u);
+    MetalMoeSlot sa = slots_a[slot];
+    MetalMoeSlot sb = glu ? slots_b[slot] : sa;
+    uint tid = 32u * sg + lane;
+    device const uint4 *la4 = (device const uint4 *)(lut_a + sa.lut_half2_off_elems);
+    for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += 128u) tab_a[i] = la4[i];
+    if (own_b) {
+        device const uint4 *lb4 = (device const uint4 *)(lut_b + sb.lut_half2_off_elems);
+        for (uint i = tid; i <= EP_LMASK(sb.lut_mask) / 4u; i += 128u) tab_b[i] = lb4[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const uint *l2a = (threadgroup const uint *)tab_a;
+    threadgroup const uint *l2b = own_b ? (threadgroup const uint *)tab_b : l2a;
+
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    uint tra = ep.a_tr_off + group.x;
+    TileRowRate ra = rr_a[sa.row_rates_off_elems + tra];
+    uint nca = EP_NC(sa.is_var ? ra.nc : sa.nc);
+    uint fba = EP_FB(sa.is_var ? ra.fine_bits : sa.fine_bits);
+    uint swa = nca / 2u + 8u * fba;
+    RingRowPlan rpa{};
+    if (nca != 32u && nca <= 48u) rpa = make_ring_row_plan(r, nca);
+    TileRowRate rb{};
+    uint ncb = 0u, fbb = 0u, swb = 0u;
+    RingRowPlan rpb{};
+    uint trb = ep.b_tr_off + group.x;
+    if (glu) {
+        rb = rr_b[sb.row_rates_off_elems + trb];
+        ncb = EP_NC(sb.is_var ? rb.nc : sb.nc);
+        fbb = EP_FB(sb.is_var ? rb.fine_bits : sb.fine_bits);
+        swb = ncb / 2u + 8u * fbb;
+        if (ncb != 32u && ncb <= 48u) rpb = make_ring_row_plan(r, ncb);
+    }
+    device const uint *ta = blob_a + sa.payload_off_words + ra.word_offset;
+    device const uint *tb = blob_b + sb.payload_off_words + rb.word_offset;
+    device const float *x_src =
+        (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
+    uint k_tiles = sa.pc / 16u;
+    float acc_a = 0.0f, acc_b = 0.0f;
+    for (uint k = 2u * sg + (lane >> 4); k < k_tiles; k += 8u) {
+        float2 wa[8], wb[8];
+        float4 xv[4];
+        ep_decode_row16(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
+                        EP_LSHIFT(sa.lut_shift), EP_LMASK(sa.lut_mask), wa);
+        ep_load_x16(x_src, k * 16u, ma.valid_cols, xv);
+        acc_a += ep_dot16(wa, xv);
+        if (glu) {
+            ep_decode_row16(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb,
+                            EP_LSHIFT(sb.lut_shift), EP_LMASK(sb.lut_mask), wb);
+            acc_b += ep_dot16(wb, xv);
+        }
+    }
+    acc_a += simd_shuffle_xor(acc_a, 16u);
+    if (glu) acc_b += simd_shuffle_xor(acc_b, 16u);
+    if (lane < 16u) {
+        part_a[sg][r] = acc_a;
+        if (glu) part_b[sg][r] = acc_b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u && o < ep.out_rows) {
+        float suma = part_a[0][r] + part_a[1][r] + part_a[2][r] + part_a[3][r];
+        float u = suma * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] +
+                  ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
+        float val = u;
+        if (glu) {
+            float sumb = part_b[0][r] + part_b[1][r] + part_b[2][r] + part_b[3][r];
+            float g = sumb * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] +
+                      ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
+            val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
+        }
+        y_dst[o] = val;
+    }
+}
+
+// Grouped MoE simdgroup MMA + epilogue over sorted 32-pair tiles (shared routing and x_sorted_f16).
+kernel void ep_moe_grouped_mma(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
+                               device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],
+                               device const MetalMoeSlot *slots_a [[buffer(4)]],
+                               device const uint *blob_b [[buffer(5)]], device const TileRowRate *rr_b [[buffer(6)]],
+                               device const float *sc_b [[buffer(7)]], device const uint *lut_b [[buffer(8)]],
+                               device const MetalMoeSlot *slots_b [[buffer(9)]],
+                               device const MetalMoeTile *m_tiles [[buffer(10)]], device const uint *totals [[buffer(11)]],
+                               device const uint *sorted_pair [[buffer(12)]], device const half *x_sorted_f16 [[buffer(13)]],
+                               device const float *x_scales [[buffer(14)]], device const int *ids [[buffer(15)]],
+                               device const float *bias [[buffer(16)]], device const float *gbias [[buffer(17)]],
+                               device float *y [[buffer(18)]],
+                               constant MetalMoeArgs &ma [[buffer(19)]], constant EpMoeArgs &ep [[buffer(20)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar smem[16384];
+    if (group.y >= totals[0]) return;
+    MetalMoeTile mt = m_tiles[group.y];
+    const bool glu = ep.mode != 0u;
+    const bool own_b = glu && (ep.b_lut_same == 0u);
+    MetalMoeSlot sa = slots_a[mt.slot];
+    MetalMoeSlot sb = glu ? slots_b[mt.slot] : sa;
+    uint rows_per_tg = glu ? 32u : 64u;
+    if (group.x * rows_per_tg >= ep.out_rows || mt.m_len == 0u) return;
+
+    threadgroup uint4 *tab_a = (threadgroup uint4 *)smem;
+    threadgroup uint4 *tab_b = (threadgroup uint4 *)(smem + 4096u);
+    threadgroup half *W_sm = (threadgroup half *)(smem + 8192u);
+    threadgroup half *X_sm = (threadgroup half *)(smem + 8192u + 5120u);
+    uint tid = 32u * sg + lane;
+    device const uint4 *la4 = (device const uint4 *)(lut_a + sa.lut_half2_off_elems);
+    for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += 128u) tab_a[i] = la4[i];
+    if (own_b) {
+        device const uint4 *lb4 = (device const uint4 *)(lut_b + sb.lut_half2_off_elems);
+        for (uint i = tid; i <= EP_LMASK(sb.lut_mask) / 4u; i += 128u) tab_b[i] = lb4[i];
+    }
+
+    const bool use_b = glu && (sg >= 2u);
+    MetalMoeSlot sl = use_b ? sb : sa;
+    uint tr_local = glu ? (group.x * 2u + (sg & 1u)) : (group.x * 4u + sg);
+    bool valid_tr = tr_local < ((ep.out_rows + 15u) / 16u);
+    uint tr = tr_local + (use_b ? ep.b_tr_off : ep.a_tr_off);
+    device const TileRowRate *rr = use_b ? rr_b : rr_a;
+    device const uint *blob = use_b ? blob_b : blob_a;
+    threadgroup const uint *lut_tg = (threadgroup const uint *)((use_b && own_b) ? tab_b : tab_a);
+
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = rr[sl.row_rates_off_elems + tr];
+        nc = EP_NC(sl.is_var ? row.nc : sl.nc);
+        fb = EP_FB(sl.is_var ? row.fine_bits : sl.fine_bits);
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        #pragma unroll
+        for (uint ni = 0u; ni < 4u; ++ni) acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+    uint pc = sa.pc;
+    uint k_tiles = pc / 16u;
+    device const uint *tile_base = blob + sl.payload_off_words + (valid_tr ? row.word_offset : 0ull);
+    threadgroup uint *w_tg_u32 = (threadgroup uint *)(W_sm + (16u * sg + r) * 40u + half_id * 16u);
+
+    for (uint k0 = 0u; k0 < k_tiles; k0 += 2u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k = k0 + half_id;
+        if (valid_tr && k < k_tiles) {
+            decode_tile_to_half_sm(tile_base + ulong(k) * stride_words, r, half_base, prev_lane,
+                                   nc, fb, row.fine_delta, rp, lut_tg, EP_LSHIFT(sl.lut_shift), EP_LMASK(sl.lut_mask), w_tg_u32);
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) w_tg_u32[p] = 0u;
+        }
+        #pragma unroll
+        for (uint it = 0u; it < 2u; ++it) {
+            uint idx = tid + it * 128u;
+            uint xm = idx >> 3u;
+            uint xk = (idx & 7u) * 4u;
+            uint kg = k0 * 16u + xk;
+            half4 hv = (xm < mt.m_len && kg < pc)
+                           ? *(device const half4 *)(x_sorted_f16 + ulong(mt.pos_start + xm) * ma.pc_max + kg)
+                           : half4(0.0h);
+            *(threadgroup half4 *)(X_sm + xm * 40u + xk) = hv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[2], b[4];
+            simdgroup_load(a[0], X_sm + (16u * sg_m + 0u) * 40u + kk, 40u, ulong2(0, 0), false);
+            simdgroup_load(a[1], X_sm + (16u * sg_m + 8u) * 40u + kk, 40u, ulong2(0, 0), false);
+            simdgroup_load(b[0], W_sm + (32u * sg_n + 0u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[1], W_sm + (32u * sg_n + 8u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[2], W_sm + (32u * sg_n + 16u) * 40u + kk, 40u, ulong2(0, 0), true);
+            simdgroup_load(b[3], W_sm + (32u * sg_n + 24u) * 40u + kk, 40u, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint mi = 0u; mi < 2u; ++mi) {
+                #pragma unroll
+                for (uint ni = 0u; ni < 4u; ++ni) simdgroup_multiply_accumulate(acc[mi][ni], a[mi], b[ni], acc[mi][ni]);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *C_sm = (threadgroup float *)smem;
+    threadgroup uint *tg_pairs = (threadgroup uint *)(smem + 8192u);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 128u);
+    threadgroup int *tg_raw = (threadgroup int *)(smem + 8192u + 256u);
+    if (tid < mt.m_len) {
+        uint pp = sorted_pair[mt.pos_start + tid];
+        tg_pairs[tid] = pp;
+        tg_xsc[tid] = x_scales[mt.pos_start + tid];
+        tg_raw[tid] = ep_load_raw_id(ids, ma, pp / ma.top_k, pp % ma.top_k);
+    }
+    #pragma unroll
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        #pragma unroll
+        for (uint ni = 0u; ni < 4u; ++ni) {
+            simdgroup_store(acc[mi][ni], C_sm + (16u * sg_m + 8u * mi) * 64u + (32u * sg_n + 8u * ni),
+                            64u, ulong2(0, 0), false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint cols_out = glu ? 32u : 64u;
+    uint total = mt.m_len * cols_out;
+    for (uint idx = tid; idx < total; idx += 128u) {
+        uint m = idx / cols_out;
+        uint j = idx - m * cols_out;
+        uint o = group.x * cols_out + j;
+        if (o >= ep.out_rows) continue;
+        uint pp = tg_pairs[m];
+        uint t = pp / ma.top_k;
+        uint s = pp % ma.top_k;
+        int raw_id = tg_raw[m];
+        float xs = tg_xsc[m];
+        float u = C_sm[m * 64u + j] * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] * xs +
+                  ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
+        float val = u;
+        if (glu) {
+            float g = C_sm[m * 64u + 32u + j] * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] * xs +
+                      ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
+            val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
+        }
+        ep_moe_y_row(y, ma, t, s)[o] = val;
+    }
+}
+
+// General-path dense epilogue: y[m, r] = glu(g + gate_bias, u + bias) or u + bias.
+kernel void ep_apply_dense(device const float *src_u [[buffer(0)]], device const float *src_g [[buffer(1)]],
+                           device const float *bias [[buffer(2)]], device const float *gbias [[buffer(3)]],
+                           device float *y [[buffer(4)]], constant EpApplyArgs &aa [[buffer(5)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    uint r = gid.x;
+    uint m = gid.y;
+    if (r >= aa.out_rows || m >= aa.n_rows) return;
+    float u = src_u[ulong(m) * aa.ld_u + aa.u_off + r] + ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
+    float val = u;
+    if (aa.has_g != 0u) {
+        float g = src_g[ulong(m) * aa.ld_g + aa.g_off + r] + ep_bias_dense(gbias, aa.gbias_kind, aa.gbias_row_s, m, r);
+        val = ep_glu(aa.glu_op, g, u, aa.glu_alpha, aa.glu_limit);
+    }
+    y[ulong(m) * aa.ld_y + r] = val;
+}
+
+// General-path MoE epilogue over routed pairs (missing pairs: zero, or untouched with SKIP_MISSING).
+kernel void ep_apply_moe(device const float *src_u [[buffer(0)]], device const float *src_g [[buffer(1)]],
+                         device const float *bias [[buffer(2)]], device const float *gbias [[buffer(3)]],
+                         device float *y [[buffer(4)]], constant EpApplyArgs &aa [[buffer(5)]],
+                         device const int *ids [[buffer(6)]], device const int *e2s [[buffer(7)]],
+                         device const MetalMoeSlot *slots [[buffer(8)]], constant MetalMoeArgs &ma [[buffer(9)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint r = gid.x;
+    uint p = gid.y;
+    if (r >= aa.out_rows || p >= aa.n_rows) return;
+    uint t = p / ma.top_k;
+    uint s = p % ma.top_k;
+    int raw_id = ep_load_raw_id(ids, ma, t, s);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots);
+    device float *y_dst = ep_moe_y_row(y, ma, t, s);
+    if (slot < 0) {
+        if (aa.skip_missing == 0u) y_dst[r] = 0.0f;
+        return;
+    }
+    float u_base = (aa.u_from_y != 0u) ? y_dst[r] : src_u[ulong(p) * aa.ld_u + aa.u_off + r];
+    float u = u_base + ep_bias_moe(bias, aa.bias_kind, aa.bias_row_s, aa.bias_tok_s, t, s, raw_id, r);
+    float val = u;
+    if (aa.has_g != 0u) {
+        float g = src_g[ulong(p) * aa.ld_g + aa.g_off + r] +
+                  ep_bias_moe(gbias, aa.gbias_kind, aa.gbias_row_s, aa.gbias_tok_s, t, s, raw_id, r);
+        val = ep_glu(aa.glu_op, g, u, aa.glu_alpha, aa.glu_limit);
+    }
+    y_dst[r] = val;
+}
+)FTQ";
+
+constexpr char ep_shader_tensor[] = R"FTQ(
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+// Metal 4 matmul2d dense GEMM + epilogue: TM=64 x TN=64 x TK=32, 128 threads (4 SGs).
+// GLU mode splits the 64 W rows into 32 up rows (SG0-1) and the matching 32 gate rows (SG2-3).
+kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
+                           device const uint4 *lut_a [[buffer(2)]], device const float *sc_a [[buffer(3)]],
+                           device const uint *pay_b [[buffer(4)]], device const TileRowRate *rr_b [[buffer(5)]],
+                           device const uint4 *lut_b [[buffer(6)]], device const float *sc_b [[buffer(7)]],
+                           device const half *x_f16 [[buffer(8)]], device const float *x_scales [[buffer(9)]],
+                           device const float *bias [[buffer(10)]], device const float *gbias [[buffer(11)]],
+                           device float *y [[buffer(12)]], constant EpDenseArgs &ea [[buffer(13)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar smem[16384];
+    threadgroup uint4 *tab_a = (threadgroup uint4 *)smem;
+    threadgroup uint4 *tab_b = (threadgroup uint4 *)(smem + 4096u);
+    threadgroup half *W_sm0 = (threadgroup half *)(smem + 8192u);
+    threadgroup half *W_sm1 = (threadgroup half *)(smem + 12288u);
+
+    uint m_base = group.y * 64u;
+    if (m_base >= ea.batch) return;
+    const bool glu = ea.mode != 0u;
+    const bool own_b = glu && (ea.b_lut_same == 0u);
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
+    if (own_b) {
+        for (uint i = tid; i <= EP_LMASK(ea.b_lmask) / 4u; i += 128u) tab_b[i] = lut_b[i];
+    }
+
+    uint valid_m = min(64u, ea.batch - m_base);
+    const bool use_b = glu && (sg >= 2u);
+    uint tr_local = glu ? (group.x * 2u + (sg & 1u)) : (group.x * 4u + sg);
+    bool valid_tr = tr_local < ((ea.out_rows + 15u) / 16u);
+    uint tr = tr_local + (use_b ? ea.b_tr_off : ea.a_tr_off);
+    device const TileRowRate *rr = use_b ? rr_b : rr_a;
+    device const uint *pay = use_b ? pay_b : pay_a;
+    threadgroup const uint *lut_tg = (threadgroup const uint *)((use_b && own_b) ? tab_b : tab_a);
+    uint lshift = EP_LSHIFT(use_b ? ea.b_lshift : ea.a_lshift);
+    uint lmask = EP_LMASK(use_b ? ea.b_lmask : ea.a_lmask);
+
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = rr[tr];
+        nc = EP_NC(row.nc);
+        fb = EP_FB(row.fine_bits);
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    uint pc = ea.pc;
+    uint k_tiles = ea.a_k_tiles;
+    device const uint *tile_base = pay + (valid_tr ? row.word_offset : 0ull);
+    device half *x_ptr = (device half *)(x_f16 + ulong(m_base) * pc);
+
+    matmul2d<matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(valid_m)), array<int, 2>({1, int(pc)}));
+    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_tiles > 0u) {
+        threadgroup uint *w_tg0 = (threadgroup uint *)(W_sm0 + (16u * sg + r) * 32u + half_id * 16u);
+        if (valid_tr && half_id < k_tiles) {
+            decode_tile_to_half_sm(tile_base + ulong(half_id) * stride_words, r, half_base, prev_lane,
+                                   nc, fb, row.fine_delta, rp, lut_tg, lshift, lmask, w_tg0);
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) w_tg0[p] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
+        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
+        threadgroup half *w_next = (buf == 0u) ? W_sm1 : W_sm0;
+        uint next_k0 = k0 + 2u;
+        if (next_k0 < k_tiles) {
+            uint k_next = next_k0 + half_id;
+            threadgroup uint *w_tg_next = (threadgroup uint *)(w_next + (16u * sg + r) * 32u + half_id * 16u);
+            if (valid_tr && k_next < k_tiles) {
+                decode_tile_to_half_sm(tile_base + ulong(k_next) * stride_words, r, half_base, prev_lane,
+                                       nc, fb, row.fine_delta, rp, lut_tg, lshift, lmask, w_tg_next);
+            } else {
+                #pragma unroll
+                for (uint p = 0u; p < 8u; ++p) w_tg_next[p] = 0u;
+            }
+        }
+        uint k_rem = min(32u, pc - k0 * 16u);
+        auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), int(valid_m)), array<int, 2>({1, int(pc)}));
+        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
+        mm.run(tX, tW, cT);
+        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *C_sm = (threadgroup float *)smem;
+    auto tC = tensor(C_sm, dextents<int32_t, 2>(64, int(valid_m)), array<int, 2>({1, 64}));
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!glu) {
+        uint total = valid_m * 64u;
+        for (uint idx = tid; idx < total; idx += 128u) {
+            uint m = idx >> 6u;
+            uint o = group.x * 64u + (idx & 63u);
+            uint mg = m_base + m;
+            if (o < ea.out_rows) {
+                y[ulong(mg) * ea.ld_y + o] = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg] +
+                                             ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+            }
+        }
+    } else {
+        uint total = valid_m * 32u;
+        for (uint idx = tid; idx < total; idx += 128u) {
+            uint m = idx >> 5u;
+            uint j = idx & 31u;
+            uint o = group.x * 32u + j;
+            uint mg = m_base + m;
+            if (o < ea.out_rows) {
+                float xs = x_scales[mg];
+                float u = C_sm[m * 64u + j] * sc_a[16u * ea.a_tr_off + o] * xs +
+                          ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                float g = C_sm[m * 64u + 32u + j] * sc_b[16u * ea.b_tr_off + o] * xs +
+                          ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
+                y[ulong(mg) * ea.ld_y + o] = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
+            }
+        }
+    }
+}
+
+// Grouped MoE matmul2d + epilogue over sorted 32-pair tiles (two 16-row halves).
+kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
+                                  device const float *sc_a [[buffer(2)]], device const uint *lut_a [[buffer(3)]],
+                                  device const MetalMoeSlot *slots_a [[buffer(4)]],
+                                  device const uint *blob_b [[buffer(5)]], device const TileRowRate *rr_b [[buffer(6)]],
+                                  device const float *sc_b [[buffer(7)]], device const uint *lut_b [[buffer(8)]],
+                                  device const MetalMoeSlot *slots_b [[buffer(9)]],
+                                  device const MetalMoeTile *m_tiles [[buffer(10)]], device const uint *totals [[buffer(11)]],
+                                  device const uint *sorted_pair [[buffer(12)]], device const half *x_sorted_f16 [[buffer(13)]],
+                                  device const float *x_scales [[buffer(14)]], device const int *ids [[buffer(15)]],
+                                  device const float *bias [[buffer(16)]], device const float *gbias [[buffer(17)]],
+                                  device float *y [[buffer(18)]],
+                                  constant MetalMoeArgs &ma [[buffer(19)]], constant EpMoeArgs &ep [[buffer(20)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uchar smem[16384];
+    if (group.y >= totals[0]) return;
+    MetalMoeTile mt = m_tiles[group.y];
+    const bool glu = ep.mode != 0u;
+    const bool own_b = glu && (ep.b_lut_same == 0u);
+    MetalMoeSlot sa = slots_a[mt.slot];
+    MetalMoeSlot sb = glu ? slots_b[mt.slot] : sa;
+    uint rows_per_tg = glu ? 32u : 64u;
+    if (group.x * rows_per_tg >= ep.out_rows || mt.m_len == 0u) return;
+
+    threadgroup uint4 *tab_a = (threadgroup uint4 *)smem;
+    threadgroup uint4 *tab_b = (threadgroup uint4 *)(smem + 4096u);
+    threadgroup half *W_sm0 = (threadgroup half *)(smem + 8192u);
+    threadgroup half *W_sm1 = (threadgroup half *)(smem + 12288u);
+    uint tid = 32u * sg + lane;
+    device const uint4 *la4 = (device const uint4 *)(lut_a + sa.lut_half2_off_elems);
+    for (uint i = tid; i <= EP_LMASK(sa.lut_mask) / 4u; i += 128u) tab_a[i] = la4[i];
+    if (own_b) {
+        device const uint4 *lb4 = (device const uint4 *)(lut_b + sb.lut_half2_off_elems);
+        for (uint i = tid; i <= EP_LMASK(sb.lut_mask) / 4u; i += 128u) tab_b[i] = lb4[i];
+    }
+
+    const bool use_b = glu && (sg >= 2u);
+    MetalMoeSlot sl = use_b ? sb : sa;
+    uint tr_local = glu ? (group.x * 2u + (sg & 1u)) : (group.x * 4u + sg);
+    bool valid_tr = tr_local < ((ep.out_rows + 15u) / 16u);
+    uint tr = tr_local + (use_b ? ep.b_tr_off : ep.a_tr_off);
+    device const TileRowRate *rr = use_b ? rr_b : rr_a;
+    device const uint *blob = use_b ? blob_b : blob_a;
+    threadgroup const uint *lut_tg = (threadgroup const uint *)((use_b && own_b) ? tab_b : tab_a);
+
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = rr[sl.row_rates_off_elems + tr];
+        nc = EP_NC(sl.is_var ? row.nc : sl.nc);
+        fb = EP_FB(sl.is_var ? row.fine_bits : sl.fine_bits);
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    uint pc = sa.pc;
+    uint k_tiles = pc / 16u;
+    device const uint *tile_base = blob + sl.payload_off_words + (valid_tr ? row.word_offset : 0ull);
+    device half *x_ptr = (device half *)(x_sorted_f16 + ulong(mt.pos_start) * ma.pc_max);
+    const uint m0 = min(16u, mt.m_len);
+    const bool has_hi = (mt.m_len > 16u);
+    matmul2d<matmul2d_descriptor(16, 64, static_cast<int>(dynamic_extent), false, true, true,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(m0)), array<int, 2>({1, int(ma.pc_max)}));
+    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
+    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
+    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_tiles > 0u) {
+        threadgroup uint *w_tg0 = (threadgroup uint *)(W_sm0 + (16u * sg + r) * 32u + half_id * 16u);
+        if (valid_tr && half_id < k_tiles) {
+            decode_tile_to_half_sm(tile_base + ulong(half_id) * stride_words, r, half_base, prev_lane,
+                                   nc, fb, row.fine_delta, rp, lut_tg, EP_LSHIFT(sl.lut_shift), EP_LMASK(sl.lut_mask), w_tg0);
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) w_tg0[p] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
+        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
+        threadgroup half *w_next = (buf == 0u) ? W_sm1 : W_sm0;
+        uint next_k0 = k0 + 2u;
+        if (next_k0 < k_tiles) {
+            uint k_next = next_k0 + half_id;
+            threadgroup uint *w_tg_next = (threadgroup uint *)(w_next + (16u * sg + r) * 32u + half_id * 16u);
+            if (valid_tr && k_next < k_tiles) {
+                decode_tile_to_half_sm(tile_base + ulong(k_next) * stride_words, r, half_base, prev_lane,
+                                       nc, fb, row.fine_delta, rp, lut_tg, EP_LSHIFT(sl.lut_shift), EP_LMASK(sl.lut_mask), w_tg_next);
+            } else {
+                #pragma unroll
+                for (uint p = 0u; p < 8u; ++p) w_tg_next[p] = 0u;
+            }
+        }
+        uint k_rem = min(32u, pc - k0 * 16u);
+        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
+        auto tX0 = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), int(m0)), array<int, 2>({1, int(ma.pc_max)}));
+        mm.run(tX0, tW, cT0);
+        if (has_hi) {
+            auto tX1 = tensor(x_ptr + ulong(16u) * ma.pc_max + k0 * 16u,
+                              dextents<int32_t, 2>(int(k_rem), int(mt.m_len - 16u)), array<int, 2>({1, int(ma.pc_max)}));
+            mm.run(tX1, tW, cT1);
+        }
+        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *C_sm = (threadgroup float *)smem;
+    threadgroup uint *tg_pairs = (threadgroup uint *)(smem + 8192u);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 128u);
+    threadgroup int *tg_raw = (threadgroup int *)(smem + 8192u + 256u);
+    if (tid < mt.m_len) {
+        uint pp = sorted_pair[mt.pos_start + tid];
+        tg_pairs[tid] = pp;
+        tg_xsc[tid] = x_scales[mt.pos_start + tid];
+        tg_raw[tid] = ep_load_raw_id(ids, ma, pp / ma.top_k, pp % ma.top_k);
+    }
+    auto tC0 = tensor(C_sm, dextents<int32_t, 2>(64, int(m0)), array<int, 2>({1, 64}));
+    cT0.store(tC0);
+    if (has_hi) {
+        auto tC1 = tensor(C_sm + 16u * 64u, dextents<int32_t, 2>(64, int(mt.m_len - 16u)), array<int, 2>({1, 64}));
+        cT1.store(tC1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint cols_out = glu ? 32u : 64u;
+    uint total = mt.m_len * cols_out;
+    for (uint idx = tid; idx < total; idx += 128u) {
+        uint m = idx / cols_out;
+        uint j = idx - m * cols_out;
+        uint o = group.x * cols_out + j;
+        if (o >= ep.out_rows) continue;
+        uint pp = tg_pairs[m];
+        uint t = pp / ma.top_k;
+        uint s = pp % ma.top_k;
+        int raw_id = tg_raw[m];
+        float xs = tg_xsc[m];
+        float u = C_sm[m * 64u + j] * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] * xs +
+                  ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
+        float val = u;
+        if (glu) {
+            float g = C_sm[m * 64u + 32u + j] * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] * xs +
+                      ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
+            val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
+        }
+        ep_moe_y_row(y, ma, t, s)[o] = val;
+    }
+}
+)FTQ";
+
+/* ---------- Lazy per-context epilogue state ---------- */
+
+char kEpilogueStateKey = 0;
+std::mutex g_state_attach_mu;
+
+void apply_safe_math(MTLCompileOptions *opts) {
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+}
+
+Pipeline make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, NSUInteger min_threads = 128u) {
+    if (!lib) return nil;
+    NSError *error = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    Pipeline p = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!p) {
+        NSLog(@"FTQ Metal epilogue pipeline %@: %@", name, error);
+        return nil;
+    }
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < min_threads) return nil;
+    return p;
+}
+
+FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
+    id anchor = br::ctx_lifetime_anchor(c);
+    id<MTLDevice> dev = br::ctx_device(c);
+    if (!anchor || !dev) return nil;
+    FTQEpilogueState *st = nil;
+    {
+        std::lock_guard<std::mutex> g(g_state_attach_mu);
+        st = (FTQEpilogueState *)objc_getAssociatedObject(anchor, &kEpilogueStateKey);
+        if (!st) {
+            st = [FTQEpilogueState new];
+            objc_setAssociatedObject(anchor, &kEpilogueStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    std::lock_guard<std::mutex> g(st->mu);
+    if (st->tried) return st->ok ? st : nil;
+    st->tried = true;
+
+    const char *common = br::shader_source(br::ShaderPart::common);
+    if (!common) return nil;
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    apply_safe_math(opts);
+    NSError *error = nil;
+    NSString *src = [NSString stringWithFormat:@"%s\n%s\n%s", common, ep_shader_common, ep_shader_main];
+    st->lib = [dev newLibraryWithSource:src options:opts error:&error];
+    if (!st->lib) {
+        NSLog(@"FTQ Metal epilogue shader compilation: %@", error);
+        return nil;
+    }
+    st->applyDense = make_pipeline(dev, st->lib, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
+    st->applyMoe = make_pipeline(dev, st->lib, @"ep_apply_moe", 256u);
+    if (!st->applyDense || !st->applyMoe) return nil;
+    st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
+    st->pipes = [NSMutableDictionary new];
+
+    if (br::ctx_has_tensor_ops(c) && st->mmaTgMemOk) {
+        NSString *tsrc = [NSString stringWithFormat:@"%s\n%s\n%s", common, ep_shader_common, ep_shader_tensor];
+        MTLCompileOptions *topts = [MTLCompileOptions new];
+        topts.languageVersion = (MTLLanguageVersion)(4u << 16);
+        apply_safe_math(topts);
+        NSError *terr = nil;
+        st->libTensor = [dev newLibraryWithSource:tsrc options:topts error:&terr];
+        if (!st->libTensor) {
+            MTLCompileOptions *fallback_opts = [MTLCompileOptions new];
+            fallback_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
+            terr = nil;
+            st->libTensor = [dev newLibraryWithSource:tsrc options:fallback_opts error:&terr];
+        }
+        if (!st->libTensor && terr) NSLog(@"FTQ Metal epilogue tensor shader compilation: %@", terr);
+    }
+    st->ok = true;
+    return st;
+}
+
+/* Function-constant specialisation key shared by both GLU branches (generic = runtime rate parameters). */
+struct SpecKey {
+    bool generic = true;
+    uint16_t nc = 0u, fine_bits = 0u;
+    uint32_t lut_entries = 0u;
+};
+
+struct EpPipes {
+    Pipeline denseM1, denseM8, gemmMma, gemmTensor, moeGemv, moeGroupedMma, moeGroupedTensor;
+};
+
+Pipeline make_specialized(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *v) {
+    if (!lib) return nil;
+    NSError *error = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:v error:&error];
+    Pipeline p = fn ? [dev newComputePipelineStateWithFunction:fn error:&error] : nil;
+    if (!p) {
+        NSLog(@"FTQ Metal epilogue pipeline %@: %@", name, error);
+        return nil;
+    }
+    return (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
+}
+
+bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, EpPipes *out) {
+    std::lock_guard<std::mutex> g(st->mu);
+    const uint64_t key = k.generic ? 0ull
+                                   : ((1ull << 48) | (uint64_t(k.lut_entries) << 16) | (uint64_t(k.nc) << 4) | k.fine_bits);
+    NSArray *arr = st->pipes[@(key)];
+    if (!arr) {
+        ushort nc = k.generic ? 0u : k.nc, fb = k.generic ? 0u : k.fine_bits;
+        bool var = k.generic;
+        uint32_t shift = k.generic ? 0u : (k.lut_entries == 1024u ? 21u : 22u);
+        uint32_t mask = k.generic ? 0u : (k.lut_entries - 1u);
+        uint32_t tiles = 0u;
+        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+        [v setConstantValue:&nc type:MTLDataTypeUShort atIndex:0];
+        [v setConstantValue:&fb type:MTLDataTypeUShort atIndex:1];
+        [v setConstantValue:&var type:MTLDataTypeBool atIndex:2];
+        [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
+        [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
+        [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
+        id null = [NSNull null];
+        Pipeline p[7] = {
+            make_specialized(dev, st->lib, @"ep_dense_f32_m1", v),
+            make_specialized(dev, st->lib, @"ep_dense_f32_m8", v),
+            st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_gemm_mma", v) : nil,
+            make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v),
+            make_specialized(dev, st->lib, @"ep_moe_gemv", v),
+            st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_moe_grouped_mma", v) : nil,
+            make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v),
+        };
+        if (!p[0] || !p[1] || !p[4]) return false;
+        arr = @[ p[0], p[1], (p[2] ? (id)p[2] : null), (p[3] ? (id)p[3] : null), p[4], (p[5] ? (id)p[5] : null),
+                 (p[6] ? (id)p[6] : null) ];
+        st->pipes[@(key)] = arr;
+    }
+    auto at = [&](NSUInteger i) -> Pipeline { return (arr[i] != [NSNull null]) ? (Pipeline)arr[i] : nil; };
+    out->denseM1 = at(0);
+    out->denseM8 = at(1);
+    out->gemmMma = at(2);
+    out->gemmTensor = at(3);
+    out->moeGemv = at(4);
+    out->moeGroupedMma = at(5);
+    out->moeGroupedTensor = at(6);
+    return true;
+}
+
+SpecKey dense_spec_key(const br::TensorView &a, const br::TensorView *b) {
+    SpecKey k;
+    if ((a.fmt.flags & FTQ_F_VAR_RATE) != 0u) return k;
+    ftq_rate_spec sa{};
+    if (ftq_rate_info(a.fmt.rate_q3, &sa) != FTQ_OK) return k;
+    if (b) {
+        ftq_rate_spec sb{};
+        if ((b->fmt.flags & FTQ_F_VAR_RATE) != 0u || ftq_rate_info(b->fmt.rate_q3, &sb) != FTQ_OK) return k;
+        if (sb.nc != sa.nc || sb.fine_bits != sa.fine_bits || b->lut_entries != a.lut_entries) return k;
+    }
+    k.generic = false;
+    k.nc = sa.nc;
+    k.fine_bits = sa.fine_bits;
+    k.lut_entries = a.lut_entries;
+    return k;
+}
+
+SpecKey moe_spec_key(const br::MoeTableView &a, const br::MoeTableView *b) {
+    SpecKey k;
+    if (!a.uniform_rate) return k;
+    if (b && (!b->uniform_rate || b->u_nc != a.u_nc || b->u_fine_bits != a.u_fine_bits ||
+              b->u_lut_entries != a.u_lut_entries))
+        return k;
+    k.generic = false;
+    k.nc = a.u_nc;
+    k.fine_bits = a.u_fine_bits;
+    k.lut_entries = a.u_lut_entries;
+    return k;
+}
+
+bool force_simdgroup_mma() {
+    const char *v = std::getenv("FTQ_METAL_EPILOGUE_FORCE_MMA");
+    return v && v[0] != '\0' && v[0] != '0';
+}
+
+/* ---------- Host helpers ---------- */
+
+void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTLResource> r1 = nil,
+                   id<MTLResource> r2 = nil) {
+    if (!concurrent) return;
+    id<MTLResource> res[3];
+    NSUInteger n = 0;
+    if (r0) res[n++] = r0;
+    if (r1) res[n++] = r1;
+    if (r2) res[n++] = r2;
+    if (n) [e memoryBarrierWithResources:res count:n];
+}
+
+bool span_ok(Buffer buf, size_t off, uint64_t len) {
+    if (len > buf.length) return false;
+    return off <= buf.length - size_t(len);
+}
+
+uint32_t lut_shift_for(uint32_t lut_entries) {
+    return lut_entries == 1024u ? 21u : 22u;
+}
+
+float resolved_alpha(const ftq_epilogue_desc *ep) {
+    return (ep->glu_alpha != 0.0f) ? ep->glu_alpha : 1.702f;
+}
+
+float resolved_limit(const ftq_epilogue_desc *ep) {
+    return (ep->glu_limit != 0.0f) ? ep->glu_limit : 7.0f;
+}
+
+struct ResolvedBias {
+    uint32_t kind = FTQ_BIAS_NONE;
+    uint64_t row_b = 0u;  /* effective row (Dense FULL / MoE FULL slot / MoE EXPERT) stride in bytes */
+    uint64_t tok_b = 0u;  /* effective MoE FULL token stride in bytes */
+    uint64_t span_b = 0u;
+};
+
+ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
+    static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
+    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(ep);
+    for (uint32_t i = 64u; i < ep->struct_size; ++i) {
+        if (raw[i] != 0u) return FTQ_E_UNSUPPORTED;
+    }
+    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+    if ((ep->flags & ~known_flags) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    if (ep->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
+    if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
+    if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    return FTQ_OK;
+}
+
+ftq_status validate_bias_spec(uint32_t kind, bool has_ptr, uint64_t row_stride, uint64_t tok_stride,
+                              uint32_t out_rows, uint32_t n_tokens, uint32_t top_k, uint32_t n_expert_entries,
+                              bool is_moe, ResolvedBias *out) {
+    *out = ResolvedBias{};
+    out->kind = kind;
+    if (kind == FTQ_BIAS_NONE) {
+        if (has_ptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if (!has_ptr) return FTQ_E_INVALID_ARG;
+    const uint64_t min_row_b = uint64_t(out_rows) * sizeof(float);
+    if (kind == FTQ_BIAS_BCAST) {
+        if (row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        out->span_b = min_row_b;
+        return FTQ_OK;
+    }
+    if ((row_stride & 3ull) != 0ull || (tok_stride & 3ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+    const uint64_t eff_row_b = (row_stride == 0ull) ? min_row_b : row_stride;
+    if (eff_row_b < min_row_b) return FTQ_E_INVALID_ARG;
+    if ((eff_row_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    out->row_b = eff_row_b;
+
+    if (kind == FTQ_BIAS_EXPERT) {
+        if (!is_moe) return FTQ_E_UNSUPPORTED;
+        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (n_expert_entries > 1u && uint64_t(n_expert_entries - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        out->span_b = (n_expert_entries > 1u ? uint64_t(n_expert_entries - 1u) * eff_row_b : 0ull) + min_row_b;
+        return ((out->span_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+    }
+
+    /* FTQ_BIAS_FULL */
+    if (!is_moe) {
+        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        out->span_b = (n_tokens > 1u ? uint64_t(n_tokens - 1u) * eff_row_b : 0ull) + min_row_b;
+        return ((out->span_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+    }
+    if (uint64_t(top_k) > UINT64_MAX / eff_row_b) return FTQ_E_BAD_SHAPE;
+    const uint64_t min_tok_b = uint64_t(top_k) * eff_row_b;
+    const uint64_t eff_tok_b = (tok_stride == 0ull) ? min_tok_b : tok_stride;
+    if (eff_tok_b < min_tok_b) return FTQ_E_INVALID_ARG;
+    if ((eff_tok_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    out->tok_b = eff_tok_b;
+    if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
+    const uint64_t tail_b = uint64_t(top_k - 1u) * eff_row_b + min_row_b;
+    if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_b) / eff_tok_b) return FTQ_E_BAD_SHAPE;
+    out->span_b = uint64_t(n_tokens - 1u) * eff_tok_b + tail_b;
+    return ((out->span_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+}
+
+/* Bias buffer device/alignment/span checks (kind NONE requires a NULL buffer with offset 0). */
+ftq_status check_bias_buffer(id<MTLDevice> dev, Buffer b, size_t off, const ResolvedBias &rb) {
+    if (!b) return (off != 0u) ? FTQ_E_INVALID_ARG : FTQ_OK;
+    if (b.device != dev) return FTQ_E_INVALID_ARG;
+    if ((off & 3u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!span_ok(b, off, rb.span_b)) return FTQ_E_BUFFER_TOO_SMALL;
+    return FTQ_OK;
+}
+
+ftq_status check_bias_y_aliasing(const ResolvedBias &rb, Buffer bb, size_t off_b,
+                                 const ResolvedBias &rgb, Buffer bgb, size_t off_gb, uint32_t glu_op,
+                                 Buffer by, size_t off_y, uint64_t span_y_b,
+                                 uint64_t y_row_b, uint64_t y_tok_b, bool is_moe) {
+    if (bb && bb == by && ftq_internal::byte_ranges_overlap(off_b, rb.span_b, off_y, span_y_b)) {
+        const bool stride_ok = is_moe ? (rb.row_b == y_row_b && rb.tok_b == y_tok_b) : (rb.row_b == y_row_b);
+        if (!(off_b == off_y && rb.kind == FTQ_BIAS_FULL && glu_op == FTQ_GLU_NONE && stride_ok)) {
+            return FTQ_E_INVALID_ARG;
+        }
+    }
+    if (bgb && bgb == by && ftq_internal::byte_ranges_overlap(off_gb, rgb.span_b, off_y, span_y_b)) {
+        return FTQ_E_INVALID_ARG;
+    }
+    return FTQ_OK;
+}
+
+/* True when two dense weights apply the identical FWHT-128 input rotation (or none). */
+bool same_in_rotation(const br::TensorView &a, const br::TensorView &b) {
+    if (!a.in_signs && !b.in_signs) return a.pc == b.pc;
+    if (!a.in_signs || !b.in_signs || a.pc != b.pc) return false;
+    if (a.in_signs == b.in_signs && a.in_signs_offset == b.in_signs_offset) return true;
+    const size_t n = size_t(a.pc) / 8u;
+    if (a.in_signs.storageMode != MTLStorageModeShared || b.in_signs.storageMode != MTLStorageModeShared) return false;
+    if (!span_ok(a.in_signs, a.in_signs_offset, n) || !span_ok(b.in_signs, b.in_signs_offset, n)) return false;
+    return std::memcmp((const uint8_t *)a.in_signs.contents + a.in_signs_offset,
+                       (const uint8_t *)b.in_signs.contents + b.in_signs_offset, n) == 0;
+}
+
+/* True when both half2 LUTs are identical (same buffer, or equal shared-storage contents), so one
+ * threadgroup copy serves both GLU branches (halves LUT threadgroup memory and raises occupancy). */
+bool same_lut_contents(Buffer a, size_t off_a, Buffer b, size_t off_b, size_t bytes) {
+    if (a == b && off_a == off_b) return true;
+    if (!a || !b || a.storageMode != MTLStorageModeShared || b.storageMode != MTLStorageModeShared) return false;
+    if (!span_ok(a, off_a, bytes) || !span_ok(b, off_b, bytes)) return false;
+    return std::memcmp((const uint8_t *)a.contents + off_a, (const uint8_t *)b.contents + off_b, bytes) == 0;
+}
+
+void bind_dense_weight(Encoder e, const br::TensorView &w, NSUInteger base) {
+    [e setBuffer:w.payload offset:w.payload_offset_bytes atIndex:base + 0u];
+    [e setBuffer:w.tile_row_rates offset:0 atIndex:base + 1u];
+    [e setBuffer:w.lut_half2 offset:0 atIndex:base + 2u];
+    [e setBuffer:w.scales offset:0 atIndex:base + 3u];
+}
+
+void bind_moe_table(Encoder e, const br::MoeTableView &t, NSUInteger base) {
+    [e setBuffer:t.blob offset:0 atIndex:base + 0u];
+    [e setBuffer:t.row_rates_pool offset:0 atIndex:base + 1u];
+    [e setBuffer:t.scales_pool offset:0 atIndex:base + 2u];
+    [e setBuffer:t.lut_half2_pool offset:0 atIndex:base + 3u];
+    [e setBuffer:t.slots offset:0 atIndex:base + 4u];
+}
+
+/* Dense apply kernel (general path) after nested GEMMs; inserts a barrier for borrowed concurrent encoders. */
+ftq_status encode_dense_apply(const ftq_metal_ctx *c, FTQEpilogueState *st, Command cmd,
+                              Buffer src_u, size_t off_u, Buffer src_g, Buffer bias, size_t off_bias,
+                              Buffer gbias, size_t off_gbias, Buffer by, size_t off_y, const EpApplyArgs &aa) {
+    bool owned = true, conc = false;
+    Encoder e = br::acquire_encoder(c, cmd, &owned, &conc);
+    if (!e) return FTQ_E_BACKEND;
+    stage_barrier(e, conc, src_u, src_g, by);
+    [e setComputePipelineState:st->applyDense];
+    [e setBuffer:src_u offset:off_u atIndex:0];
+    [e setBuffer:(src_g ? src_g : src_u) offset:(src_g ? 0u : off_u) atIndex:1];
+    [e setBuffer:(bias ? bias : by) offset:(bias ? off_bias : off_y) atIndex:2];
+    [e setBuffer:(gbias ? gbias : by) offset:(gbias ? off_gbias : off_y) atIndex:3];
+    [e setBuffer:by offset:off_y atIndex:4];
+    [e setBytes:&aa length:sizeof(aa) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((aa.out_rows + 63u) / 64u, (aa.n_rows + 3u) / 4u, 1u)
+      threadsPerThreadgroup:MTLSizeMake(64u, 4u, 1u)];
+    if (owned) [e endEncoding];
+    return FTQ_OK;
+}
+
+} // namespace
+
+extern "C" {
+
+ftq_status ftq_metal_encode_gemm_f32_ex(
+    ftq_metal_ctx *ctx, const ftq_metal_tensor *w, const ftq_metal_tensor *w_gate,
+    void *mtl_cmd_buf, uint32_t batch,
+    void *mtl_buf_x, size_t off_x, ptrdiff_t x_row_stride_bytes,
+    void *mtl_buf_bias, size_t off_bias,
+    void *mtl_buf_gate_bias, size_t off_gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    void *mtl_buf_y, size_t off_y, ptrdiff_t y_row_stride_bytes,
+    uint32_t gemm_flags) {
+    if (epilogue == nullptr) {
+        if (w_gate != nullptr || mtl_buf_bias != nullptr || mtl_buf_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        return ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                         mtl_buf_y, off_y, y_row_stride_bytes, gemm_flags);
+    }
+    br::TensorView wa{}, wg{};
+    if (!ctx || !mtl_cmd_buf || !br::tensor_view(ctx, w, &wa)) return FTQ_E_INVALID_ARG;
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
+    ftq_status vs = validate_epilogue_header(epilogue, false);
+    if (vs != FTQ_OK) return vs;
+
+    const uint32_t glu_op = epilogue->glu_op;
+    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    const bool glu = glu_op != FTQ_GLU_NONE;
+    const bool dual = glu && !is_packed;
+    uint32_t out_rows = wa.fmt.rows;
+    if (!glu) {
+        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || mtl_buf_gate_bias != nullptr) {
+            return FTQ_E_INVALID_ARG;
+        }
+    } else if (is_packed) {
+        if (w_gate != nullptr) return FTQ_E_INVALID_ARG;
+        if ((wa.fmt.rows & 1u) != 0u || wa.fmt.rows < 2u) return FTQ_E_BAD_SHAPE;
+        out_rows = wa.fmt.rows / 2u;
+    } else {
+        if (!br::tensor_view(ctx, w_gate, &wg)) return FTQ_E_INVALID_ARG;
+        if (wg.fmt.rows != wa.fmt.rows || wg.fmt.cols != wa.fmt.cols) return FTQ_E_BAD_SHAPE;
+    }
+
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
+    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_E_BAD_ALIGNMENT;
+    const uint32_t cols = wa.fmt.cols;
+    const uint64_t ld_x = (x_row_stride_bytes == 0) ? uint64_t(cols) : uint64_t(x_row_stride_bytes) / sizeof(float);
+    const uint64_t ld_y = (y_row_stride_bytes == 0) ? uint64_t(out_rows) : uint64_t(y_row_stride_bytes) / sizeof(float);
+    if (ld_x < cols || ld_y < out_rows) return FTQ_E_INVALID_ARG;
+    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+
+    if (!mtl_buf_bias && off_bias != 0u) return FTQ_E_INVALID_ARG;
+    if (!mtl_buf_gate_bias && off_gate_bias != 0u) return FTQ_E_INVALID_ARG;
+    ResolvedBias rb{}, rgb{};
+    vs = validate_bias_spec(epilogue->bias_kind, mtl_buf_bias != nullptr, epilogue->bias_row_stride_bytes,
+                            epilogue->bias_token_stride_bytes, out_rows, batch, 1u, 0u, false, &rb);
+    if (vs != FTQ_OK) return vs;
+    vs = validate_bias_spec(epilogue->gate_bias_kind, mtl_buf_gate_bias != nullptr,
+                            epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
+                            out_rows, batch, 1u, 0u, false, &rgb);
+    if (vs != FTQ_OK) return vs;
+
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLDevice> dev = br::ctx_device(ctx);
+        if (cmd.device != dev) return FTQ_E_INVALID_ARG;
+        if (batch == 0u) return FTQ_OK;
+        if (!mtl_buf_x || !mtl_buf_y) return FTQ_E_INVALID_ARG;
+
+        size_t span_x = 0u, span_y = 0u;
+        {
+            size_t px = 0u, py = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x) * sizeof(float), &px) ||
+                !ftq_internal::safe_add_size(px, size_t(cols) * sizeof(float), &span_x) ||
+                !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y) * sizeof(float), &py) ||
+                !ftq_internal::safe_add_size(py, size_t(out_rows) * sizeof(float), &span_y))
+                return FTQ_E_BAD_SHAPE;
+        }
+        Buffer bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        Buffer by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        Buffer bb = mtl_buf_bias ? (__bridge id<MTLBuffer>)mtl_buf_bias : nil;
+        Buffer bgb = mtl_buf_gate_bias ? (__bridge id<MTLBuffer>)mtl_buf_gate_bias : nil;
+        if (bx.device != dev || by.device != dev) return FTQ_E_INVALID_ARG;
+        if ((off_x & 3u) != 0u || (off_y & 3u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+        if (!span_ok(bx, off_x, span_x) || !span_ok(by, off_y, span_y)) return FTQ_E_BUFFER_TOO_SMALL;
+        vs = check_bias_buffer(dev, bb, off_bias, rb);
+        if (vs != FTQ_OK) return vs;
+        vs = check_bias_buffer(dev, bgb, off_gate_bias, rgb);
+        if (vs != FTQ_OK) return vs;
+        vs = check_bias_y_aliasing(rb, bb, off_bias, rgb, bgb, off_gate_bias, glu_op, by, off_y, span_y,
+                                   ld_y * sizeof(float), 0u, false);
+        if (vs != FTQ_OK) return vs;
+
+        if (!glu && rb.kind == FTQ_BIAS_NONE) {
+            return ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                             mtl_buf_y, off_y, y_row_stride_bytes, gemm_flags);
+        }
+        FTQEpilogueState *st = epilogue_state(ctx);
+        if (!st) return FTQ_E_BACKEND;
+
+        const bool xy_overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x, off_y, span_y);
+        const bool rot_out = (wa.out_signs != nil) || (dual && wg.out_signs != nil);
+        const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
+        const bool pc_ok = !dual || (wa.pc == wg.pc);
+        const bool fusable = !xy_overlap && !rot_out && packed_ok && pc_ok;
+        const bool use_mma = (batch > 8u) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u);
+        const bool same_rot = !dual || same_in_rotation(wa, wg);
+        EpPipes pp{};
+        if (fusable && !get_pipes(st, dev, dense_spec_key(wa, dual ? &wg : nullptr), &pp)) return FTQ_E_BACKEND;
+        const bool want_tensor = (pp.gemmTensor != nil) && !force_simdgroup_mma();
+        const bool mma_avail = want_tensor || (pp.gemmMma != nil);
+
+        EpDenseArgs ea{};
+        ea.mode = glu ? 1u : 0u;
+        ea.glu_op = glu_op;
+        ea.glu_alpha = resolved_alpha(epilogue);
+        ea.glu_limit = resolved_limit(epilogue);
+        ea.bias_kind = rb.kind;
+        ea.gbias_kind = rgb.kind;
+        ea.out_rows = out_rows;
+        ea.batch = batch;
+        ea.ld_y = ld_y;
+        ea.bias_row_s = rb.row_b / sizeof(float);
+        ea.gbias_row_s = rgb.row_b / sizeof(float);
+        const br::TensorView &wb = dual ? wg : wa;
+        ea.a_k_tiles = wa.pc / 16u;
+        ea.a_lshift = lut_shift_for(wa.lut_entries);
+        ea.a_lmask = wa.lut_entries - 1u;
+        ea.b_k_tiles = wb.pc / 16u;
+        ea.b_lshift = lut_shift_for(wb.lut_entries);
+        ea.b_lmask = wb.lut_entries - 1u;
+        ea.b_lut_same = (wb.lut_entries == wa.lut_entries &&
+                         same_lut_contents(wa.lut_half2, 0u, wb.lut_half2, 0u, size_t(wa.lut_entries) * sizeof(uint32_t)))
+                            ? 1u : 0u;
+        ea.a_tr_off = (is_packed && !is_swapped) ? out_rows / 16u : 0u;
+        ea.b_tr_off = (is_packed && is_swapped) ? out_rows / 16u : 0u;
+        ea.pc = wa.pc;
+
+        if (fusable && use_mma && same_rot && mma_avail) {
+            /* Fused MMA / matmul2d path: one shared FP16 x prep (with A's input rotation) for both branches. */
+            size_t xe = 0u, xb_bytes = 0u, xs_bytes = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(batch), size_t(wa.pc), &xe) ||
+                !ftq_internal::safe_mul_size(xe, sizeof(uint16_t), &xb_bytes) ||
+                !ftq_internal::safe_mul_size(size_t(batch), sizeof(float), &xs_bytes))
+                return FTQ_E_BAD_SHAPE;
+            Buffer x_f16 = br::checkout_scratch(ctx, cmd, xb_bytes);
+            Buffer x_scales = br::checkout_scratch(ctx, cmd, xs_bytes);
+            Pipeline prep = br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_f16_batch);
+            if (!x_f16 || !x_scales) return FTQ_E_OUT_OF_MEMORY;
+            if (!prep) return FTQ_E_BACKEND;
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            {
+                uint32_t xcfg[4] = {cols, wa.pc, batch, wa.in_signs ? 1u : 0u};
+                uint64_t ld_x_u64 = ld_x;
+                [e setComputePipelineState:prep];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:x_f16 offset:0 atIndex:1];
+                [e setBuffer:x_scales offset:0 atIndex:2];
+                [e setBuffer:(wa.in_signs ? wa.in_signs : bx) offset:(wa.in_signs ? wa.in_signs_offset : off_x) atIndex:3];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:4];
+                [e setBytes:&ld_x_u64 length:sizeof(ld_x_u64) atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(batch, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+            stage_barrier(e, conc, x_f16, x_scales);
+            const uint32_t tile_m = want_tensor ? 64u : 32u;
+            const uint32_t rows_per_tg = glu ? 32u : 64u;
+            [e setComputePipelineState:(want_tensor ? pp.gemmTensor : pp.gemmMma)];
+            bind_dense_weight(e, wa, 0u);
+            bind_dense_weight(e, wb, 4u);
+            [e setBuffer:x_f16 offset:0 atIndex:8];
+            [e setBuffer:x_scales offset:0 atIndex:9];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:10];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
+            [e setBuffer:by offset:off_y atIndex:12];
+            [e setBytes:&ea length:sizeof(ea) atIndex:13];
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + rows_per_tg - 1u) / rows_per_tg, (batch + tile_m - 1u) / tile_m, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        if (fusable && !use_mma && ea.a_k_tiles == ea.b_k_tiles) {
+            /* Fused F32 path (decode and small/strict-F32 batches): x read once per tile for both branches. */
+            Buffer xfa = nil, xfb = nil;
+            size_t xf_bytes = 0u;
+            {
+                size_t xe = 0u;
+                if (!ftq_internal::safe_mul_size(size_t(batch), size_t(wa.pc), &xe) ||
+                    !ftq_internal::safe_mul_size(xe, sizeof(float), &xf_bytes))
+                    return FTQ_E_BAD_SHAPE;
+            }
+            if (wa.in_signs) {
+                xfa = br::checkout_scratch(ctx, cmd, xf_bytes);
+                if (!xfa) return FTQ_E_OUT_OF_MEMORY;
+            }
+            const bool b_shares_a = !dual || same_in_rotation(wa, wg);
+            if (dual && wg.in_signs && !b_shares_a) {
+                xfb = br::checkout_scratch(ctx, cmd, xf_bytes);
+                if (!xfb) return FTQ_E_OUT_OF_MEMORY;
+            }
+            Pipeline rot = br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_batch);
+            if ((xfa || xfb) && !rot) return FTQ_E_BACKEND;
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            auto encode_rot = [&](Buffer dst, const br::TensorView &tv) {
+                uint32_t xcfg[4] = {cols, tv.pc, batch, 0u};
+                uint64_t ld_x_u64 = ld_x;
+                [e setComputePipelineState:rot];
+                [e setBuffer:bx offset:off_x atIndex:0];
+                [e setBuffer:dst offset:0 atIndex:1];
+                [e setBuffer:tv.in_signs offset:tv.in_signs_offset atIndex:2];
+                [e setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+                [e setBytes:&ld_x_u64 length:sizeof(ld_x_u64) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(tv.pc / 128u, (batch + 7u) / 8u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            };
+            if (xfa) encode_rot(xfa, wa);
+            if (xfb) encode_rot(xfb, wg);
+            if (xfa || xfb) stage_barrier(e, conc, xfa, xfb);
+
+            Buffer xa_buf = xfa ? xfa : bx;
+            size_t xa_off = xfa ? 0u : off_x;
+            ea.ld_xa = xfa ? uint64_t(wa.pc) : ld_x;
+            ea.xa_limit = xfa ? wa.pc : cols;
+            Buffer xb_buf = xa_buf;
+            size_t xb_off = xa_off;
+            ea.ld_xb = ea.ld_xa;
+            ea.xb_limit = ea.xa_limit;
+            if (dual && !b_shares_a) {
+                xb_buf = xfb ? xfb : bx;
+                xb_off = xfb ? 0u : off_x;
+                ea.ld_xb = xfb ? uint64_t(wg.pc) : ld_x;
+                ea.xb_limit = xfb ? wg.pc : cols;
+            }
+            ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
+            const uint32_t mb = (batch == 1u) ? 1u : 8u;
+            [e setComputePipelineState:(mb == 1u ? pp.denseM1 : pp.denseM8)];
+            bind_dense_weight(e, wa, 0u);
+            bind_dense_weight(e, wb, 4u);
+            [e setBuffer:xa_buf offset:xa_off atIndex:8];
+            [e setBuffer:xb_buf offset:xb_off atIndex:9];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:10];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
+            [e setBuffer:by offset:off_y atIndex:12];
+            [e setBytes:&ea length:sizeof(ea) atIndex:13];
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, (batch + mb - 1u) / mb, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        /* General path: nested public GEMMs into scratch (rotation / aliasing handled there) + one apply kernel. */
+        EpApplyArgs aa{};
+        aa.glu_op = glu_op;
+        aa.glu_alpha = ea.glu_alpha;
+        aa.glu_limit = ea.glu_limit;
+        aa.bias_kind = rb.kind;
+        aa.gbias_kind = rgb.kind;
+        aa.out_rows = out_rows;
+        aa.n_rows = batch;
+        aa.ld_y = ld_y;
+        aa.bias_row_s = rb.row_b / sizeof(float);
+        aa.gbias_row_s = rgb.row_b / sizeof(float);
+        if (!glu) {
+            const bool inplace = (rb.kind == FTQ_BIAS_FULL && bb == by && off_bias == off_y);
+            if (!inplace) {
+                ftq_status s2 = ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                                          mtl_buf_y, off_y, y_row_stride_bytes, gemm_flags);
+                if (s2 != FTQ_OK) return s2;
+                aa.ld_u = ld_y;
+                return encode_dense_apply(ctx, st, cmd, by, off_y, nil, bb, off_bias, bgb, off_gate_bias, by, off_y, aa);
+            }
+            size_t te = 0u, tb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &te) ||
+                !ftq_internal::safe_mul_size(te, sizeof(float), &tb))
+                return FTQ_E_BAD_SHAPE;
+            Buffer tmp = br::checkout_scratch(ctx, cmd, tb);
+            if (!tmp) return FTQ_E_OUT_OF_MEMORY;
+            ftq_status s2 = ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                                      (__bridge void *)tmp, 0u, ptrdiff_t(size_t(out_rows) * sizeof(float)),
+                                                      gemm_flags);
+            if (s2 != FTQ_OK) return s2;
+            aa.ld_u = out_rows;
+            return encode_dense_apply(ctx, st, cmd, tmp, 0u, nil, bb, off_bias, bgb, off_gate_bias, by, off_y, aa);
+        }
+        size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
+        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(wa.fmt.rows), &ue) ||
+            !ftq_internal::safe_mul_size(ue, sizeof(float), &ub) ||
+            !ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &ge) ||
+            !ftq_internal::safe_mul_size(ge, sizeof(float), &gb))
+            return FTQ_E_BAD_SHAPE;
+        Buffer tmp_u = br::checkout_scratch(ctx, cmd, ub);
+        Buffer tmp_g = dual ? br::checkout_scratch(ctx, cmd, gb) : nil;
+        if (!tmp_u || (dual && !tmp_g)) return FTQ_E_OUT_OF_MEMORY;
+        ftq_status s2 = ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                                  (__bridge void *)tmp_u, 0u,
+                                                  ptrdiff_t(size_t(wa.fmt.rows) * sizeof(float)), gemm_flags);
+        if (s2 != FTQ_OK) return s2;
+        if (dual) {
+            s2 = ftq_metal_encode_gemm_f32(ctx, w_gate, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
+                                           (__bridge void *)tmp_g, 0u, ptrdiff_t(size_t(out_rows) * sizeof(float)),
+                                           gemm_flags);
+            if (s2 != FTQ_OK) return s2;
+        }
+        aa.has_g = 1u;
+        aa.ld_u = wa.fmt.rows;
+        aa.ld_g = dual ? out_rows : wa.fmt.rows;
+        aa.u_off = (is_packed && !is_swapped) ? out_rows : 0u;
+        aa.g_off = (is_packed && is_swapped) ? out_rows : 0u;
+        return encode_dense_apply(ctx, st, cmd, tmp_u, 0u, dual ? tmp_g : tmp_u, bb, off_bias, bgb, off_gate_bias,
+                                  by, off_y, aa);
+    }
+}
+
+ftq_status ftq_metal_encode_moe_gemm_f32_ex(
+    ftq_metal_ctx *ctx, const ftq_metal_moe_table *tbl, const ftq_metal_moe_table *tbl_gate,
+    void *mtl_cmd_buf, const ftq_moe_gemm_desc *desc,
+    void *mtl_buf_ids, size_t off_ids,
+    void *mtl_buf_expert_to_slot, size_t off_expert_to_slot,
+    void *mtl_buf_x, size_t off_x,
+    void *mtl_buf_bias, size_t off_bias,
+    void *mtl_buf_gate_bias, size_t off_gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    void *mtl_buf_y, size_t off_y) {
+    if (epilogue == nullptr) {
+        if (tbl_gate != nullptr || mtl_buf_bias != nullptr || mtl_buf_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        return ftq_metal_encode_moe_gemm_f32(ctx, tbl, mtl_cmd_buf, desc, mtl_buf_ids, off_ids,
+                                             mtl_buf_expert_to_slot, off_expert_to_slot, mtl_buf_x, off_x,
+                                             mtl_buf_y, off_y);
+    }
+    if (!desc) return FTQ_E_INVALID_ARG;
+    if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
+    for (uint32_t i = sizeof(ftq_moe_gemm_desc); i < desc->struct_size; ++i) {
+        if (raw_desc[i] != 0u) return FTQ_E_UNSUPPORTED;
+    }
+    const uint32_t flags = desc->flags;
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
+    br::MoeTableView ta{}, tg{};
+    if (!ctx || !mtl_cmd_buf || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_E_INVALID_ARG;
+    ftq_status vs = validate_epilogue_header(epilogue, true);
+    if (vs != FTQ_OK) return vs;
+
+    if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_E_INVALID_ARG;
+    if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_E_INVALID_ARG;
+    if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
+        return FTQ_E_BAD_ALIGNMENT;
+    }
+
+    const uint32_t glu_op = epilogue->glu_op;
+    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    const bool glu = glu_op != FTQ_GLU_NONE;
+    const bool dual = glu && !is_packed;
+    uint32_t out_rows = ta.rows;
+    if (!glu) {
+        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (tbl_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || mtl_buf_gate_bias != nullptr) {
+            return FTQ_E_INVALID_ARG;
+        }
+    } else if (is_packed) {
+        if (tbl_gate != nullptr) return FTQ_E_INVALID_ARG;
+        if ((ta.rows & 1u) != 0u || ta.rows < 2u) return FTQ_E_BAD_SHAPE;
+        out_rows = ta.rows / 2u;
+    } else {
+        if (!br::moe_table_view(ctx, tbl_gate, &tg)) return FTQ_E_INVALID_ARG;
+        if (tg.max_slots != ta.max_slots || tg.rows != ta.rows || tg.cols != ta.cols) return FTQ_E_BAD_SHAPE;
+    }
+
+    const uint32_t n_tokens = desc->n_tokens;
+    const uint32_t top_k = desc->top_k;
+    const uint32_t n_x_slots = desc->n_x_slots;
+    const uint32_t n_logical = desc->n_logical_experts;
+    const uint32_t n_exp_entries = (n_logical > 0u) ? n_logical : ta.max_slots;
+
+    if (!mtl_buf_bias && off_bias != 0u) return FTQ_E_INVALID_ARG;
+    if (!mtl_buf_gate_bias && off_gate_bias != 0u) return FTQ_E_INVALID_ARG;
+    ResolvedBias rb{}, rgb{};
+    vs = validate_bias_spec(epilogue->bias_kind, mtl_buf_bias != nullptr, epilogue->bias_row_stride_bytes,
+                            epilogue->bias_token_stride_bytes, out_rows, n_tokens, top_k, n_exp_entries, true, &rb);
+    if (vs != FTQ_OK) return vs;
+    vs = validate_bias_spec(epilogue->gate_bias_kind, mtl_buf_gate_bias != nullptr,
+                            epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
+                            out_rows, n_tokens, top_k, n_exp_entries, true, &rgb);
+    if (vs != FTQ_OK) return vs;
+
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLDevice> dev = br::ctx_device(ctx);
+        if (cmd.device != dev) return FTQ_E_INVALID_ARG;
+        if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
+        if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_E_INVALID_ARG;
+        if (!mtl_buf_ids || !mtl_buf_x || !mtl_buf_y) return FTQ_E_INVALID_ARG;
+
+        const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
+        if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_E_BAD_SHAPE;
+        const uint64_t ids_tok_min_b = uint64_t(top_k) * ids_slot_b;
+        const uint64_t ids_tok_b = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : ids_tok_min_b;
+        if (ids_tok_b < ids_tok_min_b) return FTQ_E_INVALID_ARG;
+
+        const uint64_t x_slot_min_b = uint64_t(ta.cols) * sizeof(float);
+        const uint64_t x_slot_b = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : x_slot_min_b;
+        if (x_slot_b < x_slot_min_b) return FTQ_E_INVALID_ARG;
+        if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_E_BAD_SHAPE;
+        const uint64_t x_tok_min_b = uint64_t(n_x_slots) * x_slot_b;
+        const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
+        if (x_tok_b < x_tok_min_b) return FTQ_E_INVALID_ARG;
+
+        const uint64_t y_slot_min_b = uint64_t(out_rows) * sizeof(float);
+        const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
+        if (y_slot_b < y_slot_min_b) return FTQ_E_INVALID_ARG;
+        if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_E_BAD_SHAPE;
+        const uint64_t y_tok_min_b = uint64_t(top_k) * y_slot_b;
+        const uint64_t y_tok_b = desc->y_token_stride_bytes ? desc->y_token_stride_bytes : y_tok_min_b;
+        if (y_tok_b < y_tok_min_b) return FTQ_E_INVALID_ARG;
+
+        const uint64_t tail_ids_b = uint64_t(top_k - 1u) * ids_slot_b + sizeof(int32_t);
+        const uint64_t tail_x_b = uint64_t(n_x_slots - 1u) * x_slot_b + x_slot_min_b;
+        const uint64_t tail_y_b = uint64_t(top_k - 1u) * y_slot_b + y_slot_min_b;
+        if (n_tokens > 1u &&
+            (uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_ids_b) / ids_tok_b ||
+             uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_x_b) / x_tok_b ||
+             uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_y_b) / y_tok_b)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        const uint64_t span_ids_b = uint64_t(n_tokens - 1u) * ids_tok_b + tail_ids_b;
+        const uint64_t span_x_b = uint64_t(n_tokens - 1u) * x_tok_b + tail_x_b;
+        const uint64_t span_y_b = uint64_t(n_tokens - 1u) * y_tok_b + tail_y_b;
+        if (span_ids_b > SIZE_MAX || span_x_b > SIZE_MAX || span_y_b > SIZE_MAX) return FTQ_E_BAD_SHAPE;
+        size_t n_pairs_sz = 0u;
+        if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) ||
+            n_pairs_sz > (UINT32_MAX - 256u)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        const uint32_t n_pairs = uint32_t(n_pairs_sz);
+
+        Buffer bids = (__bridge id<MTLBuffer>)mtl_buf_ids;
+        Buffer be2s = mtl_buf_expert_to_slot ? (__bridge id<MTLBuffer>)mtl_buf_expert_to_slot : nil;
+        Buffer bx = (__bridge id<MTLBuffer>)mtl_buf_x;
+        Buffer by = (__bridge id<MTLBuffer>)mtl_buf_y;
+        Buffer bb = mtl_buf_bias ? (__bridge id<MTLBuffer>)mtl_buf_bias : nil;
+        Buffer bgb = mtl_buf_gate_bias ? (__bridge id<MTLBuffer>)mtl_buf_gate_bias : nil;
+        if (bids.device != dev || bx.device != dev || by.device != dev || (be2s && be2s.device != dev)) {
+            return FTQ_E_INVALID_ARG;
+        }
+        if ((off_ids & 3u) != 0u || (off_x & 3u) != 0u || (off_y & 3u) != 0u ||
+            (be2s && (off_expert_to_slot & 3u) != 0u)) {
+            return FTQ_E_BAD_ALIGNMENT;
+        }
+        if (!span_ok(bids, off_ids, span_ids_b) || !span_ok(bx, off_x, span_x_b) || !span_ok(by, off_y, span_y_b)) {
+            return FTQ_E_BUFFER_TOO_SMALL;
+        }
+        size_t e2s_bytes = 0u;
+        if (be2s) {
+            if (!ftq_internal::safe_mul_size(size_t(n_logical), sizeof(int32_t), &e2s_bytes)) return FTQ_E_BAD_SHAPE;
+            if (!span_ok(be2s, off_expert_to_slot, e2s_bytes)) return FTQ_E_BUFFER_TOO_SMALL;
+        }
+        vs = check_bias_buffer(dev, bb, off_bias, rb);
+        if (vs != FTQ_OK) return vs;
+        vs = check_bias_buffer(dev, bgb, off_gate_bias, rgb);
+        if (vs != FTQ_OK) return vs;
+        const bool y_aliases_routing =
+            ((by == bids) && ftq_internal::byte_ranges_overlap(off_y, span_y_b, off_ids, span_ids_b)) ||
+            (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap(off_y, span_y_b, off_expert_to_slot, e2s_bytes));
+        if (y_aliases_routing) return FTQ_E_INVALID_ARG;
+        vs = check_bias_y_aliasing(rb, bb, off_bias, rgb, bgb, off_gate_bias, glu_op, by, off_y, span_y_b,
+                                   y_slot_b, y_tok_b, true);
+        if (vs != FTQ_OK) return vs;
+
+        if (!glu && rb.kind == FTQ_BIAS_NONE) {
+            return ftq_metal_encode_moe_gemm_f32(ctx, tbl, mtl_cmd_buf, desc, mtl_buf_ids, off_ids,
+                                                 mtl_buf_expert_to_slot, off_expert_to_slot, mtl_buf_x, off_x,
+                                                 mtl_buf_y, off_y);
+        }
+        FTQEpilogueState *st = epilogue_state(ctx);
+        if (!st) return FTQ_E_BACKEND;
+
+        MoeArgsMirror ma{};
+        ma.n_pairs = n_pairs;
+        ma.top_k = top_k;
+        ma.n_x_slots = n_x_slots;
+        ma.n_slots = ta.max_slots;
+        ma.n_logical_experts = n_logical;
+        ma.valid_rows = ta.rows;
+        ma.valid_cols = ta.cols;
+        ma.flags = flags;
+        ma.ids_slot_s = ids_slot_b;
+        ma.ids_tok_s = ids_tok_b;
+        ma.x_slot_s = x_slot_b;
+        ma.x_tok_s = x_tok_b;
+        ma.y_slot_s = y_slot_b;
+        ma.y_tok_s = y_tok_b;
+        ma.pc_max = ta.pc_max;
+        ma.pr_max = ta.pr_max;
+        Buffer e2s_bind = be2s ? be2s : bids;
+        const size_t e2s_off = be2s ? off_expert_to_slot : off_ids;
+        const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
+
+        const bool overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x_b, off_y, span_y_b);
+        const bool any_rot = ta.has_rot_in || ta.has_rot_out || (dual && (tg.has_rot_in || tg.has_rot_out));
+        const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
+        const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
+        const bool fusable = !overlap && !any_rot && packed_ok && pc_ok;
+        const bool use_grouped = ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (n_pairs > ta.max_slots || n_tokens >= 16u);
+        EpPipes pp{};
+        if (fusable && !get_pipes(st, dev, moe_spec_key(ta, dual ? &tg : nullptr), &pp)) return FTQ_E_BACKEND;
+        const bool want_tensor = (pp.moeGroupedTensor != nil) && !force_simdgroup_mma();
+        const bool grouped_avail = want_tensor || (pp.moeGroupedMma != nil);
+
+        const br::MoeTableView &tb = dual ? tg : ta;
+        EpMoeArgs ep{};
+        ep.mode = glu ? 1u : 0u;
+        ep.glu_op = glu_op;
+        ep.glu_alpha = resolved_alpha(epilogue);
+        ep.glu_limit = resolved_limit(epilogue);
+        ep.bias_kind = rb.kind;
+        ep.gbias_kind = rgb.kind;
+        ep.out_rows = out_rows;
+        ep.a_tr_off = (is_packed && !is_swapped) ? out_rows / 16u : 0u;
+        ep.b_tr_off = (is_packed && is_swapped) ? out_rows / 16u : 0u;
+        ep.b_lut_same = (!dual) ? 1u : 0u;
+        ep.bias_row_s = rb.row_b / sizeof(float);
+        ep.bias_tok_s = rb.tok_b / sizeof(float);
+        ep.gbias_row_s = rgb.row_b / sizeof(float);
+        ep.gbias_tok_s = rgb.tok_b / sizeof(float);
+
+        if (fusable && !use_grouped) {
+            /* Fused MoE decode: one pass over routed pairs, x read once for both branches. */
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:pp.moeGemv];
+            bind_moe_table(e, ta, 0u);
+            bind_moe_table(e, tb, 5u);
+            [e setBuffer:bids offset:off_ids atIndex:10];
+            [e setBuffer:e2s_bind offset:e2s_off atIndex:11];
+            [e setBuffer:bx offset:off_x atIndex:12];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:13];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:14];
+            [e setBuffer:by offset:off_y atIndex:15];
+            [e setBytes:&ma length:sizeof(ma) atIndex:16];
+            [e setBytes:&ep length:sizeof(ep) atIndex:17];
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, n_pairs, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        if (fusable && use_grouped && grouped_avail) {
+            /* Fused grouped MoE: one shared routing pass and x_sorted_f16 prep for both branches. */
+            Pipeline p_zero = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_u32);
+            Pipeline p_hist = br::ctx_pipeline(ctx, br::CtxPipe::moe_hist_pairs);
+            Pipeline p_scan = br::ctx_pipeline(ctx, br::CtxPipe::moe_scan_emit_tiles);
+            Pipeline p_scatter = br::ctx_pipeline(ctx, br::CtxPipe::moe_scatter_pairs);
+            Pipeline p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16);
+            Pipeline p_zero_missing = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_missing_f32);
+            if (!p_zero || !p_hist || !p_scan || !p_scatter || !p_prep || !p_zero_missing) return FTQ_E_BACKEND;
+
+            const uint32_t max_m_tiles = std::min<uint32_t>(n_pairs, (n_pairs / 32u) + std::min<uint32_t>(n_pairs, ta.max_slots));
+            ma.max_m_tiles = max_m_tiles;
+            auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
+            const size_t off_slot_count = 0u;
+            const size_t off_slot_off = align256(off_slot_count + size_t(ta.max_slots) * sizeof(uint32_t));
+            const size_t off_slot_cur = align256(off_slot_off + size_t(ta.max_slots) * sizeof(uint32_t));
+            const size_t off_totals = align256(off_slot_cur + size_t(ta.max_slots) * sizeof(uint32_t));
+            const size_t off_sorted = align256(off_totals + 16u);
+            const size_t off_mtiles = align256(off_sorted + size_t(n_pairs) * sizeof(uint32_t));
+            const size_t off_xscales = align256(off_mtiles + size_t(max_m_tiles) * sizeof(MoeTileMirror));
+            const size_t work_bytes = align256(off_xscales + size_t(n_pairs) * sizeof(float));
+            size_t xe = 0u, xb_bytes = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(ta.pc_max), &xe) ||
+                !ftq_internal::safe_mul_size(xe, sizeof(uint16_t), &xb_bytes))
+                return FTQ_E_BAD_SHAPE;
+            Buffer work = br::checkout_scratch(ctx, cmd, work_bytes);
+            Buffer x_sorted = br::checkout_scratch(ctx, cmd, xb_bytes);
+            if (!work || !x_sorted) return FTQ_E_OUT_OF_MEMORY;
+
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            [e setComputePipelineState:p_zero];
+            [e setBuffer:work offset:off_slot_count atIndex:0];
+            [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:1];
+            [e dispatchThreadgroups:MTLSizeMake((ta.max_slots + 255u) / 256u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, conc, work);
+
+            [e setComputePipelineState:p_hist];
+            [e setBuffer:bids offset:off_ids atIndex:0];
+            [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+            [e setBuffer:ta.slots offset:0 atIndex:2];
+            [e setBuffer:work offset:off_slot_count atIndex:3];
+            [e setBytes:&ma length:sizeof(ma) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((n_pairs + 255u) / 256u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, conc, work);
+
+            [e setComputePipelineState:p_scan];
+            [e setBuffer:work offset:off_slot_count atIndex:0];
+            [e setBuffer:work offset:off_slot_off atIndex:1];
+            [e setBuffer:work offset:off_slot_cur atIndex:2];
+            [e setBuffer:work offset:off_mtiles atIndex:3];
+            [e setBuffer:work offset:off_totals atIndex:4];
+            [e setBytes:&ma length:sizeof(ma) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, conc, work);
+
+            [e setComputePipelineState:p_scatter];
+            [e setBuffer:bids offset:off_ids atIndex:0];
+            [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+            [e setBuffer:ta.slots offset:0 atIndex:2];
+            [e setBuffer:work offset:off_slot_off atIndex:3];
+            [e setBuffer:work offset:off_slot_cur atIndex:4];
+            [e setBuffer:work offset:off_sorted atIndex:5];
+            [e setBytes:&ma length:sizeof(ma) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake((n_pairs + 255u) / 256u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, conc, work);
+
+            [e setComputePipelineState:p_prep];
+            [e setBuffer:work offset:off_sorted atIndex:0];
+            [e setBuffer:work offset:off_totals atIndex:1];
+            [e setBuffer:bids offset:off_ids atIndex:2];
+            [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+            [e setBuffer:ta.slots offset:0 atIndex:4];
+            [e setBuffer:ta.blob offset:0 atIndex:5];
+            [e setBuffer:bx offset:off_x atIndex:6];
+            [e setBuffer:x_sorted offset:0 atIndex:7];
+            [e setBuffer:work offset:off_xscales atIndex:8];
+            [e setBytes:&ma length:sizeof(ma) atIndex:9];
+            [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            stage_barrier(e, conc, work, x_sorted);
+
+            if (!skip_missing) {
+                MoeArgsMirror mz = ma;
+                mz.valid_rows = out_rows; /* zero only the out_rows epilogue outputs per missing pair */
+                [e setComputePipelineState:p_zero_missing];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:by offset:off_y atIndex:3];
+                [e setBytes:&mz length:sizeof(mz) atIndex:4];
+                [e setBuffer:work offset:off_totals atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, (n_pairs + 15u) / 16u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                stage_barrier(e, conc, by);
+            }
+
+            [e setComputePipelineState:(want_tensor ? pp.moeGroupedTensor : pp.moeGroupedMma)];
+            bind_moe_table(e, ta, 0u);
+            bind_moe_table(e, tb, 5u);
+            [e setBuffer:work offset:off_mtiles atIndex:10];
+            [e setBuffer:work offset:off_totals atIndex:11];
+            [e setBuffer:work offset:off_sorted atIndex:12];
+            [e setBuffer:x_sorted offset:0 atIndex:13];
+            [e setBuffer:work offset:off_xscales atIndex:14];
+            [e setBuffer:bids offset:off_ids atIndex:15];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:16];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:17];
+            [e setBuffer:by offset:off_y atIndex:18];
+            [e setBytes:&ma length:sizeof(ma) atIndex:19];
+            [e setBytes:&ep length:sizeof(ep) atIndex:20];
+            const uint32_t rows_per_tg = glu ? 32u : 64u;
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + rows_per_tg - 1u) / rows_per_tg, max_m_tiles, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        /* General path: nested public MoE GEMMs into tight scratch + one routed apply kernel. */
+        EpApplyArgs aa{};
+        aa.glu_op = glu_op;
+        aa.glu_alpha = ep.glu_alpha;
+        aa.glu_limit = ep.glu_limit;
+        aa.bias_kind = rb.kind;
+        aa.gbias_kind = rgb.kind;
+        aa.out_rows = out_rows;
+        aa.n_rows = n_pairs;
+        aa.skip_missing = skip_missing ? 1u : 0u;
+        aa.bias_row_s = ep.bias_row_s;
+        aa.bias_tok_s = ep.bias_tok_s;
+        aa.gbias_row_s = ep.gbias_row_s;
+        aa.gbias_tok_s = ep.gbias_tok_s;
+        ftq_moe_gemm_desc sub = *desc;
+        sub.struct_size = sizeof(ftq_moe_gemm_desc);
+        sub.y_slot_stride_bytes = 0u;
+        sub.y_token_stride_bytes = 0u;
+
+        Buffer src_u = nil, src_g = nil;
+        if (!glu) {
+            const bool inplace = (rb.kind == FTQ_BIAS_FULL && bb == by && off_bias == off_y);
+            if (!inplace) {
+                ftq_status s2 = ftq_metal_encode_moe_gemm_f32(ctx, tbl, mtl_cmd_buf, desc, mtl_buf_ids, off_ids,
+                                                              mtl_buf_expert_to_slot, off_expert_to_slot,
+                                                              mtl_buf_x, off_x, mtl_buf_y, off_y);
+                if (s2 != FTQ_OK) return s2;
+                aa.u_from_y = 1u;
+            } else {
+                size_t te = 0u, tbytes = 0u;
+                if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &te) ||
+                    !ftq_internal::safe_mul_size(te, sizeof(float), &tbytes))
+                    return FTQ_E_BAD_SHAPE;
+                src_u = br::checkout_scratch(ctx, cmd, tbytes);
+                if (!src_u) return FTQ_E_OUT_OF_MEMORY;
+                ftq_status s2 = ftq_metal_encode_moe_gemm_f32(ctx, tbl, mtl_cmd_buf, &sub, mtl_buf_ids, off_ids,
+                                                              mtl_buf_expert_to_slot, off_expert_to_slot,
+                                                              mtl_buf_x, off_x, (__bridge void *)src_u, 0u);
+                if (s2 != FTQ_OK) return s2;
+                aa.ld_u = out_rows;
+            }
+        } else {
+            size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(ta.rows), &ue) ||
+                !ftq_internal::safe_mul_size(ue, sizeof(float), &ub) ||
+                !ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &ge) ||
+                !ftq_internal::safe_mul_size(ge, sizeof(float), &gb))
+                return FTQ_E_BAD_SHAPE;
+            src_u = br::checkout_scratch(ctx, cmd, ub);
+            src_g = dual ? br::checkout_scratch(ctx, cmd, gb) : src_u;
+            if (!src_u || !src_g) return FTQ_E_OUT_OF_MEMORY;
+            ftq_status s2 = ftq_metal_encode_moe_gemm_f32(ctx, tbl, mtl_cmd_buf, &sub, mtl_buf_ids, off_ids,
+                                                          mtl_buf_expert_to_slot, off_expert_to_slot,
+                                                          mtl_buf_x, off_x, (__bridge void *)src_u, 0u);
+            if (s2 != FTQ_OK) return s2;
+            if (dual) {
+                s2 = ftq_metal_encode_moe_gemm_f32(ctx, tbl_gate, mtl_cmd_buf, &sub, mtl_buf_ids, off_ids,
+                                                   mtl_buf_expert_to_slot, off_expert_to_slot,
+                                                   mtl_buf_x, off_x, (__bridge void *)src_g, 0u);
+                if (s2 != FTQ_OK) return s2;
+            }
+            aa.has_g = 1u;
+            aa.ld_u = ta.rows;
+            aa.ld_g = dual ? out_rows : ta.rows;
+            aa.u_off = (is_packed && !is_swapped) ? out_rows : 0u;
+            aa.g_off = (is_packed && is_swapped) ? out_rows : 0u;
+        }
+
+        bool owned = true, conc = false;
+        Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+        if (!e) return FTQ_E_BACKEND;
+        stage_barrier(e, conc, src_u, (src_g != src_u) ? src_g : nil, by);
+        [e setComputePipelineState:st->applyMoe];
+        [e setBuffer:(src_u ? src_u : by) offset:(src_u ? 0u : off_y) atIndex:0];
+        [e setBuffer:(src_g ? src_g : by) offset:(src_g ? 0u : off_y) atIndex:1];
+        [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:2];
+        [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:3];
+        [e setBuffer:by offset:off_y atIndex:4];
+        [e setBytes:&aa length:sizeof(aa) atIndex:5];
+        [e setBuffer:bids offset:off_ids atIndex:6];
+        [e setBuffer:e2s_bind offset:e2s_off atIndex:7];
+        [e setBuffer:ta.slots offset:0 atIndex:8];
+        [e setBytes:&ma length:sizeof(ma) atIndex:9];
+        [e dispatchThreadgroups:MTLSizeMake((out_rows + 63u) / 64u, (n_pairs + 3u) / 4u, 1u)
+          threadsPerThreadgroup:MTLSizeMake(64u, 4u, 1u)];
+        if (owned) [e endEncoding];
+        return FTQ_OK;
+    }
+}
+
+} // extern "C"
