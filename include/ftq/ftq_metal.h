@@ -53,12 +53,17 @@ FTQ_API ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor
 /* Async command-buffer encoding APIs (do NOT commit or wait; caller owns mtl_cmd_buf).
  * Contract: mtl_cmd_buf must retain buffer references (standard [queue commandBuffer], NOT
  * commandBufferWithUnretainedReferences) because rotated/fallback paths allocate temporary scratch.
+ *   - ftq_metal_set_encoder: Bind a caller-owned compute encoder to mtl_cmd_buf (or NULL to clear).
+ *     When bound, async encode APIs dispatch into that encoder without calling endEncoding, using
+ *     memoryBarrierWithResources between internal stages whenever is_concurrent != 0.
  *   - ftq_metal_encode_gemv_f16: FP16 [cols] -> FP16 [rows] in caller MTLBuffers (validates bounds,
  *     alignment, device match, and overlap including offset 0; handles rotation automatically).
  *   - ftq_metal_encode_gemv_f32: FP32 [cols] -> FP32 [rows] in caller MTLBuffers (overflow-safe true
  *     FP32 accumulation without FP16 I/O staging/clamping; handles rotation automatically).
  *   - ftq_metal_encode_dequant_i8: INT8 [out_rows, out_cols] + FP32 scales [out_rows] into MTLBuffers.
  *   - ftq_metal_encode_decode_f16: FP16 [out_rows, out_cols] into MTLBuffer. */
+FTQ_API ftq_status ftq_metal_set_encoder(ftq_metal_ctx *ctx, void *mtl_cmd_buf,
+                                         void *mtl_compute_encoder, uint32_t is_concurrent);
 FTQ_API ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
