@@ -3441,7 +3441,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32(
         const bool y_aliases_routing =
             ((by == bids) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_ids, span_ids_b)) ||
             (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_expert_to_slot, (uint64_t)e2s_bytes));
-        const bool need_y_buf = tbl->has_rot_out || overlap || y_aliases_routing;
+        if (y_aliases_routing) return FTQ_E_INVALID_ARG;
+        const bool need_y_buf = tbl->has_rot_out || overlap;
 
         Buffer x_rot = nil, y_rot = nil;
         if (tbl->has_rot_in) {

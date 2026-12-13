@@ -1092,14 +1092,16 @@ int ftq_test_metal_interop(void) {
                     ctx, 2u, bad_hdrs.data(), (__bridge void *)bad_shape_buf, 256u, strided_stride, &bad_tbl);
                 MCHECK(bad_shape_st == FTQ_E_BAD_SHAPE, "moe table rejects mismatched slot shape");
 
-                /* P1-1 wrap-around regression: base + e * stride exceeding buf.length must fail cleanly */
-                id<MTLBuffer> short_strided_buf = [dev newBufferWithLength:(size_t)(strided_stride + 256u)
+                /* P1-1 wrap-around regression: slots 0 and 1 fit completely, slot 2 starts past buf.length */
+                const uint64_t wrap_stride = strided_stride + 64u;
+                id<MTLBuffer> short_strided_buf = [dev newBufferWithLength:(size_t)(2u * wrap_stride - 8u)
                                                                   options:MTLResourceStorageModeShared];
                 std::memcpy((uint8_t *)short_strided_buf.contents, slot_blobs[0].data(), slot_blobs[0].size());
+                std::memcpy((uint8_t *)short_strided_buf.contents + wrap_stride, slot_blobs[1].data(), slot_blobs[1].size());
                 MCHECK(ftq_metal_moe_table_from_blob_buffer(
                            ctx, 3u, host_headers.data(), (__bridge void *)short_strided_buf, 0u,
-                           strided_stride, &bad_tbl) == FTQ_E_BUFFER_TOO_SMALL,
-                       "moe table rejects strided slots exceeding buffer length (no wraparound)");
+                           wrap_stride, &bad_tbl) == FTQ_E_BUFFER_TOO_SMALL,
+                       "moe table rejects strided slots starting past buffer length (no wraparound)");
             }
 
             ftq_metal_moe_table *tbl_strided = nullptr;
@@ -1153,6 +1155,12 @@ int ftq_test_metal_interop(void) {
                            (__bridge void *)b_ids, 0u, nullptr, 0u,
                            (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_UNSUPPORTED,
                        "moe rejects FTQ_GEMM_STRICT_INT8");
+                d.flags = FTQ_GEMM_DEFAULT;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &d,
+                           (__bridge void *)by, 0u, nullptr, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_INVALID_ARG,
+                       "moe rejects y aliasing ids");
 
                 struct ExtendedDesc {
                     ftq_moe_gemm_desc base;
