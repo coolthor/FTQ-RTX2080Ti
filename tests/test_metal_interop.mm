@@ -847,6 +847,11 @@ int ftq_test_metal_interop(void) {
                     MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
                                                      (__bridge void *)bx, 0u, 0,
                                                      (__bridge void *)by, 0u, 0,
+                                                     FTQ_GEMM_STRICT_INT8) == FTQ_E_UNSUPPORTED,
+                           "gemm rejects FTQ_GEMM_STRICT_INT8");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
+                                                     (__bridge void *)bx, 0u, 0,
+                                                     (__bridge void *)by, 0u, 0,
                                                      (1u << 15)) == FTQ_E_UNSUPPORTED,
                            "gemm rejects unknown flag bits");
                     MCHECK(ftq_metal_encode_gemm_f32(ctx, mt_g, (__bridge void *)ec, 1u,
@@ -1086,6 +1091,15 @@ int ftq_test_metal_interop(void) {
                 ftq_status bad_shape_st = ftq_metal_moe_table_from_blob_buffer(
                     ctx, 2u, bad_hdrs.data(), (__bridge void *)bad_shape_buf, 256u, strided_stride, &bad_tbl);
                 MCHECK(bad_shape_st == FTQ_E_BAD_SHAPE, "moe table rejects mismatched slot shape");
+
+                /* P1-1 wrap-around regression: base + e * stride exceeding buf.length must fail cleanly */
+                id<MTLBuffer> short_strided_buf = [dev newBufferWithLength:(size_t)(strided_stride + 256u)
+                                                                  options:MTLResourceStorageModeShared];
+                std::memcpy((uint8_t *)short_strided_buf.contents, slot_blobs[0].data(), slot_blobs[0].size());
+                MCHECK(ftq_metal_moe_table_from_blob_buffer(
+                           ctx, 3u, host_headers.data(), (__bridge void *)short_strided_buf, 0u,
+                           strided_stride, &bad_tbl) == FTQ_E_BUFFER_TOO_SMALL,
+                       "moe table rejects strided slots exceeding buffer length (no wraparound)");
             }
 
             ftq_metal_moe_table *tbl_strided = nullptr;
@@ -1132,6 +1146,13 @@ int ftq_test_metal_interop(void) {
                            (__bridge void *)b_ids, 0u, nullptr, 0u,
                            (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_ABI_MISMATCH,
                        "moe rejects small struct_size");
+                d.struct_size = sizeof(d);
+                d.flags = FTQ_GEMM_STRICT_INT8;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(
+                           ctx, tbl_strided, (__bridge void *)ec, &d,
+                           (__bridge void *)b_ids, 0u, nullptr, 0u,
+                           (__bridge void *)bx, 0u, (__bridge void *)by, 0u) == FTQ_E_UNSUPPORTED,
+                       "moe rejects FTQ_GEMM_STRICT_INT8");
 
                 struct ExtendedDesc {
                     ftq_moe_gemm_desc base;

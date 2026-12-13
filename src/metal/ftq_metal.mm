@@ -1253,6 +1253,63 @@ kernel void f32_copy_2d(device const float *src [[buffer(0)]], device float *dst
     }
 }
 
+template<uint M_CAP>
+inline void gemm_f32_batch_impl(device const uint *tile_base, device const float *stored_row_scales,
+                                device const float *x, device float *y, device const float2 *lut32,
+                                constant uint4 &cfg, constant ulong2 &strides,
+                                uint r, uint half_base, uint nc, uint fb, uint stride_words,
+                                uint prev_lane, thread const RingRowPlan &rp, float row_delta,
+                                uint m_base, uint m_cnt, uint sg, uint lane, uint2 group,
+                                threadgroup float2 *lut_tg, threadgroup float (*partial)[8][16]) {
+    (void)lut32;
+    const uint lim = (M_CAP > 0u) ? M_CAP : m_cnt;
+    float acc[M_CAP > 0u ? M_CAP : 8u];
+    for (uint m = 0u; m < lim; ++m) acc[m] = 0.0f;
+    ulong ld_x = strides.x, ld_y = strides.y;
+
+    for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 16u) {
+        device const uint *tile = tile_base + ulong(k) * stride_words;
+        uint st[8];
+        load_tile_row_states_planned(tile, r, prev_lane, nc, rp, st);
+        float2 pairs[8];
+        decode_row_pairs_from_words_tg(lut_tg, st, tile + nc / 2u, r, fb, row_delta, pairs);
+
+        uint c_idx = k * 16u + r;
+        float xm[M_CAP > 0u ? M_CAP : 8u];
+        for (uint m = 0u; m < lim; ++m) {
+            xm[m] = (c_idx < cfg.y) ? x[ulong(m_base + m) * ld_x + c_idx] : 0.0f;
+        }
+        for (uint m = 0u; m < lim; ++m) {
+            float s = 0.0f;
+            float xv = xm[m];
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                float x0 = simd_shuffle(xv, half_base | (2u * p));
+                float x1 = simd_shuffle(xv, half_base | (2u * p + 1u));
+                s += x0 * pairs[p].x + x1 * pairs[p].y;
+            }
+            acc[m] += s;
+        }
+    }
+    for (uint m = 0u; m < lim; ++m) {
+        acc[m] += simd_shuffle_xor(acc[m], 16u);
+        if (lane < 16u) partial[sg][m][r] = acc[m];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 16u) {
+        uint outRow = 16u * group.x + r;
+        if (outRow < cfg.z) {
+            float rs = stored_row_scales[outRow];
+            for (uint m = 0u; m < lim; ++m) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) sum += partial[i][m][r];
+                y[ulong(m_base + m) * ld_y + outRow] = sum * rs;
+            }
+        }
+    }
+}
+
 // Fused pure-FP32 batched dense GEMM kernel (16 output rows x up to 8 batch vectors per TG).
 kernel void gemm_f32_batch8(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
                             device const float *stored_row_scales [[buffer(2)]],
@@ -1279,48 +1336,23 @@ kernel void gemm_f32_batch8(device const uint *payload [[buffer(0)]], device con
 
     uint m_base = group.y * 8u;
     uint m_cnt  = min(8u, cfg.w - m_base);
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    ulong ld_x = strides.x, ld_y = strides.y;
-
-    for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 16u) {
-        device const uint *tile = payload + row.word_offset + ulong(k) * stride_words;
-        uint st[8];
-        load_tile_row_states_planned(tile, r, prev_lane, nc, rp, st);
-        float2 pairs[8];
-        decode_row_pairs_from_words_tg(lut_tg, st, tile + nc / 2u, r, fb, row.fine_delta, pairs);
-
-        uint c_idx = k * 16u + r;
-        float xm[8];
-        for (uint m = 0u; m < m_cnt; ++m) {
-            xm[m] = (c_idx < cfg.y) ? x[ulong(m_base + m) * ld_x + c_idx] : 0.0f;
-        }
-        for (uint m = 0u; m < m_cnt; ++m) {
-            float s = 0.0f;
-            float xv = xm[m];
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float x0 = simd_shuffle(xv, half_base | (2u * p));
-                float x1 = simd_shuffle(xv, half_base | (2u * p + 1u));
-                s += x0 * pairs[p].x + x1 * pairs[p].y;
-            }
-            acc[m] += s;
-        }
-    }
-    for (uint m = 0u; m < m_cnt; ++m) {
-        acc[m] += simd_shuffle_xor(acc[m], 16u);
-        if (lane < 16u) partial[sg][m][r] = acc[m];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < 16u) {
-        uint outRow = 16u * group.x + r;
-        if (outRow < cfg.z) {
-            float rs = stored_row_scales[outRow];
-            for (uint m = 0u; m < m_cnt; ++m) {
-                float sum = 0.0f;
-                for (uint i = 0u; i < 8u; ++i) sum += partial[i][m][r];
-                y[ulong(m_base + m) * ld_y + outRow] = sum * rs;
-            }
-        }
+    device const uint *tile_base = payload + row.word_offset;
+    if (m_cnt == 8u) {
+        gemm_f32_batch_impl<8u>(tile_base, stored_row_scales, x, y, lut32, cfg, strides,
+                                r, half_base, nc, fb, stride_words, prev_lane, rp, row.fine_delta,
+                                m_base, 8u, sg, lane, group, lut_tg, partial);
+    } else if (m_cnt == 4u) {
+        gemm_f32_batch_impl<4u>(tile_base, stored_row_scales, x, y, lut32, cfg, strides,
+                                r, half_base, nc, fb, stride_words, prev_lane, rp, row.fine_delta,
+                                m_base, 4u, sg, lane, group, lut_tg, partial);
+    } else if (m_cnt == 2u) {
+        gemm_f32_batch_impl<2u>(tile_base, stored_row_scales, x, y, lut32, cfg, strides,
+                                r, half_base, nc, fb, stride_words, prev_lane, rp, row.fine_delta,
+                                m_base, 2u, sg, lane, group, lut_tg, partial);
+    } else {
+        gemm_f32_batch_impl<0u>(tile_base, stored_row_scales, x, y, lut32, cfg, strides,
+                                r, half_base, nc, fb, stride_words, prev_lane, rp, row.fine_delta,
+                                m_base, m_cnt, sg, lane, group, lut_tg, partial);
     }
 }
 
@@ -3146,7 +3178,13 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         std::vector<TileRowRate> h_rates;
         std::vector<float> h_scales;
         std::vector<float> h_luts;
-        uint64_t builtin_lut_off[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+        struct BuiltinLutKey {
+            uint8_t kind;
+            uint16_t id;
+            uint16_t version;
+            uint64_t off_elems;
+        };
+        std::vector<BuiltinLutKey> builtin_luts;
         uint64_t running_off = 0ull;
 
         for (uint32_t e = 0u; e < n_slots; ++e) {
@@ -3164,8 +3202,9 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
                 if (lay.blob_bytes > UINT64_MAX - running_off) return FTQ_E_BAD_SHAPE;
                 running_off += lay.blob_bytes;
             }
-            if (rel_off > UINT64_MAX - base_byte_offset ||
-                lay.blob_bytes > buf.length - (base_byte_offset + rel_off)) {
+            if (rel_off > UINT64_MAX - base_byte_offset) return FTQ_E_BUFFER_TOO_SMALL;
+            const uint64_t end_base = base_byte_offset + rel_off;
+            if (end_base > buf.length || lay.blob_bytes > buf.length - end_base) {
                 return FTQ_E_BUFFER_TOO_SMALL;
             }
             const size_t blob_off = size_t(base_byte_offset + rel_off);
@@ -3227,12 +3266,20 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             ftq_internal::PairLutF32 lut{};
             ftq_internal::resolve_lut_f32(&tv, lut);
             const bool custom_lut = (tv.fmt.flags & FTQ_F_CUSTOM_LUT) != 0u;
-            if (!custom_lut && tv.fmt.lut_kind < 4u && builtin_lut_off[tv.fmt.lut_kind] != UINT64_MAX) {
-                lut_off_elems = builtin_lut_off[tv.fmt.lut_kind];
-            } else {
+            bool found_builtin = false;
+            if (!custom_lut) {
+                for (const BuiltinLutKey &bk : builtin_luts) {
+                    if (bk.kind == tv.fmt.lut_kind && bk.id == tv.fmt.lut_id && bk.version == tv.fmt.lut_version) {
+                        lut_off_elems = bk.off_elems;
+                        found_builtin = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_builtin) {
                 lut_off_elems = uint64_t(h_luts.size() / 2u);
-                if (!custom_lut && tv.fmt.lut_kind < 4u) {
-                    builtin_lut_off[tv.fmt.lut_kind] = lut_off_elems;
+                if (!custom_lut) {
+                    builtin_luts.push_back({tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, lut_off_elems});
                 }
                 const size_t old_sz = h_luts.size();
                 h_luts.resize(old_sz + size_t(lut.entries) * 2u);
@@ -3380,8 +3427,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32(
             !check_mtl_span(by, c->device, off_y, size_t(span_y_b), 4u)) {
             return FTQ_E_BUFFER_TOO_SMALL;
         }
+        size_t e2s_bytes = 0u;
         if (be2s) {
-            size_t e2s_bytes = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_logical_experts), sizeof(int32_t), &e2s_bytes))
                 return FTQ_E_BAD_SHAPE;
             if (!check_mtl_span(be2s, c->device, off_expert_to_slot, e2s_bytes, 4u))
@@ -3391,7 +3438,10 @@ ftq_status ftq_metal_encode_moe_gemm_f32(
         const bool overlap = (bx == by) &&
                              ftq_internal::byte_ranges_overlap((uint64_t)off_x, span_x_b,
                                                                (uint64_t)off_y, span_y_b);
-        const bool need_y_buf = tbl->has_rot_out || overlap;
+        const bool y_aliases_routing =
+            ((by == bids) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_ids, span_ids_b)) ||
+            (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_expert_to_slot, (uint64_t)e2s_bytes));
+        const bool need_y_buf = tbl->has_rot_out || overlap || y_aliases_routing;
 
         Buffer x_rot = nil, y_rot = nil;
         if (tbl->has_rot_in) {

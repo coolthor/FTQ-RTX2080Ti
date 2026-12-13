@@ -67,9 +67,10 @@ FTQ_API ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
                                              void *mtl_buf_y, size_t off_y);
-/* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation when gemm_flags == 0;
- * supports FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8; rejects FTQ_MOE_SKIP_MISSING & unknown bits with
- * FTQ_E_UNSUPPORTED). Byte row strides == 0 default to tight cols*4 / rows*4; non-zero must be 4B-aligned. */
+/* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation; accepts
+ * FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8 while computing in overflow-safe F32; rejects
+ * FTQ_MOE_SKIP_MISSING, FTQ_GEMM_STRICT_INT8, and unknown bits with FTQ_E_UNSUPPORTED).
+ * Byte row strides == 0 default to tight cols*4 / rows*4; non-zero must be 4B-aligned. */
 FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf, uint32_t batch,
                                              void *mtl_buf_x, size_t off_x,
@@ -141,6 +142,8 @@ FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
 
 /* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O in caller MTLBuffers.
  * Contract mirrors ftq_cuda_moe_gemm_f32_device and ftq_moe_gemm_desc (72B POD, byte strides, 0 = tight).
+ * Accepts FTQ_MOE_SKIP_MISSING, FTQ_GEMM_ALLOW_FP16, and FTQ_GEMM_ALLOW_W8A8 (computing in overflow-safe F32);
+ * rejects FTQ_GEMM_STRICT_INT8 and unknown bits with FTQ_E_UNSUPPORTED.
  * mtl_buf_expert_to_slot must be NULL (with off_expert_to_slot == 0) iff desc->n_logical_experts == 0. */
 FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32(
     ftq_metal_ctx *ctx,
