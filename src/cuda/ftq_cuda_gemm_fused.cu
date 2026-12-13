@@ -1,0 +1,1513 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+#include "ftq_cuda_internal.cuh"
+
+using namespace ftq_cuda_internal;
+
+namespace {
+
+/* ---------- Host Validation & Descriptor Helpers ---------- */
+
+struct ResolvedBias {
+    uint32_t kind = FTQ_BIAS_NONE;
+    const float *ptr = nullptr;
+    uint64_t row_stride_bytes = 0ull;
+    uint64_t tok_stride_bytes = 0ull;
+    ptrdiff_t row_stride_elems = 0;
+    ptrdiff_t tok_stride_elems = 0;
+    uint64_t span_bytes = 0ull;
+};
+
+static inline ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
+    static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
+    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    const uint8_t *raw = reinterpret_cast<const uint8_t *>(ep);
+    for (uint32_t i = 64u; i < ep->struct_size; ++i) {
+        if (raw[i] != 0u) return FTQ_E_UNSUPPORTED;
+    }
+    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+    if ((ep->flags & ~known_flags) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    if (ep->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
+    if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
+    if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    return FTQ_OK;
+}
+
+static inline ftq_status validate_bias_spec(
+    uint32_t kind, const void *ptr, uint64_t row_stride, uint64_t tok_stride,
+    uint32_t out_rows, uint32_t n_tokens, uint32_t top_k, uint32_t n_expert_entries,
+    bool is_moe, ResolvedBias *out) {
+    *out = ResolvedBias{};
+    out->kind = kind;
+    if (kind == FTQ_BIAS_NONE) {
+        if (ptr != nullptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if (ptr == nullptr) return FTQ_E_INVALID_ARG;
+    out->ptr = static_cast<const float *>(ptr);
+    const uint64_t min_row_b = uint64_t(out_rows) * sizeof(float);
+    if (kind == FTQ_BIAS_BCAST) {
+        if (row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        out->span_bytes = min_row_b;
+        return FTQ_OK;
+    }
+    if ((row_stride & 3ull) != 0ull || (tok_stride & 3ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+    const uint64_t eff_row_b = (row_stride == 0ull) ? min_row_b : row_stride;
+    if (eff_row_b < min_row_b) return FTQ_E_INVALID_ARG;
+    if ((eff_row_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    out->row_stride_bytes = eff_row_b;
+    out->row_stride_elems = ptrdiff_t(eff_row_b / sizeof(float));
+
+    if (kind == FTQ_BIAS_EXPERT) {
+        if (!is_moe) return FTQ_E_UNSUPPORTED;
+        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (n_expert_entries > 1u && uint64_t(n_expert_entries - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        out->span_bytes = (n_expert_entries > 1u ? uint64_t(n_expert_entries - 1u) * eff_row_b : 0ull) + min_row_b;
+        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+    }
+
+    /* FTQ_BIAS_FULL */
+    if (!is_moe) {
+        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        out->span_bytes = (n_tokens > 1u ? uint64_t(n_tokens - 1u) * eff_row_b : 0ull) + min_row_b;
+        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+    }
+    if (uint64_t(top_k) > UINT64_MAX / eff_row_b) return FTQ_E_BAD_SHAPE;
+    const uint64_t min_tok_b = uint64_t(top_k) * eff_row_b;
+    const uint64_t eff_tok_b = (tok_stride == 0ull) ? min_tok_b : tok_stride;
+    if (eff_tok_b < min_tok_b) return FTQ_E_INVALID_ARG;
+    if ((eff_tok_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    out->tok_stride_bytes = eff_tok_b;
+    out->tok_stride_elems = ptrdiff_t(eff_tok_b / sizeof(float));
+    if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
+    const uint64_t tail_b = uint64_t(top_k - 1u) * eff_row_b + min_row_b;
+    if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_b) / eff_tok_b) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    out->span_bytes = uint64_t(n_tokens - 1u) * eff_tok_b + tail_b;
+    return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+}
+
+static inline ftq_status check_bias_y_aliasing(
+    const ResolvedBias &b, const ResolvedBias &gb, uint32_t glu_op,
+    const float *d_y, uint64_t span_y_b, uint64_t y_row_stride_b, uint64_t y_tok_stride_b,
+    bool is_moe) {
+    if (b.ptr != nullptr && ftq_internal::ranges_overlap(b.ptr, b.span_bytes, d_y, span_y_b)) {
+        const bool stride_ok = is_moe
+            ? (b.row_stride_bytes == y_row_stride_b && b.tok_stride_bytes == y_tok_stride_b)
+            : (b.row_stride_bytes == y_row_stride_b);
+        if (!(b.ptr == d_y && b.kind == FTQ_BIAS_FULL && glu_op == FTQ_GLU_NONE && stride_ok)) {
+            return FTQ_E_INVALID_ARG;
+        }
+    }
+    if (gb.ptr != nullptr && ftq_internal::ranges_overlap(gb.ptr, gb.span_bytes, d_y, span_y_b)) {
+        return FTQ_E_INVALID_ARG;
+    }
+    return FTQ_OK;
+}
+
+/* ---------- Device Activation & Tile Helpers ---------- */
+
+static __device__ __forceinline__ float apply_glu_f32(
+    uint32_t glu_op, float g, float u, float alpha, float limit) {
+    switch (glu_op) {
+        case FTQ_GLU_SWIGLU:
+            return (g / (1.0f + expf(-g))) * u;
+        case FTQ_GLU_GEGLU:
+            return 0.5f * g * (1.0f + tanhf(0.79788456080286535587989211986876f * g * (1.0f + 0.044715f * g * g))) * u;
+        case FTQ_GLU_GEGLU_ERF:
+            return 0.5f * g * (1.0f + erff(g * 0.70710678118654752440f)) * u;
+        case FTQ_GLU_SWIGLU_OAI: {
+            float a = (alpha != 0.0f) ? alpha : 1.702f;
+            float lim = (limit != 0.0f) ? limit : 7.0f;
+            g = fminf(g, lim);
+            u = fmaxf(fminf(u, lim), -lim);
+            return (g / (1.0f + expf(-g * a))) * (1.0f + u);
+        }
+        case FTQ_GLU_SWIGLU_CLAMP: {
+            float lim = (limit != 0.0f) ? limit : 7.0f;
+            g = fminf(g, lim);
+            u = fmaxf(fminf(u, lim), -lim);
+            return (g / (1.0f + expf(-g))) * u;
+        }
+        default:
+            return u;
+    }
+}
+
+static __device__ __forceinline__ float load_dense_bias(
+    const float *d_bias, uint32_t kind, ptrdiff_t row_s, uint32_t m, unsigned row) {
+    if (kind == FTQ_BIAS_NONE) return 0.0f;
+    if (kind == FTQ_BIAS_BCAST) return d_bias[row];
+    return d_bias[ptrdiff_t(m) * row_s + ptrdiff_t(row)];
+}
+
+static __device__ __forceinline__ float load_moe_bias(
+    const float *d_bias, uint32_t kind, ptrdiff_t row_s, ptrdiff_t tok_s,
+    uint32_t t, uint32_t s, int32_t raw_id, unsigned row) {
+    if (kind == FTQ_BIAS_NONE) return 0.0f;
+    if (kind == FTQ_BIAS_BCAST) return d_bias[row];
+    if (kind == FTQ_BIAS_EXPERT) return d_bias[ptrdiff_t(raw_id) * row_s + ptrdiff_t(row)];
+    return d_bias[ptrdiff_t(t) * tok_s + ptrdiff_t(s) * row_s + ptrdiff_t(row)];
+}
+
+template<bool FullTile>
+static __device__ __forceinline__ void load_x2_tile(
+    const float *x, unsigned valid, float2 (&x2)[8]) {
+    if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+        const float4 *v = reinterpret_cast<const float4 *>(x);
+        float4 a = v[0], b = v[1], c = v[2], d = v[3];
+        x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+        x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+        x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+        x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+    } else {
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            x2[i] = {
+                (2u * i < valid) ? x[2u * i] : 0.0f,
+                (2u * i + 1u < valid) ? x[2u * i + 1u] : 0.0f
+            };
+        }
+    }
+}
+
+template<int FB_STATIC>
+static __device__ __forceinline__ void dot_tile_x2(
+    const float2 (&x2)[8], const uint32_t *lut_h2,
+    const unsigned (&states)[8], Planes planes, unsigned fb,
+    unsigned lut_shift, unsigned lut_mask,
+    float &coarse, float &low, float &high) {
+    float c0 = 0.0f, c1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        uint32_t h0 = states[i] * 0x61C88647u;
+        float2 w0 = __half22float2(as_half2(lut_h2[(h0 >> lut_shift) & lut_mask] ^ (h0 & 0x80008000u)));
+        c0 = fmaf(w0.x, x2[i].x, fmaf(w0.y, x2[i].y, c0));
+        uint32_t h1 = states[i + 1] * 0x61C88647u;
+        float2 w1 = __half22float2(as_half2(lut_h2[(h1 >> lut_shift) & lut_mask] ^ (h1 & 0x80008000u)));
+        c1 = fmaf(w1.x, x2[i + 1].x, fmaf(w1.y, x2[i + 1].y, c1));
+    }
+    coarse += c0 + c1;
+    if constexpr (FB_STATIC != 0) {
+        if (fb == 0u) return;
+        if (fb == 3u) {
+            float f3a = 0.0f, f3b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                int ca0 = int(((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2)) * 2 - 7;
+                int cb0 = int(((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2)) * 2 - 7;
+                f3a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f3a));
+                int ca1 = int(((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2)) * 2 - 7;
+                int cb1 = int(((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2)) * 2 - 7;
+                f3b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f3b));
+            }
+            low += f3a + f3b;
+            return;
+        }
+        if (fb & 4u) {
+            float f4a = 0.0f, f4b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned id0 = (planes.lo >> (8 * i)) & 255u;
+                f4a = fmaf(float(int(id0 & 15u) * 2 - 15), x2[i].x, fmaf(float(int(id0 >> 4) * 2 - 15), x2[i].y, f4a));
+                unsigned id1 = (planes.hi >> (8 * i)) & 255u;
+                f4b = fmaf(float(int(id1 & 15u) * 2 - 15), x2[i + 4].x, fmaf(float(int(id1 >> 4) * 2 - 15), x2[i + 4].y, f4b));
+            }
+            low += f4a + f4b;
+        }
+        if (fb & 2u) {
+            float f2a = 0.0f, f2b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                int ca0 = int((planes.two >> (4 * i)) & 3u) * 2 - 3;
+                int cb0 = int((planes.two >> (4 * i + 2)) & 3u) * 2 - 3;
+                f2a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f2a));
+                int ca1 = int((planes.two >> (4 * (i + 1))) & 3u) * 2 - 3;
+                int cb1 = int((planes.two >> (4 * (i + 1) + 2)) & 3u) * 2 - 3;
+                f2b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f2b));
+            }
+            if (fb >= 4u) high += f2a + f2b;
+            else low += f2a + f2b;
+        }
+        if (fb & 1u) {
+            float f1a = 0.0f, f1b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                f1a += ((planes.one >> (2 * i)) & 1u) ? x2[i].x : -x2[i].x;
+                f1a += ((planes.one >> (2 * i + 1)) & 1u) ? x2[i].y : -x2[i].y;
+                f1b += ((planes.one >> (2 * (i + 1))) & 1u) ? x2[i + 1].x : -x2[i + 1].x;
+                f1b += ((planes.one >> (2 * (i + 1) + 1)) & 1u) ? x2[i + 1].y : -x2[i + 1].y;
+            }
+            if (fb == 1u) low += f1a + f1b;
+            else high += f1a + f1b;
+        }
+    }
+}
+
+template<int NC_STATIC, int FB_STATIC, bool FullTile>
+static __device__ __forceinline__ void load_tile_states_planes(
+    const uint32_t *base, unsigned tw, unsigned first, unsigned tc, unsigned tiles,
+    unsigned lane, unsigned r, unsigned nc, unsigned fb,
+    unsigned (&states)[8], Planes &planes) {
+    if constexpr (FullTile && NC_STATIC > 0 && FB_STATIC >= 0) {
+        load_tile_pair_coalesced<NC_STATIC, FB_STATIC>(base, first, lane, r, nullptr, states, planes);
+    } else {
+        if (FullTile || tc < tiles) {
+            planes = load_planes(base + size_t(tc) * tw + (nc >> 1), fb, r);
+        }
+        load_states_halfwarp<NC_STATIC, FullTile>(base, tw, first, tiles, r, nc, states);
+    }
+}
+
+/* ---------- Dense Fast Path A: Fused GEMV + Bias / Inplace Residual ---------- */
+
+template<int NC, int FB, int LutBits, bool FullTile, bool SplitK, int H2_WARPS>
+__global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2_bias_kernel(
+    Weights w, const float *x, unsigned nx, const float *d_bias,
+    float *y, unsigned ny, float *splitk_partials, uint32_t *splitk_counters) {
+    __shared__ uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vectors);
+    __shared__ float partials[H2_WARPS][16];
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const unsigned tr = blockIdx.x;
+    const bool tr_valid = (tr * 16u < ny);
+
+    TileRowRate rate{};
+    if constexpr (FullTile) {
+        rate = w.fixed;
+        rate.byte_offset = size_t(tr) * w.tile_row_pitch_bytes;
+        if constexpr (LutBits > 0) {
+            w.lut_shift = 31u - unsigned(LutBits);
+            w.lut_mask = (1u << LutBits) - 1u;
+        }
+    } else if (tr_valid) {
+        rate = tile_row_rate(w, tr);
+    }
+    const unsigned fb = (FB < 0) ? rate.fine_bits : unsigned(FB);
+    const unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+    const unsigned tw = (FB < 0 || NC == 0) ? (rate.tile_bytes / 4u) : unsigned(NC / 2 + 8 * FB);
+
+    const uint4 *src = reinterpret_cast<const uint4 *>(w.lut_h2);
+    const unsigned vectors = (w.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+    for (unsigned i = tid; i < vectors; i += unsigned(H2_WARPS) * 32u) lut_vectors[i] = src[i];
+    __syncthreads();
+
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
+    const unsigned tiles = w.pc / 16u;
+    unsigned first_beg = warp * 2u;
+    unsigned first_end = tiles;
+    if constexpr (SplitK) {
+        const unsigned pairs = tiles >> 1u;
+        const unsigned pair_beg = (pairs * blockIdx.y) / gridDim.y;
+        const unsigned pair_end = (pairs * (blockIdx.y + 1u)) / gridDim.y;
+        first_beg = (pair_beg << 1u) + warp * 2u;
+        first_end = pair_end << 1u;
+    }
+
+    float coarse = 0.0f, low = 0.0f, high = 0.0f;
+    if (tr_valid) {
+        for (unsigned first = first_beg; first < first_end; first += unsigned(H2_WARPS) * 2u) {
+            const unsigned tc = first + (lane >> 4);
+            unsigned states[8];
+            Planes planes{};
+            load_tile_states_planes<NC, FB, FullTile>(base, tw, first, tc, tiles, lane, r, nc, fb, states, planes);
+            if (FullTile || (tc < tiles && tc * 16u < nx)) {
+                float2 x2[8];
+                load_x2_tile<FullTile>(x + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
+                dot_tile_x2<FB>(x2, lut, states, planes, fb, w.lut_shift, w.lut_mask, coarse, low, high);
+            }
+        }
+        if (fb) coarse += 0.5f * rate.fine_delta * (low + (fb >= 4u ? 16.0f : 4.0f) * high);
+        coarse += __shfl_xor_sync(full, coarse, 16);
+    }
+    if (lane < 16u) partials[warp][r] = tr_valid ? coarse : 0.0f;
+    __syncthreads();
+
+    if constexpr (SplitK) {
+        __shared__ unsigned is_last_cta;
+        if (warp == 0u && lane < 16u) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+            splitk_partials[(size_t(tr) * gridDim.y + blockIdx.y) * 16u + r] = sum;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            __threadfence();
+            unsigned old = atomicAdd(&splitk_counters[tr], 1u);
+            bool last = (old == gridDim.y - 1u);
+            if (last) atomicExch(&splitk_counters[tr], 0u);
+            is_last_cta = last ? 1u : 0u;
+        }
+        __syncthreads();
+        if (is_last_cta && warp == 0u && lane < 16u) {
+            unsigned row = tr * 16u + r;
+            if (row < ny) {
+                const float *p_tr = splitk_partials + size_t(tr) * gridDim.y * 16u + r;
+                float total = 0.0f;
+                for (unsigned sk = 0u; sk < gridDim.y; ++sk) total += __ldcg(p_tr + size_t(sk) * 16u);
+                float val = total * w.scales[row];
+                if (d_bias) val += d_bias[row];
+                y[row] = val;
+            }
+        }
+        return;
+    }
+
+    if (tr_valid && warp == 0u && lane < 16u) {
+        unsigned row = tr * 16u + r;
+        if (row < ny) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+            float val = sum * w.scales[row];
+            if (d_bias) val += d_bias[row];
+            y[row] = val;
+        }
+    }
+}
+
+/* ---------- Dense Fast Path B: Fused GEMV + Dual/Packed GLU ---------- */
+
+template<int NC, int FB, bool SameRate, int LutBits, bool FullTile, bool SplitK, int H2_WARPS, bool SameLut>
+__global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2_glu_kernel(
+    Weights w_g, Weights w_u, bool is_packed, bool packed_swapped,
+    unsigned out_tr, const float *x, unsigned nx,
+    const float *d_gate_bias, const float *d_bias,
+    uint32_t glu_op, float glu_alpha, float glu_limit,
+    float *y, float *splitk_partials, uint32_t *splitk_counters) {
+    __shared__ uint4 lut_g_vec[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+    __shared__ uint4 lut_u_vec[SameLut ? 1u : (FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4))];
+    __shared__ float partials_g[H2_WARPS][16];
+    __shared__ float partials_u[H2_WARPS][16];
+
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const unsigned tr = blockIdx.x;
+    const unsigned tr_g = is_packed ? (packed_swapped ? (tr + out_tr) : tr) : tr;
+    const unsigned tr_u = is_packed ? (packed_swapped ? tr : (tr + out_tr)) : tr;
+    const bool same_lut = SameLut || (w_g.lut_h2 == w_u.lut_h2);
+
+    const uint4 *src_g = reinterpret_cast<const uint4 *>(w_g.lut_h2);
+    const unsigned vec_g = (w_g.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+    for (unsigned i = tid; i < vec_g; i += unsigned(H2_WARPS) * 32u) lut_g_vec[i] = src_g[i];
+    if constexpr (!SameLut) {
+        if (!same_lut) {
+            const uint4 *src_u = reinterpret_cast<const uint4 *>(w_u.lut_h2);
+            const unsigned vec_u = (w_u.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+            for (unsigned i = tid; i < vec_u; i += unsigned(H2_WARPS) * 32u) lut_u_vec[i] = src_u[i];
+        }
+    }
+    __syncthreads();
+
+    const uint32_t *lut_g = reinterpret_cast<const uint32_t *>(lut_g_vec);
+    const uint32_t *lut_u = SameLut ? lut_g : (same_lut ? lut_g : reinterpret_cast<const uint32_t *>(lut_u_vec));
+
+    TileRowRate rate_g{}, rate_u{};
+    if constexpr (SameRate && FullTile) {
+        rate_g = w_g.fixed;
+        rate_g.byte_offset = size_t(tr_g) * w_g.tile_row_pitch_bytes;
+        rate_u = w_u.fixed;
+        rate_u.byte_offset = size_t(tr_u) * w_u.tile_row_pitch_bytes;
+        if constexpr (LutBits > 0) {
+            w_g.lut_shift = 31u - unsigned(LutBits);
+            w_g.lut_mask = (1u << LutBits) - 1u;
+            w_u.lut_shift = w_g.lut_shift;
+            w_u.lut_mask = w_g.lut_mask;
+        }
+    } else {
+        rate_g = tile_row_rate(w_g, tr_g);
+        rate_u = tile_row_rate(w_u, tr_u);
+    }
+
+    const unsigned fb_g = (SameRate && FB >= 0) ? unsigned(FB) : rate_g.fine_bits;
+    const unsigned nc_g = (SameRate && NC > 0) ? unsigned(NC) : rate_g.nc;
+    const unsigned tw_g = (SameRate && NC > 0 && FB >= 0) ? unsigned(NC / 2 + 8 * FB) : (rate_g.tile_bytes / 4u);
+    const unsigned fb_u = (SameRate && FB >= 0) ? unsigned(FB) : rate_u.fine_bits;
+    const unsigned nc_u = (SameRate && NC > 0) ? unsigned(NC) : rate_u.nc;
+    const unsigned tw_u = (SameRate && NC > 0 && FB >= 0) ? unsigned(NC / 2 + 8 * FB) : (rate_u.tile_bytes / 4u);
+
+    const uint32_t *base_g = reinterpret_cast<const uint32_t *>(w_g.payload + rate_g.byte_offset);
+    const uint32_t *base_u = reinterpret_cast<const uint32_t *>(w_u.payload + rate_u.byte_offset);
+    const unsigned tiles = w_g.pc / 16u;
+    unsigned first_beg = warp * 2u;
+    unsigned first_end = tiles;
+    if constexpr (SplitK) {
+        const unsigned pairs = tiles >> 1u;
+        const unsigned pair_beg = (pairs * blockIdx.y) / gridDim.y;
+        const unsigned pair_end = (pairs * (blockIdx.y + 1u)) / gridDim.y;
+        first_beg = (pair_beg << 1u) + warp * 2u;
+        first_end = pair_end << 1u;
+    }
+
+    float coarse_g = 0.0f, low_g = 0.0f, high_g = 0.0f;
+    float coarse_u = 0.0f, low_u = 0.0f, high_u = 0.0f;
+    for (unsigned first = first_beg; first < first_end; first += unsigned(H2_WARPS) * 2u) {
+        const unsigned tc = first + (lane >> 4);
+        unsigned states_g[8], states_u[8];
+        Planes planes_g{}, planes_u{};
+        load_tile_states_planes<SameRate ? NC : 0, SameRate ? FB : -1, FullTile>(
+            base_g, tw_g, first, tc, tiles, lane, r, nc_g, fb_g, states_g, planes_g);
+        load_tile_states_planes<SameRate ? NC : 0, SameRate ? FB : -1, FullTile>(
+            base_u, tw_u, first, tc, tiles, lane, r, nc_u, fb_u, states_u, planes_u);
+        if (FullTile || (tc < tiles && tc * 16u < nx)) {
+            float2 x2[8];
+            load_x2_tile<FullTile>(x + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, w_g.lut_shift, w_g.lut_mask, coarse_g, low_g, high_g);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, w_u.lut_shift, w_u.lut_mask, coarse_u, low_u, high_u);
+        }
+    }
+    if (fb_g) coarse_g += 0.5f * rate_g.fine_delta * (low_g + (fb_g >= 4u ? 16.0f : 4.0f) * high_g);
+    if (fb_u) coarse_u += 0.5f * rate_u.fine_delta * (low_u + (fb_u >= 4u ? 16.0f : 4.0f) * high_u);
+    coarse_g += __shfl_xor_sync(full, coarse_g, 16);
+    coarse_u += __shfl_xor_sync(full, coarse_u, 16);
+    if (lane < 16u) {
+        partials_g[warp][r] = coarse_g;
+        partials_u[warp][r] = coarse_u;
+    }
+    __syncthreads();
+
+    const unsigned row = tr * 16u + r;
+    const unsigned row_g = tr_g * 16u + r;
+    const unsigned row_u = tr_u * 16u + r;
+
+    if constexpr (SplitK) {
+        __shared__ unsigned is_last_cta;
+        if (warp == 0u && lane < 16u) {
+            float sg = 0.0f, su = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < H2_WARPS; ++k) {
+                sg += partials_g[k][r];
+                su += partials_u[k][r];
+            }
+            const size_t p_off = (size_t(tr) * gridDim.y + blockIdx.y) * 32u + r;
+            splitk_partials[p_off] = sg;
+            splitk_partials[p_off + 16u] = su;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            __threadfence();
+            unsigned old = atomicAdd(&splitk_counters[tr], 1u);
+            bool last = (old == gridDim.y - 1u);
+            if (last) atomicExch(&splitk_counters[tr], 0u);
+            is_last_cta = last ? 1u : 0u;
+        }
+        __syncthreads();
+        if (is_last_cta && warp == 0u && lane < 16u) {
+            const float *p_tr = splitk_partials + size_t(tr) * gridDim.y * 32u + r;
+            float tot_g = 0.0f, tot_u = 0.0f;
+            for (unsigned sk = 0u; sk < gridDim.y; ++sk) {
+                tot_g += __ldcg(p_tr + size_t(sk) * 32u);
+                tot_u += __ldcg(p_tr + size_t(sk) * 32u + 16u);
+            }
+            float vg = tot_g * w_g.scales[row_g] + (d_gate_bias ? d_gate_bias[row] : 0.0f);
+            float vu = tot_u * w_u.scales[row_u] + (d_bias ? d_bias[row] : 0.0f);
+            y[row] = apply_glu_f32(glu_op, vg, vu, glu_alpha, glu_limit);
+        }
+        return;
+    }
+
+    if (warp == 0u && lane < 16u) {
+        float sg = 0.0f, su = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < H2_WARPS; ++k) {
+            sg += partials_g[k][r];
+            su += partials_u[k][r];
+        }
+        float vg = sg * w_g.scales[row_g] + (d_gate_bias ? d_gate_bias[row] : 0.0f);
+        float vu = su * w_u.scales[row_u] + (d_bias ? d_bias[row] : 0.0f);
+        y[row] = apply_glu_f32(glu_op, vg, vu, glu_alpha, glu_limit);
+    }
+}
+
+/* ---------- MoE Fast Path Kernels (n_tokens <= 8, unrotated) ---------- */
+
+template<int NC, int FB, int LutBits, bool FullTile, int H2_WARPS>
+__global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_bias_kernel(
+    uint32_t top_k, uint32_t n_x_slots, uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const Weights *d_experts, const uint32_t *uniform_lut_h2,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, unsigned cols,
+    uint32_t bias_kind, const float *d_bias, ptrdiff_t bias_row_s, ptrdiff_t bias_tok_s,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    unsigned rows, bool skip_missing) {
+    __shared__ uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+    __shared__ float partials[H2_WARPS][16];
+    __shared__ Weights sm_we;
+    __shared__ const float *sm_x_ptr;
+    __shared__ float *sm_y_dst;
+    __shared__ int32_t sm_slot;
+    __shared__ int32_t sm_raw_id;
+    __shared__ uint32_t sm_t, sm_s;
+
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const unsigned tr = blockIdx.x;
+    const uint32_t pair = blockIdx.y;
+
+    if constexpr (FullTile && NC > 0 && FB >= 0 && LutBits > 0) {
+        constexpr unsigned n_lut_vec = (1u << LutBits) * sizeof(uint32_t) / sizeof(uint4);
+        const uint4 *src_lut = reinterpret_cast<const uint4 *>(uniform_lut_h2);
+        for (unsigned i = tid; i < n_lut_vec; i += unsigned(H2_WARPS) * 32u) lut_vectors[i] = src_lut[i];
+    }
+    if (tid == 0u) {
+        const uint32_t t = pair / top_k;
+        const uint32_t s = pair - t * top_k;
+        const int32_t raw_id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
+        const int32_t slot = resolve_moe_slot(raw_id, d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        sm_t = t;
+        sm_s = s;
+        sm_raw_id = raw_id;
+        sm_slot = slot;
+        sm_y_dst = d_y + ptrdiff_t(t) * y_tok_s + ptrdiff_t(s) * y_slot_s;
+        if (slot >= 0) {
+            sm_we = d_experts[slot];
+            sm_x_ptr = d_x + ptrdiff_t(t) * x_tok_s + ptrdiff_t(s % n_x_slots) * x_slot_s;
+        }
+    }
+    __syncthreads();
+
+    float *y_dst = sm_y_dst;
+    if (sm_slot < 0) {
+        if (!skip_missing && tid < 16u) {
+            const unsigned row = tr * 16u + tid;
+            if (row < rows) y_dst[row] = 0.0f;
+        }
+        return;
+    }
+    if constexpr (!(FullTile && NC > 0 && FB >= 0 && LutBits > 0)) {
+        const uint4 *src_lut = reinterpret_cast<const uint4 *>(sm_we.lut_h2);
+        const unsigned n_lut_vec = (sm_we.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+        for (unsigned i = tid; i < n_lut_vec; i += unsigned(H2_WARPS) * 32u) lut_vectors[i] = src_lut[i];
+        __syncthreads();
+    }
+
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vectors);
+    const TileRowRate rate = (FullTile && NC > 0 && FB >= 0)
+        ? TileRowRate{size_t(tr) * sm_we.tile_row_pitch_bytes, unsigned(NC), unsigned(FB),
+                      unsigned(NC / 2 + 8 * FB) * 4u, sm_we.fixed.fine_delta}
+        : tile_row_rate(sm_we, tr);
+    const unsigned fb = (FB >= 0) ? unsigned(FB) : rate.fine_bits;
+    const unsigned nc = (NC > 0) ? unsigned(NC) : rate.nc;
+    const unsigned tw = (NC > 0 && FB >= 0) ? unsigned(NC / 2 + 8 * FB) : (rate.tile_bytes / 4u);
+    const unsigned lut_shift = (LutBits > 0) ? (31u - unsigned(LutBits)) : sm_we.lut_shift;
+    const unsigned lut_mask = (LutBits > 0) ? ((1u << LutBits) - 1u) : sm_we.lut_mask;
+    const unsigned tiles = sm_we.pc / 16u;
+    const unsigned nx = FullTile ? sm_we.pc : cols;
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(sm_we.payload + rate.byte_offset);
+
+    float coarse = 0.0f, low = 0.0f, high = 0.0f;
+    for (unsigned first = warp * 2u; first < tiles; first += unsigned(H2_WARPS) * 2u) {
+        const unsigned tc = first + (lane >> 4);
+        unsigned states[8];
+        Planes planes{};
+        load_tile_states_planes<NC, FB, FullTile>(base, tw, first, tc, tiles, lane, r, nc, fb, states, planes);
+        if (FullTile || (tc < tiles && tc * 16u < nx)) {
+            float2 x2[8];
+            load_x2_tile<FullTile>(sm_x_ptr + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
+            dot_tile_x2<FB>(x2, lut, states, planes, fb, lut_shift, lut_mask, coarse, low, high);
+        }
+    }
+    if (fb) coarse += 0.5f * rate.fine_delta * (low + (fb >= 4u ? 16.0f : 4.0f) * high);
+    coarse += __shfl_xor_sync(full, coarse, 16);
+    if (lane < 16u) partials[warp][r] = coarse;
+    __syncthreads();
+    if (warp == 0u && lane < 16u) {
+        const unsigned row = tr * 16u + r;
+        if (row < rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+            float val = sum * sm_we.scales[row];
+            if (bias_kind != FTQ_BIAS_NONE) {
+                val += load_moe_bias(d_bias, bias_kind, bias_row_s, bias_tok_s, sm_t, sm_s, sm_raw_id, row);
+            }
+            y_dst[row] = val;
+        }
+    }
+}
+
+template<int NC, int FB, bool SameRate, int LutBits, bool FullTile, int H2_WARPS, bool SameLut>
+__global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_glu_kernel(
+    uint32_t top_k, uint32_t n_x_slots, uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    const Weights *d_experts_g, const Weights *d_experts_u,
+    const uint32_t *uniform_lut_g, const uint32_t *uniform_lut_u,
+    bool is_packed, bool packed_swapped, unsigned out_tr,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, unsigned cols,
+    uint32_t gate_bias_kind, const float *d_gate_bias, ptrdiff_t gbias_row_s, ptrdiff_t gbias_tok_s,
+    uint32_t bias_kind, const float *d_bias, ptrdiff_t bias_row_s, ptrdiff_t bias_tok_s,
+    uint32_t glu_op, float glu_alpha, float glu_limit,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, bool skip_missing) {
+    __shared__ uint4 lut_g_vec[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
+    __shared__ uint4 lut_u_vec[SameLut ? 1u : (FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4))];
+    __shared__ float partials_g[H2_WARPS][16];
+    __shared__ float partials_u[H2_WARPS][16];
+    __shared__ Weights sm_wg, sm_wu;
+    __shared__ const float *sm_x_ptr;
+    __shared__ float *sm_y_dst;
+    __shared__ int32_t sm_slot;
+    __shared__ int32_t sm_raw_id;
+    __shared__ uint32_t sm_t, sm_s;
+    __shared__ int sm_same_lut;
+
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
+    const unsigned tr = blockIdx.x;
+    const unsigned tr_g = is_packed ? (packed_swapped ? (tr + out_tr) : tr) : tr;
+    const unsigned tr_u = is_packed ? (packed_swapped ? tr : (tr + out_tr)) : tr;
+    const uint32_t pair = blockIdx.y;
+
+    if constexpr (SameRate && FullTile && NC > 0 && FB >= 0 && LutBits > 0) {
+        constexpr unsigned n_lut_vec = (1u << LutBits) * sizeof(uint32_t) / sizeof(uint4);
+        const uint4 *src_g = reinterpret_cast<const uint4 *>(uniform_lut_g);
+        for (unsigned i = tid; i < n_lut_vec; i += unsigned(H2_WARPS) * 32u) lut_g_vec[i] = src_g[i];
+        if constexpr (!SameLut) {
+            if (uniform_lut_u != uniform_lut_g) {
+                const uint4 *src_u = reinterpret_cast<const uint4 *>(uniform_lut_u);
+                for (unsigned i = tid; i < n_lut_vec; i += unsigned(H2_WARPS) * 32u) lut_u_vec[i] = src_u[i];
+            }
+        }
+    }
+    if (tid == 0u) {
+        const uint32_t t = pair / top_k;
+        const uint32_t s = pair - t * top_k;
+        const int32_t raw_id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
+        const int32_t slot = resolve_moe_slot(raw_id, d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        sm_t = t;
+        sm_s = s;
+        sm_raw_id = raw_id;
+        sm_slot = slot;
+        sm_y_dst = d_y + ptrdiff_t(t) * y_tok_s + ptrdiff_t(s) * y_slot_s;
+        if (slot >= 0) {
+            sm_wg = d_experts_g[slot];
+            sm_wu = d_experts_u[slot];
+            sm_same_lut = (SameLut || (sm_wg.lut_h2 == sm_wu.lut_h2)) ? 1 : 0;
+            sm_x_ptr = d_x + ptrdiff_t(t) * x_tok_s + ptrdiff_t(s % n_x_slots) * x_slot_s;
+        }
+    }
+    __syncthreads();
+
+    float *y_dst = sm_y_dst;
+    if (sm_slot < 0) {
+        if (!skip_missing && tid < 16u) y_dst[tr * 16u + tid] = 0.0f;
+        return;
+    }
+    if constexpr (!(SameRate && FullTile && NC > 0 && FB >= 0 && LutBits > 0)) {
+        const uint4 *src_g = reinterpret_cast<const uint4 *>(sm_wg.lut_h2);
+        const unsigned vec_g = (sm_wg.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+        for (unsigned i = tid; i < vec_g; i += unsigned(H2_WARPS) * 32u) lut_g_vec[i] = src_g[i];
+        if constexpr (!SameLut) {
+            if (!sm_same_lut) {
+                const uint4 *src_u = reinterpret_cast<const uint4 *>(sm_wu.lut_h2);
+                const unsigned vec_u = (sm_wu.lut_mask + 1u) * sizeof(uint32_t) / sizeof(uint4);
+                for (unsigned i = tid; i < vec_u; i += unsigned(H2_WARPS) * 32u) lut_u_vec[i] = src_u[i];
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t *lut_g = reinterpret_cast<const uint32_t *>(lut_g_vec);
+    const uint32_t *lut_u = SameLut ? lut_g : (sm_same_lut ? lut_g : reinterpret_cast<const uint32_t *>(lut_u_vec));
+
+    const TileRowRate rate_g = (SameRate && FullTile && NC > 0 && FB >= 0)
+        ? TileRowRate{size_t(tr_g) * sm_wg.tile_row_pitch_bytes, unsigned(NC), unsigned(FB),
+                      unsigned(NC / 2 + 8 * FB) * 4u, sm_wg.fixed.fine_delta}
+        : tile_row_rate(sm_wg, tr_g);
+    const TileRowRate rate_u = (SameRate && FullTile && NC > 0 && FB >= 0)
+        ? TileRowRate{size_t(tr_u) * sm_wu.tile_row_pitch_bytes, unsigned(NC), unsigned(FB),
+                      unsigned(NC / 2 + 8 * FB) * 4u, sm_wu.fixed.fine_delta}
+        : tile_row_rate(sm_wu, tr_u);
+
+    const unsigned fb_g = (SameRate && FB >= 0) ? unsigned(FB) : rate_g.fine_bits;
+    const unsigned nc_g = (SameRate && NC > 0) ? unsigned(NC) : rate_g.nc;
+    const unsigned tw_g = (SameRate && NC > 0 && FB >= 0) ? unsigned(NC / 2 + 8 * FB) : (rate_g.tile_bytes / 4u);
+    const unsigned fb_u = (SameRate && FB >= 0) ? unsigned(FB) : rate_u.fine_bits;
+    const unsigned nc_u = (SameRate && NC > 0) ? unsigned(NC) : rate_u.nc;
+    const unsigned tw_u = (SameRate && NC > 0 && FB >= 0) ? unsigned(NC / 2 + 8 * FB) : (rate_u.tile_bytes / 4u);
+
+    const unsigned lshift_g = (LutBits > 0) ? (31u - unsigned(LutBits)) : sm_wg.lut_shift;
+    const unsigned lmask_g = (LutBits > 0) ? ((1u << LutBits) - 1u) : sm_wg.lut_mask;
+    const unsigned lshift_u = (LutBits > 0) ? (31u - unsigned(LutBits)) : sm_wu.lut_shift;
+    const unsigned lmask_u = (LutBits > 0) ? ((1u << LutBits) - 1u) : sm_wu.lut_mask;
+
+    const uint32_t *base_g = reinterpret_cast<const uint32_t *>(sm_wg.payload + rate_g.byte_offset);
+    const uint32_t *base_u = reinterpret_cast<const uint32_t *>(sm_wu.payload + rate_u.byte_offset);
+    const unsigned tiles = sm_wg.pc / 16u;
+    const unsigned nx = FullTile ? sm_wg.pc : cols;
+
+    float coarse_g = 0.0f, low_g = 0.0f, high_g = 0.0f;
+    float coarse_u = 0.0f, low_u = 0.0f, high_u = 0.0f;
+    for (unsigned first = warp * 2u; first < tiles; first += unsigned(H2_WARPS) * 2u) {
+        const unsigned tc = first + (lane >> 4);
+        unsigned states_g[8], states_u[8];
+        Planes planes_g{}, planes_u{};
+        load_tile_states_planes<SameRate ? NC : 0, SameRate ? FB : -1, FullTile>(
+            base_g, tw_g, first, tc, tiles, lane, r, nc_g, fb_g, states_g, planes_g);
+        load_tile_states_planes<SameRate ? NC : 0, SameRate ? FB : -1, FullTile>(
+            base_u, tw_u, first, tc, tiles, lane, r, nc_u, fb_u, states_u, planes_u);
+        if (FullTile || (tc < tiles && tc * 16u < nx)) {
+            float2 x2[8];
+            load_x2_tile<FullTile>(sm_x_ptr + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, lshift_g, lmask_g, coarse_g, low_g, high_g);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, lshift_u, lmask_u, coarse_u, low_u, high_u);
+        }
+    }
+    if (fb_g) coarse_g += 0.5f * rate_g.fine_delta * (low_g + (fb_g >= 4u ? 16.0f : 4.0f) * high_g);
+    if (fb_u) coarse_u += 0.5f * rate_u.fine_delta * (low_u + (fb_u >= 4u ? 16.0f : 4.0f) * high_u);
+    coarse_g += __shfl_xor_sync(full, coarse_g, 16);
+    coarse_u += __shfl_xor_sync(full, coarse_u, 16);
+    if (lane < 16u) {
+        partials_g[warp][r] = coarse_g;
+        partials_u[warp][r] = coarse_u;
+    }
+    __syncthreads();
+
+    if (warp == 0u && lane < 16u) {
+        float sg = 0.0f, su = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < H2_WARPS; ++k) {
+            sg += partials_g[k][r];
+            su += partials_u[k][r];
+        }
+        const unsigned row = tr * 16u + r;
+        const unsigned row_g = tr_g * 16u + r;
+        const unsigned row_u = tr_u * 16u + r;
+        float vg = sg * sm_wg.scales[row_g] +
+                   load_moe_bias(d_gate_bias, gate_bias_kind, gbias_row_s, gbias_tok_s, sm_t, sm_s, sm_raw_id, row);
+        float vu = su * sm_wu.scales[row_u] +
+                   load_moe_bias(d_bias, bias_kind, bias_row_s, bias_tok_s, sm_t, sm_s, sm_raw_id, row);
+        y_dst[row] = apply_glu_f32(glu_op, vg, vu, glu_alpha, glu_limit);
+    }
+}
+
+/* ---------- General Fallback Epilogue Kernels ---------- */
+
+__global__ void dense_epilogue_f32_kernel(
+    uint32_t batch, unsigned out_rows,
+    uint32_t glu_op, float glu_alpha, float glu_limit,
+    uint32_t bias_kind, const float *d_bias, ptrdiff_t bias_row_s,
+    uint32_t gbias_kind, const float *d_gbias, ptrdiff_t gbias_row_s,
+    const float *src_g, ptrdiff_t ld_g, const float *src_u, ptrdiff_t ld_u,
+    float *d_y, ptrdiff_t ld_y) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= out_rows) return;
+    for (uint32_t m = blockIdx.y; m < batch; m += gridDim.y) {
+        const float u_base = src_u ? src_u[ptrdiff_t(m) * ld_u + r] : d_y[ptrdiff_t(m) * ld_y + r];
+        const float u = u_base + load_dense_bias(d_bias, bias_kind, bias_row_s, m, r);
+        if (glu_op == FTQ_GLU_NONE) {
+            d_y[ptrdiff_t(m) * ld_y + r] = u;
+        } else {
+            const float g = src_g[ptrdiff_t(m) * ld_g + r] +
+                            load_dense_bias(d_gbias, gbias_kind, gbias_row_s, m, r);
+            d_y[ptrdiff_t(m) * ld_y + r] = apply_glu_f32(glu_op, g, u, glu_alpha, glu_limit);
+        }
+    }
+}
+
+__global__ void moe_epilogue_f32_kernel(
+    uint32_t n_pairs, uint32_t top_k, uint32_t max_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+    const int32_t *d_expert_to_slot, const uint8_t *d_slot_valid,
+    unsigned out_rows, bool skip_missing,
+    uint32_t glu_op, float glu_alpha, float glu_limit,
+    uint32_t bias_kind, const float *d_bias, ptrdiff_t bias_row_s, ptrdiff_t bias_tok_s,
+    uint32_t gbias_kind, const float *d_gbias, ptrdiff_t gbias_row_s, ptrdiff_t gbias_tok_s,
+    const float *src_g, ptrdiff_t src_g_pair_s, const float *src_u, ptrdiff_t src_u_pair_s,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= out_rows) return;
+    for (uint32_t pair = blockIdx.y; pair < n_pairs; pair += gridDim.y) {
+        const uint32_t t = pair / top_k;
+        const uint32_t s = pair - t * top_k;
+        const int32_t raw_id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
+        const int32_t slot = resolve_moe_slot(raw_id, d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
+        float *y_dst = d_y + ptrdiff_t(t) * y_tok_s + ptrdiff_t(s) * y_slot_s;
+        if (slot < 0) {
+            if (!skip_missing) y_dst[r] = 0.0f;
+            continue;
+        }
+        const float u_base = src_u ? src_u[size_t(pair) * size_t(src_u_pair_s) + r] : y_dst[r];
+        const float u = u_base + load_moe_bias(d_bias, bias_kind, bias_row_s, bias_tok_s, t, s, raw_id, r);
+        if (glu_op == FTQ_GLU_NONE) {
+            y_dst[r] = u;
+        } else {
+            const float g = src_g[size_t(pair) * size_t(src_g_pair_s) + r] +
+                            load_moe_bias(d_gbias, gbias_kind, gbias_row_s, gbias_tok_s, t, s, raw_id, r);
+            y_dst[r] = apply_glu_f32(glu_op, g, u, glu_alpha, glu_limit);
+        }
+    }
+}
+
+/* ---------- Host Dispatch Helpers ---------- */
+
+static inline bool acquire_splitk_ring(
+    ftq_cuda_ctx *ctx, unsigned tr_count, unsigned split_k, unsigned partials_per_tr_sk,
+    float **out_partials, uint32_t **out_counters) {
+    if (!ctx || !ctx->splitk_partials.p || !ctx->splitk_counters.p) return false;
+    if (tr_count > ftq_cuda_ctx::splitk_max_tr || split_k < 2u) return false;
+    if (size_t(tr_count) * size_t(split_k) * size_t(partials_per_tr_sk) >
+        size_t(ftq_cuda_ctx::splitk_max_tr) * ftq_cuda_ctx::splitk_max_k * 16u) {
+        return false;
+    }
+    const uint32_t slot = ctx->splitk_ring.fetch_add(1u, std::memory_order_relaxed) &
+                          (ftq_cuda_ctx::splitk_ring_slots - 1u);
+    constexpr size_t slot_p_elems = size_t(ftq_cuda_ctx::splitk_max_tr) * ftq_cuda_ctx::splitk_max_k * 16u;
+    constexpr size_t slot_c_elems = size_t(ftq_cuda_ctx::splitk_max_tr);
+    *out_partials = ctx->splitk_partials.p + size_t(slot) * slot_p_elems;
+    *out_counters = ctx->splitk_counters.p + size_t(slot) * slot_c_elems;
+    return true;
+}
+
+template<bool SplitK, int H2_WARPS>
+static ftq_status dispatch_gemv_h2_bias_rate(
+    Weights v, dim3 g, const float *x, unsigned nx, const float *d_bias,
+    float *y, unsigned ny, cudaStream_t stream,
+    float *splitk_p = nullptr, uint32_t *splitk_c = nullptr) {
+    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    #define BIAS_LAUNCH(NC_V, FB_V, LB_V) \
+        gemv_h2_bias_kernel<NC_V, FB_V, LB_V, true, SplitK, H2_WARPS><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>( \
+            v, x, nx, d_bias, y, ny, splitk_p, splitk_c)
+    #define BIAS_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+            if (v.lut_mask == 511u) BIAS_LAUNCH(NC_V, FB_V, 9); \
+            else BIAS_LAUNCH(NC_V, FB_V, 10); \
+            break
+    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
+        FTQ_RATE20_CASES(BIAS_CASE);
+        default:
+            if (v.fixed.fine_bits == 0u) BIAS_LAUNCH(0, 0, 0);
+            else BIAS_LAUNCH(0, -1, 0);
+            break;
+    }
+    #undef BIAS_CASE
+    #undef BIAS_LAUNCH
+    return status(cudaGetLastError());
+}
+
+static ftq_status launch_dense_gemv_bias(
+    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+    const float *d_x, const float *d_bias, float *d_y, cudaStream_t stream) {
+    const Weights v = w->view();
+    const unsigned tr_count = w->pr / 16u;
+    const bool full_aligned = !v.rates && w->fmt.cols == v.pc && (v.pc % 32u == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u);
+    if (!full_aligned) {
+        gemv_h2_bias_kernel<0, -1, 0, false, false, 4><<<tr_count, 128u, 0, stream>>>(
+            v, d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, nullptr, nullptr);
+        return status(cudaGetLastError());
+    }
+    const unsigned pairs = v.pc / 32u;
+    const unsigned rem = (ctx->sm_count > 0u) ? (tr_count % ctx->sm_count) : 0u;
+    const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count) &&
+                          (rem > 0u) && (rem <= ctx->sm_count / 3u) && (pairs >= 64u);
+    if (ctx->sm_count > 0u && (tr_count < ctx->sm_count || bad_tail) && pairs >= 32u) {
+        const unsigned want = (tr_count < ctx->sm_count) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
+        const unsigned max_sk = (tr_count < ctx->sm_count / 4u) ? 8u : 4u;
+        const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
+        float *slot_p = nullptr;
+        uint32_t *slot_c = nullptr;
+        if (acquire_splitk_ring(ctx, tr_count, split_k, 16u, &slot_p, &slot_c)) {
+            return dispatch_gemv_h2_bias_rate<true, 4>(
+                v, dim3(tr_count, split_k), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream, slot_p, slot_c);
+        }
+    }
+    const bool use_w8 = (v.pc >= 1024u) && (ctx->sm_count == 0u || tr_count <= ctx->sm_count * 6u);
+    return use_w8
+        ? dispatch_gemv_h2_bias_rate<false, 8>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream)
+        : dispatch_gemv_h2_bias_rate<false, 4>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream);
+}
+
+template<bool SplitK, int H2_WARPS>
+static ftq_status dispatch_gemv_h2_glu_rate(
+    Weights vg, Weights vu, bool is_packed, bool packed_swapped, unsigned out_tr, dim3 g,
+    const float *x, unsigned nx, const float *d_gbias, const float *d_bias,
+    uint32_t glu_op, float glu_alpha, float glu_limit, float *y, cudaStream_t stream,
+    float *splitk_p = nullptr, uint32_t *splitk_c = nullptr) {
+    const bool same_rate = !vg.rates && !vu.rates &&
+                           (vg.fixed.nc == vu.fixed.nc) && (vg.fixed.fine_bits == vu.fixed.fine_bits);
+    const bool same_lut = (vg.lut_h2 == vu.lut_h2);
+    const bool full_aligned = (nx == vg.pc) && (vg.pc % 32u == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+    if (!same_lut || !same_rate || !full_aligned) {
+        gemv_h2_glu_kernel<0, -1, false, 0, false, SplitK, H2_WARPS, false><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
+            vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias,
+            glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
+        return status(cudaGetLastError());
+    }
+    if (vg.fixed.nc == 32u && vg.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    const bool same_mask = (vg.lut_mask == vu.lut_mask);
+    #define GLU_LAUNCH(NC_V, FB_V, LB_V) \
+        gemv_h2_glu_kernel<NC_V, FB_V, true, LB_V, true, SplitK, H2_WARPS, true><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>( \
+            vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias, \
+            glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c)
+    #define GLU_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+            if (same_mask && vg.lut_mask == 511u) GLU_LAUNCH(NC_V, FB_V, 9); \
+            else if (same_mask && vg.lut_mask == 1023u) GLU_LAUNCH(NC_V, FB_V, 10); \
+            else GLU_LAUNCH(NC_V, FB_V, 0); \
+            break
+    switch ((vg.fixed.nc << 4) | vg.fixed.fine_bits) {
+        FTQ_RATE20_CASES(GLU_CASE);
+        default:
+            gemv_h2_glu_kernel<0, -1, false, 0, false, SplitK, H2_WARPS, false><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
+                vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias,
+                glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
+            break;
+    }
+    #undef GLU_CASE
+    #undef GLU_LAUNCH
+    return status(cudaGetLastError());
+}
+
+static ftq_status launch_dense_gemv_glu(
+    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, const ftq_cuda_tensor *w_gate,
+    bool is_packed, bool packed_swapped, uint32_t out_rows,
+    const float *d_x, const float *d_gbias, const float *d_bias,
+    uint32_t glu_op, float glu_alpha, float glu_limit, float *d_y, cudaStream_t stream) {
+    const Weights vg = is_packed ? w->view() : w_gate->view();
+    const Weights vu = w->view();
+    const unsigned out_tr = out_rows / 16u;
+    const unsigned pairs = vg.pc / 32u;
+    if (ctx->sm_count > 0u && out_tr < ctx->sm_count && (vg.pc % 32u == 0u) && pairs >= 32u) {
+        const unsigned want = (ctx->sm_count * 4u + out_tr - 1u) / out_tr;
+        const unsigned max_sk = (out_tr < ctx->sm_count / 4u) ? 8u : 4u;
+        const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
+        float *slot_p = nullptr;
+        uint32_t *slot_c = nullptr;
+        if (acquire_splitk_ring(ctx, out_tr, split_k, 32u, &slot_p, &slot_c)) {
+            return dispatch_gemv_h2_glu_rate<true, 4>(
+                vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr, split_k),
+                d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream, slot_p, slot_c);
+        }
+    }
+    const bool use_w8 = (vg.pc >= 1024u) && (ctx->sm_count == 0u || out_tr <= ctx->sm_count * 6u);
+    return use_w8
+        ? dispatch_gemv_h2_glu_rate<false, 8>(
+              vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
+              d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream)
+        : dispatch_gemv_h2_glu_rate<false, 4>(
+              vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
+              d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream);
+}
+
+template<int H2_WARPS>
+static ftq_status dispatch_moe_bias_warps(
+    const ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s,
+    const ResolvedBias &b, float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    bool skip_missing, bool full_aligned, cudaStream_t stream) {
+    const dim3 g(tr_dec, n_pairs);
+    constexpr unsigned bt = unsigned(H2_WARPS) * 32u;
+    if (full_aligned && tbl->uniform_lut_h2 != nullptr) {
+        #define MB_LAUNCH(NC_V, FB_V, LB_V) \
+            moe_gemv_h2_bias_kernel<NC_V, FB_V, LB_V, true, H2_WARPS><<<g, bt, 0, stream>>>( \
+                top_k, n_x_slots, tbl->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, \
+                d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_experts.p, tbl->uniform_lut_h2, \
+                d_x, x_slot_s, x_tok_s, tbl->cols, b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems, \
+                d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing)
+        #define MB_CASE(NC_V, FB_V) \
+            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+                if (tbl->uniform_lut_bits == 9u) MB_LAUNCH(NC_V, FB_V, 9); \
+                else MB_LAUNCH(NC_V, FB_V, 10); \
+                return status(cudaGetLastError())
+        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
+            FTQ_RATE20_CASES(MB_CASE);
+            default: break;
+        }
+        #undef MB_CASE
+        #undef MB_LAUNCH
+    }
+    moe_gemv_h2_bias_kernel<0, -1, 0, false, H2_WARPS><<<g, bt, 0, stream>>>(
+        top_k, n_x_slots, tbl->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,
+        d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_experts.p, nullptr,
+        d_x, x_slot_s, x_tok_s, tbl->cols, b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems,
+        d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing);
+    return status(cudaGetLastError());
+}
+
+template<int H2_WARPS>
+static ftq_status dispatch_moe_glu_warps(
+    const ftq_cuda_moe_table *tbl_g, const ftq_cuda_moe_table *tbl_u,
+    bool is_packed, bool packed_swapped, unsigned out_tr, uint32_t n_pairs,
+    uint32_t top_k, uint32_t n_x_slots, uint32_t n_logical_experts,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const int32_t *d_expert_to_slot,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s,
+    const ResolvedBias &gb, const ResolvedBias &b,
+    uint32_t glu_op, float glu_alpha, float glu_limit,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s,
+    bool skip_missing, bool full_aligned, cudaStream_t stream) {
+    const dim3 g(out_tr, n_pairs);
+    constexpr unsigned bt = unsigned(H2_WARPS) * 32u;
+    const bool same_uniform = full_aligned && tbl_g->uniform_fixed && tbl_u->uniform_fixed &&
+                              tbl_g->uniform_lut_h2 != nullptr && tbl_u->uniform_lut_h2 != nullptr &&
+                              (tbl_g->uniform_lut_h2 == tbl_u->uniform_lut_h2) &&
+                              (tbl_g->uniform_nc == tbl_u->uniform_nc) &&
+                              (tbl_g->uniform_fb == tbl_u->uniform_fb) &&
+                              (tbl_g->uniform_lut_bits == tbl_u->uniform_lut_bits);
+    if (same_uniform) {
+        #define MG_LAUNCH(NC_V, FB_V, LB_V) \
+            moe_gemv_h2_glu_kernel<NC_V, FB_V, true, LB_V, true, H2_WARPS, true><<<g, bt, 0, stream>>>( \
+                top_k, n_x_slots, tbl_u->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, \
+                d_expert_to_slot, tbl_u->d_slot_valid.p, tbl_g->d_experts.p, tbl_u->d_experts.p, \
+                tbl_g->uniform_lut_h2, tbl_u->uniform_lut_h2, is_packed, packed_swapped, out_tr, \
+                d_x, x_slot_s, x_tok_s, tbl_u->cols, \
+                gb.kind, gb.ptr, gb.row_stride_elems, gb.tok_stride_elems, \
+                b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems, \
+                glu_op, glu_alpha, glu_limit, d_y, y_slot_s, y_tok_s, skip_missing)
+        #define MG_CASE(NC_V, FB_V) \
+            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+                if (tbl_g->uniform_lut_bits == 9u) MG_LAUNCH(NC_V, FB_V, 9); \
+                else MG_LAUNCH(NC_V, FB_V, 10); \
+                return status(cudaGetLastError())
+        switch ((tbl_g->uniform_nc << 4) | tbl_g->uniform_fb) {
+            FTQ_RATE20_CASES(MG_CASE);
+            default: break;
+        }
+        #undef MG_CASE
+        #undef MG_LAUNCH
+    }
+    moe_gemv_h2_glu_kernel<0, -1, false, 0, false, H2_WARPS, false><<<g, bt, 0, stream>>>(
+        top_k, n_x_slots, tbl_u->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,
+        d_expert_to_slot, tbl_u->d_slot_valid.p, tbl_g->d_experts.p, tbl_u->d_experts.p,
+        nullptr, nullptr, is_packed, packed_swapped, out_tr,
+        d_x, x_slot_s, x_tok_s, tbl_u->cols,
+        gb.kind, gb.ptr, gb.row_stride_elems, gb.tok_stride_elems,
+        b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems,
+        glu_op, glu_alpha, glu_limit, d_y, y_slot_s, y_tok_s, skip_missing);
+    return status(cudaGetLastError());
+}
+
+} // namespace
+
+extern "C" {
+
+ftq_status ftq_cuda_gemm_f32_device_ex(
+    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, const ftq_cuda_tensor *w_gate, uint32_t batch,
+    const float *d_x, ptrdiff_t x_row_stride_bytes,
+    const void *d_bias, const void *d_gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    float *d_y, ptrdiff_t y_row_stride_bytes,
+    uint32_t gemm_flags, void *cuda_stream) {
+    if (epilogue == nullptr) {
+        if (w_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        return ftq_cuda_gemm_f32_device(ctx, w, batch, d_x, x_row_stride_bytes, d_y, y_row_stride_bytes, gemm_flags, cuda_stream);
+    }
+
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
+    FTQ_RETURN_IF_ERROR(validate_epilogue_header(epilogue, false));
+
+    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    uint32_t out_rows = w->fmt.rows;
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || d_gate_bias != nullptr) {
+            return FTQ_E_INVALID_ARG;
+        }
+    } else if (is_packed) {
+        if (w_gate != nullptr) return FTQ_E_INVALID_ARG;
+        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_E_BAD_SHAPE;
+        out_rows = w->fmt.rows / 2u;
+    } else {
+        if (w_gate == nullptr || w_gate->device != ctx->device) return FTQ_E_INVALID_ARG;
+        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_E_BAD_SHAPE;
+    }
+
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
+    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_E_BAD_ALIGNMENT;
+    const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols) : (x_row_stride_bytes / ptrdiff_t(sizeof(float)));
+    const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(out_rows) : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(out_rows)) return FTQ_E_INVALID_ARG;
+    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+
+    ResolvedBias rb{}, rgb{};
+    FTQ_RETURN_IF_ERROR(validate_bias_spec(
+        epilogue->bias_kind, d_bias, epilogue->bias_row_stride_bytes, epilogue->bias_token_stride_bytes,
+        out_rows, batch, 1u, 0u, false, &rb));
+    FTQ_RETURN_IF_ERROR(validate_bias_spec(
+        epilogue->gate_bias_kind, d_gate_bias, epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
+        out_rows, batch, 1u, 0u, false, &rgb));
+
+    if (batch == 0u) return FTQ_OK;
+    if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
+
+    size_t span_x_elems = 0u, span_y_elems = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x), &span_x_elems) ||
+        span_x_elems > SIZE_MAX - size_t(w->fmt.cols) ||
+        !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y), &span_y_elems) ||
+        span_y_elems > SIZE_MAX - size_t(out_rows)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    span_x_elems += size_t(w->fmt.cols);
+    span_y_elems += size_t(out_rows);
+    if (span_x_elems > UINT64_MAX / sizeof(float) || span_y_elems > UINT64_MAX / sizeof(float)) return FTQ_E_BAD_SHAPE;
+    const uint64_t span_x_b = uint64_t(span_x_elems) * sizeof(float);
+    const uint64_t span_y_b = uint64_t(span_y_elems) * sizeof(float);
+    const uint64_t eff_y_stride_b = uint64_t(ld_y) * sizeof(float);
+    FTQ_RETURN_IF_ERROR(check_bias_y_aliasing(rb, rgb, epilogue->glu_op, d_y, span_y_b, eff_y_stride_b, 0ull, false));
+
+    if (epilogue->glu_op == FTQ_GLU_NONE && rb.kind == FTQ_BIAS_NONE) {
+        return ftq_cuda_gemm_f32_device(ctx, w, batch, d_x, x_row_stride_bytes, d_y, y_row_stride_bytes, gemm_flags, cuda_stream);
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const bool xy_overlap = ftq_internal::ranges_overlap(d_x, span_x_b, d_y, span_y_b);
+    const bool w_unrot = !w->signs_in_ptr && !w->signs_out_ptr && w->fp16_mma_safe;
+    const bool wg_unrot = (w_gate == nullptr) || (!w_gate->signs_in_ptr && !w_gate->signs_out_ptr && w_gate->fp16_mma_safe);
+
+    /* Fast Path A: batch == 1, no GLU, unrotated, no x/y overlap */
+    if (batch == 1u && epilogue->glu_op == FTQ_GLU_NONE && w_unrot && !xy_overlap) {
+        return launch_dense_gemv_bias(ctx, w, d_x, rb.ptr, d_y, stream);
+    }
+
+    /* Fast Path B: batch == 1, GLU, unrotated, out_rows % 16 == 0, no x/y overlap */
+    if (batch == 1u && epilogue->glu_op != FTQ_GLU_NONE && w_unrot && wg_unrot && !xy_overlap && (out_rows % 16u == 0u)) {
+        return launch_dense_gemv_glu(
+            ctx, w, w_gate, is_packed, is_swapped, out_rows, d_x, rgb.ptr, rb.ptr,
+            epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit, d_y, stream);
+    }
+
+    /* General Fallback */
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        const bool inplace_bias = (rb.kind == FTQ_BIAS_FULL && rb.ptr == d_y);
+        if (!inplace_bias) {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_gemm_f32_device(
+                ctx, w, batch, d_x, x_row_stride_bytes, d_y, y_row_stride_bytes, gemm_flags, cuda_stream));
+            const dim3 g((out_rows + 255u) / 256u, std::min<uint32_t>(batch, 65535u));
+            dense_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+                batch, out_rows, FTQ_GLU_NONE, 0.0f, 0.0f,
+                rb.kind, rb.ptr, rb.row_stride_elems, FTQ_BIAS_NONE, nullptr, 0,
+                nullptr, 0, nullptr, 0, d_y, ld_y);
+            return status(cudaGetLastError());
+        }
+        size_t tmp_elems = 0u, tmp_bytes = 0u;
+        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &tmp_elems) ||
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_E_BAD_SHAPE;
+        float *tmp_y = nullptr;
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_y), tmp_bytes, stream));
+        auto run_inplace = [&]() -> ftq_status {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_gemm_f32_device(
+                ctx, w, batch, d_x, x_row_stride_bytes, tmp_y, ptrdiff_t(size_t(out_rows) * sizeof(float)), gemm_flags, cuda_stream));
+            const dim3 g((out_rows + 255u) / 256u, std::min<uint32_t>(batch, 65535u));
+            dense_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+                batch, out_rows, FTQ_GLU_NONE, 0.0f, 0.0f,
+                rb.kind, rb.ptr, rb.row_stride_elems, FTQ_BIAS_NONE, nullptr, 0,
+                nullptr, 0, tmp_y, ptrdiff_t(out_rows), d_y, ld_y);
+            return status(cudaGetLastError());
+        };
+        ftq_status res = run_inplace();
+        ftq_status cl = free_scratch_async(ctx, tmp_y, stream);
+        return res == FTQ_OK ? cl : res;
+    }
+
+    size_t wu_elems = 0u, wu_bytes = 0u, wg_elems = 0u, wg_bytes = 0u, total_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->fmt.rows), &wu_elems) ||
+        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_E_BAD_SHAPE;
+    if (!is_packed) {
+        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &wg_elems) ||
+            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_E_BAD_SHAPE;
+    }
+    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_E_BAD_SHAPE;
+    float *tmp_wu = nullptr;
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_wu), total_bytes, stream));
+    float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
+    auto run_glu_fb = [&]() -> ftq_status {
+        FTQ_RETURN_IF_ERROR(ftq_cuda_gemm_f32_device(
+            ctx, w, batch, d_x, x_row_stride_bytes, tmp_wu, ptrdiff_t(size_t(w->fmt.rows) * sizeof(float)), gemm_flags, cuda_stream));
+        if (!is_packed) {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_gemm_f32_device(
+                ctx, w_gate, batch, d_x, x_row_stride_bytes, tmp_wg, ptrdiff_t(size_t(out_rows) * sizeof(float)), gemm_flags, cuda_stream));
+        }
+        const float *src_g = is_packed ? (tmp_wu + (is_swapped ? out_rows : 0u)) : tmp_wg;
+        const float *src_u = is_packed ? (tmp_wu + (is_swapped ? 0u : out_rows)) : tmp_wu;
+        const ptrdiff_t ld_g = is_packed ? ptrdiff_t(w->fmt.rows) : ptrdiff_t(out_rows);
+        const ptrdiff_t ld_u = is_packed ? ptrdiff_t(w->fmt.rows) : ptrdiff_t(out_rows);
+        const dim3 g((out_rows + 255u) / 256u, std::min<uint32_t>(batch, 65535u));
+        dense_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+            batch, out_rows, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
+            rb.kind, rb.ptr, rb.row_stride_elems, rgb.kind, rgb.ptr, rgb.row_stride_elems,
+            src_g, ld_g, src_u, ld_u, d_y, ld_y);
+        return status(cudaGetLastError());
+    };
+    ftq_status res = run_glu_fb();
+    ftq_status cl = free_scratch_async(ctx, tmp_wu, stream);
+    return res == FTQ_OK ? cl : res;
+}
+
+ftq_status ftq_cuda_moe_gemm_f32_device_ex(
+    ftq_cuda_ctx *ctx, const ftq_cuda_moe_table *tbl, const ftq_cuda_moe_table *tbl_gate,
+    const ftq_moe_gemm_desc *desc,
+    const int32_t *d_ids, const int32_t *d_expert_to_slot,
+    const float *d_x, const void *d_bias, const void *d_gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    float *d_y, void *cuda_stream) {
+    if (epilogue == nullptr) {
+        if (tbl_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        return ftq_cuda_moe_gemm_f32_device(ctx, tbl, desc, d_ids, d_expert_to_slot, d_x, d_y, cuda_stream);
+    }
+
+    if (!desc) return FTQ_E_INVALID_ARG;
+    if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
+    for (uint32_t i = sizeof(ftq_moe_gemm_desc); i < desc->struct_size; ++i) {
+        if (raw_desc[i] != 0u) return FTQ_E_UNSUPPORTED;
+    }
+    const uint32_t flags = desc->flags;
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
+    FTQ_RETURN_IF_ERROR(validate_epilogue_header(epilogue, true));
+
+    if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_E_INVALID_ARG;
+    if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
+        (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
+        (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
+        return FTQ_E_BAD_ALIGNMENT;
+    }
+
+    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    uint32_t out_rows = tbl->rows;
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (tbl_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || d_gate_bias != nullptr) {
+            return FTQ_E_INVALID_ARG;
+        }
+    } else if (is_packed) {
+        if (tbl_gate != nullptr) return FTQ_E_INVALID_ARG;
+        if ((tbl->rows & 1u) != 0u || tbl->rows < 2u) return FTQ_E_BAD_SHAPE;
+        out_rows = tbl->rows / 2u;
+    } else {
+        if (tbl_gate == nullptr || tbl_gate->owner_ctx != ctx || tbl_gate->device != ctx->device) {
+            return FTQ_E_INVALID_ARG;
+        }
+        if (tbl_gate->max_slots != tbl->max_slots || tbl_gate->rows != tbl->rows || tbl_gate->cols != tbl->cols) {
+            return FTQ_E_BAD_SHAPE;
+        }
+    }
+
+    const uint32_t n_tokens = desc->n_tokens;
+    const uint32_t top_k = desc->top_k;
+    const uint32_t n_x_slots = desc->n_x_slots;
+    const uint32_t n_logical_experts = desc->n_logical_experts;
+    const uint32_t n_exp_entries = (n_logical_experts > 0u) ? n_logical_experts : tbl->max_slots;
+
+    ResolvedBias rb{}, rgb{};
+    FTQ_RETURN_IF_ERROR(validate_bias_spec(
+        epilogue->bias_kind, d_bias, epilogue->bias_row_stride_bytes, epilogue->bias_token_stride_bytes,
+        out_rows, n_tokens, top_k, n_exp_entries, true, &rb));
+    FTQ_RETURN_IF_ERROR(validate_bias_spec(
+        epilogue->gate_bias_kind, d_gate_bias, epilogue->gate_bias_row_stride_bytes, epilogue->gate_bias_token_stride_bytes,
+        out_rows, n_tokens, top_k, n_exp_entries, true, &rgb));
+
+    if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
+    if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_E_INVALID_ARG;
+    if (!d_ids || !d_x || !d_y) return FTQ_E_INVALID_ARG;
+
+    const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
+    if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_E_BAD_SHAPE;
+    const uint64_t ids_tok_min_b = uint64_t(top_k) * ids_slot_b;
+    const uint64_t ids_tok_b = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : ids_tok_min_b;
+    if (ids_tok_b < ids_tok_min_b) return FTQ_E_INVALID_ARG;
+
+    const uint64_t x_slot_min_b = uint64_t(tbl->cols) * sizeof(float);
+    const uint64_t x_slot_b = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : x_slot_min_b;
+    if (x_slot_b < x_slot_min_b) return FTQ_E_INVALID_ARG;
+    if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_E_BAD_SHAPE;
+    const uint64_t x_tok_min_b = uint64_t(n_x_slots) * x_slot_b;
+    const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
+    if (x_tok_b < x_tok_min_b) return FTQ_E_INVALID_ARG;
+
+    const uint64_t y_slot_min_b = uint64_t(out_rows) * sizeof(float);
+    const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
+    if (y_slot_b < y_slot_min_b) return FTQ_E_INVALID_ARG;
+    if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_E_BAD_SHAPE;
+    const uint64_t y_tok_min_b = uint64_t(top_k) * y_slot_b;
+    const uint64_t y_tok_b = desc->y_token_stride_bytes ? desc->y_token_stride_bytes : y_tok_min_b;
+    if (y_tok_b < y_tok_min_b) return FTQ_E_INVALID_ARG;
+
+    const uint64_t ids_slot_e = ids_slot_b / sizeof(int32_t);
+    const uint64_t ids_tok_e = ids_tok_b / sizeof(int32_t);
+    const uint64_t x_slot_e = x_slot_b / sizeof(float);
+    const uint64_t x_tok_e = x_tok_b / sizeof(float);
+    const uint64_t y_slot_e = y_slot_b / sizeof(float);
+    const uint64_t y_tok_e = y_tok_b / sizeof(float);
+    if (ids_slot_e > uint64_t(PTRDIFF_MAX) || ids_tok_e > uint64_t(PTRDIFF_MAX) ||
+        x_slot_e > uint64_t(PTRDIFF_MAX) || x_tok_e > uint64_t(PTRDIFF_MAX) ||
+        y_slot_e > uint64_t(PTRDIFF_MAX) || y_tok_e > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+
+    const uint64_t tail_ids_b = uint64_t(top_k - 1u) * ids_slot_b + sizeof(int32_t);
+    const uint64_t tail_x_b = uint64_t(n_x_slots - 1u) * x_slot_b + x_slot_min_b;
+    const uint64_t tail_y_b = uint64_t(top_k - 1u) * y_slot_b + y_slot_min_b;
+    if (n_tokens > 1u &&
+        (uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_ids_b) / ids_tok_b ||
+         uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_x_b) / x_tok_b ||
+         uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_y_b) / y_tok_b)) return FTQ_E_BAD_SHAPE;
+    const uint64_t span_x_b = uint64_t(n_tokens - 1u) * x_tok_b + tail_x_b;
+    const uint64_t span_y_b = uint64_t(n_tokens - 1u) * y_tok_b + tail_y_b;
+    if ((uint64_t(n_tokens - 1u) * ids_tok_e + uint64_t(top_k - 1u) * ids_slot_e) > uint64_t(PTRDIFF_MAX) ||
+        (span_x_b / sizeof(float)) > uint64_t(PTRDIFF_MAX) ||
+        (span_y_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+
+    FTQ_RETURN_IF_ERROR(check_bias_y_aliasing(rb, rgb, epilogue->glu_op, d_y, span_y_b, y_slot_b, y_tok_b, true));
+
+    if (epilogue->glu_op == FTQ_GLU_NONE && rb.kind == FTQ_BIAS_NONE) {
+        return ftq_cuda_moe_gemm_f32_device(ctx, tbl, desc, d_ids, d_expert_to_slot, d_x, d_y, cuda_stream);
+    }
+
+    size_t n_pairs_sz = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) || n_pairs_sz > (UINT32_MAX - 256u)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    const uint32_t n_pairs = uint32_t(n_pairs_sz);
+    const ptrdiff_t ids_slot_s = ptrdiff_t(ids_slot_e);
+    const ptrdiff_t ids_tok_s = ptrdiff_t(ids_tok_e);
+    const ptrdiff_t x_slot_s = ptrdiff_t(x_slot_e);
+    const ptrdiff_t x_tok_s = ptrdiff_t(x_tok_e);
+    const ptrdiff_t y_slot_s = ptrdiff_t(y_slot_e);
+    const ptrdiff_t y_tok_s = ptrdiff_t(y_tok_e);
+    const bool overlap = ftq_internal::ranges_overlap(d_x, span_x_b, d_y, span_y_b);
+    const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+
+    const bool any_rot = tbl->has_rot_in || tbl->has_rot_out ||
+                         (!is_packed && tbl_gate && (tbl_gate->has_rot_in || tbl_gate->has_rot_out));
+    const bool all_h2_safe = tbl->all_fp16_mma_safe && (is_packed || !tbl_gate || tbl_gate->all_fp16_mma_safe);
+
+    /* Fast Path: n_tokens <= 8, unrotated, no x/y overlap, (out_rows % 16 == 0 for GLU) */
+    if (n_tokens <= 8u && n_pairs <= 65535u && !any_rot && all_h2_safe && !overlap &&
+        (epilogue->glu_op == FTQ_GLU_NONE || (out_rows % 16u == 0u))) {
+        const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) && (tbl->cols == tbl->pc_max) &&
+                                  ((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u) &&
+                                  (n_x_slots == 1u || (x_slot_s & 3) == 0) &&
+                                  (n_tokens == 1u || (x_tok_s & 3) == 0);
+        if (epilogue->glu_op == FTQ_GLU_NONE) {
+            const unsigned tr_dec = (tbl->rows + 15u) / 16u;
+            const bool use_w8 = (tbl->pc_max >= 1024u) && (uint64_t(tr_dec) * n_pairs <= uint64_t(ctx->sm_count) * 6u);
+            return use_w8
+                ? dispatch_moe_bias_warps<8>(
+                      tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
+                      d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                      d_x, x_slot_s, x_tok_s, rb, d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream)
+                : dispatch_moe_bias_warps<4>(
+                      tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
+                      d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                      d_x, x_slot_s, x_tok_s, rb, d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
+        }
+        const ftq_cuda_moe_table *tbl_g = is_packed ? tbl : tbl_gate;
+        const unsigned out_tr = out_rows / 16u;
+        const bool use_w8 = (tbl->pc_max >= 1024u) && (uint64_t(out_tr) * n_pairs <= uint64_t(ctx->sm_count) * 6u);
+        return use_w8
+            ? dispatch_moe_glu_warps<8>(
+                  tbl_g, tbl, is_packed, is_swapped, out_tr, n_pairs,
+                  top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                  d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
+                  d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream)
+            : dispatch_moe_glu_warps<4>(
+                  tbl_g, tbl, is_packed, is_swapped, out_tr, n_pairs,
+                  top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                  d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
+                  d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
+    }
+
+    /* General Fallback */
+    const dim3 g((out_rows + 255u) / 256u, std::min<uint32_t>(n_pairs, 65535u));
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        const bool inplace_bias = (rb.kind == FTQ_BIAS_FULL && rb.ptr == d_y);
+        if (!inplace_bias) {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_moe_gemm_f32_device(
+                ctx, tbl, desc, d_ids, d_expert_to_slot, d_x, d_y, cuda_stream));
+            moe_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+                n_pairs, top_k, tbl->max_slots, n_logical_experts,
+                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+                out_rows, skip_missing, FTQ_GLU_NONE, 0.0f, 0.0f,
+                rb.kind, rb.ptr, rb.row_stride_elems, rb.tok_stride_elems, FTQ_BIAS_NONE, nullptr, 0, 0,
+                nullptr, 0, nullptr, 0, d_y, y_slot_s, y_tok_s);
+            return status(cudaGetLastError());
+        }
+        size_t tmp_elems = 0u, tmp_bytes = 0u;
+        if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &tmp_elems) ||
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_E_BAD_SHAPE;
+        float *tmp_y = nullptr;
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_y), tmp_bytes, stream));
+        ftq_moe_gemm_desc sub_desc = *desc;
+        sub_desc.y_slot_stride_bytes = 0ull;
+        sub_desc.y_token_stride_bytes = 0ull;
+        auto run_inplace = [&]() -> ftq_status {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_moe_gemm_f32_device(
+                ctx, tbl, &sub_desc, d_ids, d_expert_to_slot, d_x, tmp_y, cuda_stream));
+            moe_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+                n_pairs, top_k, tbl->max_slots, n_logical_experts,
+                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+                out_rows, skip_missing, FTQ_GLU_NONE, 0.0f, 0.0f,
+                rb.kind, rb.ptr, rb.row_stride_elems, rb.tok_stride_elems, FTQ_BIAS_NONE, nullptr, 0, 0,
+                nullptr, 0, tmp_y, ptrdiff_t(out_rows), d_y, y_slot_s, y_tok_s);
+            return status(cudaGetLastError());
+        };
+        ftq_status res = run_inplace();
+        ftq_status cl = free_scratch_async(ctx, tmp_y, stream);
+        return res == FTQ_OK ? cl : res;
+    }
+
+    size_t wu_elems = 0u, wu_bytes = 0u, wg_elems = 0u, wg_bytes = 0u, total_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->rows), &wu_elems) ||
+        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_E_BAD_SHAPE;
+    if (!is_packed) {
+        if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &wg_elems) ||
+            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_E_BAD_SHAPE;
+    }
+    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_E_BAD_SHAPE;
+    float *tmp_wu = nullptr;
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_wu), total_bytes, stream));
+    float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
+    ftq_moe_gemm_desc sub_desc = *desc;
+    sub_desc.y_slot_stride_bytes = 0ull;
+    sub_desc.y_token_stride_bytes = 0ull;
+    auto run_glu_fb = [&]() -> ftq_status {
+        FTQ_RETURN_IF_ERROR(ftq_cuda_moe_gemm_f32_device(
+            ctx, tbl, &sub_desc, d_ids, d_expert_to_slot, d_x, tmp_wu, cuda_stream));
+        if (!is_packed) {
+            FTQ_RETURN_IF_ERROR(ftq_cuda_moe_gemm_f32_device(
+                ctx, tbl_gate, &sub_desc, d_ids, d_expert_to_slot, d_x, tmp_wg, cuda_stream));
+        }
+        const float *src_g = is_packed ? (tmp_wu + (is_swapped ? out_rows : 0u)) : tmp_wg;
+        const float *src_u = is_packed ? (tmp_wu + (is_swapped ? 0u : out_rows)) : tmp_wu;
+        const ptrdiff_t pair_s_g = is_packed ? ptrdiff_t(tbl->rows) : ptrdiff_t(out_rows);
+        const ptrdiff_t pair_s_u = is_packed ? ptrdiff_t(tbl->rows) : ptrdiff_t(out_rows);
+        moe_epilogue_f32_kernel<<<g, 256u, 0, stream>>>(
+            n_pairs, top_k, tbl->max_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+            out_rows, skip_missing, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
+            rb.kind, rb.ptr, rb.row_stride_elems, rb.tok_stride_elems,
+            rgb.kind, rgb.ptr, rgb.row_stride_elems, rgb.tok_stride_elems,
+            src_g, pair_s_g, src_u, pair_s_u, d_y, y_slot_s, y_tok_s);
+        return status(cudaGetLastError());
+    };
+    ftq_status res = run_glu_fb();
+    ftq_status cl = free_scratch_async(ctx, tmp_wu, stream);
+    return res == FTQ_OK ? cl : res;
+}
+
+} // extern "C"

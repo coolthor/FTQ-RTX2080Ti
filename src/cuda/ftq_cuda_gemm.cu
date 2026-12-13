@@ -1061,11 +1061,18 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
     if constexpr (std::is_same<Y, float>::value) {
         if (sm_count > 0u) {
             const unsigned pairs = v.pc / 32u;
+            const unsigned rem = tr_count % sm_count;
+            const bool ring_ok = ctx && ctx->splitk_partials.p && ctx->splitk_counters.p &&
+                                 tr_count <= ftq_cuda_ctx::splitk_max_tr;
+            const bool bad_tail = std::is_same<X, float>::value && ring_ok &&
+                                  (tr_count > sm_count) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
             const bool want_splitk = std::is_same<X, float>::value
-                ? (tr_count < sm_count && pairs >= 32u)
+                ? ((tr_count < sm_count || bad_tail) && pairs >= 32u)
                 : (tr_count < sm_count * 3u && pairs >= 16u && tr_count * pairs >= 2048u);
             if (want_splitk) {
-                const unsigned want = (sm_count * 4u + tr_count - 1u) / tr_count;
+                const unsigned want = std::is_same<X, float>::value
+                    ? ((tr_count < sm_count) ? ((sm_count * 4u + tr_count - 1u) / tr_count) : 2u)
+                    : ((sm_count * 4u + tr_count - 1u) / tr_count);
                 const unsigned max_sk = std::is_same<X, float>::value
                     ? ((tr_count < sm_count / 4u) ? 8u : 4u)
                     : 8u;
@@ -1338,6 +1345,12 @@ ftq_status launch_gemm_w8a8(Weights v, unsigned pr, uint32_t batch,
                 ftq_status bm_st = FTQ_OK;
                 if (try_launch_gemm_w8a8_bm128(v, pr, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems, x_scale_post, x_scale_post_stride_elems, y, ld_y, ny, stream, &bm_st)) {
                     return bm_st;
+                }
+            }
+            if (aligned16 && batch >= 64u && (v.pc % 64u) == 0u && pr <= 3584u) {
+                ftq_status bn64_st = FTQ_OK;
+                if (try_launch_gemm_w8a8_bn64_bm64(v, pr, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems, x_scale_post, x_scale_post_stride_elems, y, ld_y, ny, stream, &bn64_st)) {
+                    return bn64_st;
                 }
             }
             if (aligned16 && batch >= 64u && (v.pc % 64u) == 0u && (((pr + 127u) / 128u) * ((uint64_t(batch) + 63u) / 64u)) >= 64u) {

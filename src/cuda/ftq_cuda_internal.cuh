@@ -2008,6 +2008,15 @@ ftq_status launch_prep_f32_to_f16_rows(const float *x_f32, ptrdiff_t ld_x, unsig
                                        uint32_t batch, float safe_limit, uint16_t *x_f16,
                                        float *scales, cudaStream_t stream);
 
+// Cross-TU internal kernel launchers implemented in ftq_cuda_gemm_i8.cu
+bool try_launch_gemm_w8a8_bn64_bm64(
+    Weights v, unsigned pr, uint32_t batch,
+    const int8_t *q_x, size_t qx_row_stride_bytes,
+    const float *x_scales, size_t x_scale_stride_elems,
+    const float *x_scale_post, size_t x_scale_post_stride_elems,
+    float *y, ptrdiff_t ld_y, unsigned ny,
+    cudaStream_t stream, ftq_status *out_status);
+
 // Cross-TU internal kernel launchers implemented in ftq_cuda_gemm.cu
 ftq_status launch_gemm_w8a8_strided(
     Weights v, unsigned pr, uint32_t batch,

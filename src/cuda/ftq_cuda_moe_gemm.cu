@@ -718,17 +718,15 @@ __device__ __forceinline__ void moe_write_y_f32(
 }
 
 template<int NC, int FB, int M_TILE>
-__global__ void __launch_bounds__(256, 2) moe_grouped_f16_mma_kernel(
+__global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_mma_kernel(
     const Weights *d_experts, const unsigned *d_expert_pr, const uint8_t * const *d_signs_in,
     const MoeTileDesc *d_tiles, const uint32_t *d_bucket_begin, const uint32_t *d_bucket_count,
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
     const uint16_t *d_x16, unsigned x16_stride, unsigned cols, const float *d_x_scales,
     float *d_y_rot, unsigned pr_max, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, unsigned rows) {
     constexpr int N_CHUNKS = M_TILE / 8;
-    using FineH2Sm = typename std::conditional<(FB >= 1 && FB <= 3), FineStorageH2<FB>, FineStorageH2<0>>::type;
-    __shared__ uint32_t lut_sm[FTQ_LUT_MAX_ENTRIES];
-    __shared__ FineH2Sm fs_h2;
-    __shared__ uint32_t sm_b[2][M_TILE][17];
+    alignas(16) __shared__ uint32_t lut_sm[FTQ_LUT_MAX_ENTRIES];
+    alignas(16) __shared__ uint32_t sm_b[2][M_TILE][32];
     __shared__ float *sm_y_ptrs[M_TILE];
     __shared__ float sm_x_scales[M_TILE];
     __shared__ size_t sm_x_rows[M_TILE];
@@ -739,8 +737,6 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_f16_mma_kernel(
     unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     unsigned gid = lane >> 2, t = lane & 3u;
     unsigned tr = blockIdx.y * WARPS + warp;
-    const unsigned xb_row = tid >> 2;
-    const unsigned xb_q8 = tid & 3u;
 
     MoeTileDesc td = d_tiles[beg + blockIdx.x];
     unsigned ny = d_y_rot ? d_expert_pr[td.slot] : rows;
@@ -752,9 +748,6 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_f16_mma_kernel(
         uint4 *dst_lut = reinterpret_cast<uint4 *>(lut_sm);
         const unsigned n_vec = (w.lut_mask + 1u) >> 2;
         for (unsigned i = tid; i < n_vec; i += gemv_threads) dst_lut[i] = src_lut[i];
-    }
-    if constexpr (FB >= 1 && FB <= 3) {
-        init_fine_tables_h2(fs_h2.ft, unsigned(FB), tid, w.fixed.fine_delta);
     }
     if (tid < td.count) {
         uint32_t p = d_pair_ids[td.pair_begin + tid];
@@ -771,29 +764,39 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_f16_mma_kernel(
     const unsigned nx_row = (x_is_sorted && d_signs_in[td.slot]) ? w.pc : cols;
     const bool fast_x16 = (nx_row == w.pc) && ((x16_stride & 7u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(d_x16) & 15u) == 0u);
-    auto load_b = [&](unsigned stage, unsigned k0) {
-        if (xb_row >= unsigned(M_TILE)) return;
-        uint4 bv = make_uint4(0u, 0u, 0u, 0u);
-        if (xb_row < td.count) {
-            const unsigned col0 = k0 + xb_q8 * 8u;
-            if (col0 < nx_row) {
-                const uint16_t *xp = d_x16 + sm_x_rows[xb_row] * x16_stride + col0;
-                if (fast_x16 || (col0 + 8u <= nx_row && (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
-                    bv = *reinterpret_cast<const uint4 *>(xp);
-                } else {
-                    uint16_t arr[8];
-                    #pragma unroll
-                    for (unsigned q = 0u; q < 8u; ++q) {
-                        arr[q] = (col0 + q < nx_row) ? xp[q] : 0u;
-                    }
-                    bv = *reinterpret_cast<const uint4 *>(arr);
-                }
-            }
+    auto load_x16_u4 = [&](size_t x_row_idx, unsigned col_off) -> uint4 {
+        if (col_off >= nx_row) return make_uint4(0u, 0u, 0u, 0u);
+        const uint16_t *xp = d_x16 + x_row_idx * x16_stride + col_off;
+        if (fast_x16 || (col_off + 8u <= nx_row && (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
+            return *reinterpret_cast<const uint4 *>(xp);
         }
-        sm_b[stage][xb_row][xb_q8 * 4u + 0u] = bv.x;
-        sm_b[stage][xb_row][xb_q8 * 4u + 1u] = bv.y;
-        sm_b[stage][xb_row][xb_q8 * 4u + 2u] = bv.z;
-        sm_b[stage][xb_row][xb_q8 * 4u + 3u] = bv.w;
+        uint16_t arr[8];
+        #pragma unroll
+        for (unsigned q = 0u; q < 8u; ++q) arr[q] = (col_off + q < nx_row) ? xp[q] : 0u;
+        return *reinterpret_cast<const uint4 *>(arr);
+    };
+    auto load_b = [&](unsigned stage, unsigned k0) {
+        if constexpr (M_TILE == 32) {
+            const unsigned b_row = tid >> 3;
+            const unsigned b_seg = tid & 7u;
+            const uint4 bv = (b_row < td.count)
+                ? load_x16_u4(sm_x_rows[b_row], k0 + b_seg * 8u)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][(b_seg ^ (b_row & 7u)) * 4u]) = bv;
+        } else {
+            const unsigned b_row = tid >> 2;
+            const unsigned b_seg = tid & 3u;
+            uint4 bv0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 bv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (b_row < td.count) {
+                const size_t x_row_idx = sm_x_rows[b_row];
+                const unsigned col0 = k0 + b_seg * 16u;
+                bv0 = load_x16_u4(x_row_idx, col0);
+                bv1 = load_x16_u4(x_row_idx, col0 + 8u);
+            }
+            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u) ^ (b_row & 7u)) * 4u]) = bv0;
+            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u + 1u) ^ (b_row & 7u)) * 4u]) = bv1;
+        }
     };
 
     unsigned cur = 0u;
@@ -826,122 +829,182 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_f16_mma_kernel(
         row_words = reinterpret_cast<const uint32_t *>(w.payload + rate.byte_offset);
     }
 
-    auto dec_a = [&](unsigned s, FineRowWords fr, unsigned idx) -> uint32_t {
-        if constexpr (FB >= 1 && FB <= 3) {
-            return decode_mma_a_pair_h2_lut<FB>(lut_sm, fs_h2, s, fr, fb, idx, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
-        } else {
-            return decode_mma_a_pair_h2_fast<FB>(lut_sm, s, fr, fb, idx, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
-        }
-    };
-
     const unsigned tiles = w.pc / 16u;
     const unsigned active_chunks = (td.count + 7u) >> 3;
+    const unsigned b_sw = gid << 2;
     float c[N_CHUNKS][4];
     #pragma unroll
     for (int ch = 0; ch < N_CHUNKS; ++ch) {
         c[ch][0] = 0.0f; c[ch][1] = 0.0f; c[ch][2] = 0.0f; c[ch][3] = 0.0f;
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-    if (!x_is_sorted) {
+    auto run_k_loop = [&](auto f16_acc_tag) {
+        constexpr bool F16Acc = decltype(f16_acc_tag)::value;
         uint32_t h0[N_CHUNKS], h1[N_CHUNKS];
-        #pragma unroll
-        for (int ch = 0; ch < N_CHUNKS; ++ch) { h0[ch] = 0u; h1[ch] = 0u; }
-        for (unsigned k0 = 0u; k0 < w.pc; k0 += 32u) {
+        if constexpr (F16Acc) {
+            #pragma unroll
+            for (int ch = 0; ch < N_CHUNKS; ++ch) { h0[ch] = 0u; h1[ch] = 0u; }
+        }
+        for (unsigned k0 = 0u; k0 < w.pc; k0 += 64u) {
             const unsigned next = cur ^ 1u;
-            if (k0 + 32u < w.pc) load_b(next, k0 + 32u);
+            if (k0 + 64u < w.pc) load_b(next, k0 + 64u);
             if (active_n) {
                 const unsigned tc_beg = k0 >> 4;
-                const unsigned tc_end = min(tiles, tc_beg + 2u);
-                for (unsigned tc = tc_beg; tc < tc_end; ++tc) {
-                    const uint32_t *words = row_words + size_t(tc) * tw;
-                    uint32_t w_lane = load_coarse_word_warp_t<NC>(words, n_coarse, lane);
-                    FineRowWords fr0{}, fr1{};
-                    if constexpr (FB != 0) {
-                        if (fb) {
-                            FineWarpWords fw = load_fine_warp_t<FB>(words + n_coarse, fb, lane);
-                            fr0 = load_fine_row_warp_t<FB, true>(fw, fb, gid);
-                            fr1 = load_fine_row_warp_t<FB, true>(fw, fb, gid + 8u);
+                const unsigned tc_k_end = min(tiles, tc_beg + 4u);
+                auto run_mma_tile = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, unsigned tc_rel) {
+                    const unsigned b_c0 = ((tc_rel * 8u) ^ b_sw) + t;
+                    const unsigned b_c1 = ((tc_rel * 8u + 4u) ^ b_sw) + t;
+                    #pragma unroll
+                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                        if (unsigned(ch) >= active_chunks) break;
+                        const unsigned m_loc = unsigned(ch) * 8u + gid;
+                        const uint32_t b0 = sm_b[cur][m_loc][b_c0];
+                        const uint32_t b1 = sm_b[cur][m_loc][b_c1];
+                        if constexpr (F16Acc) {
+                            mma_m16n8k16_f16_f16(h0[ch], h1[ch], a0, a1, a2, a3, b0, b1);
+                        } else {
+                            mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3, b0, b1);
                         }
                     }
-                    unsigned s0 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + t);
-                    unsigned s1 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + t);
-                    unsigned s2 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + (t + 4u));
-                    unsigned s3 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + (t + 4u));
-                    uint32_t a0 = dec_a(s0, fr0, t);
-                    uint32_t a1 = dec_a(s1, fr1, t);
-                    uint32_t a2 = dec_a(s2, fr0, t + 4u);
-                    uint32_t a3 = dec_a(s3, fr1, t + 4u);
-                    const unsigned b_off = ((tc - tc_beg) << 3) + t;
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        if (unsigned(ch) >= active_chunks) break;
-                        unsigned m_loc = unsigned(ch) * 8u + gid;
-                        mma_m16n8k16_f16_f16(h0[ch], h1[ch], a0, a1, a2, a3,
-                                             sm_b[cur][m_loc][b_off], sm_b[cur][m_loc][b_off + 4u]);
+                };
+                for (unsigned tc2 = tc_beg; tc2 < tc_k_end; tc2 += 2u) {
+                    if constexpr (NC > 0 && FB >= 0) {
+                        constexpr unsigned N_C = unsigned(NC >> 1);
+                        constexpr unsigned TW = N_C + 8u * unsigned(FB);
+                        constexpr unsigned TW2 = TW * 2u;
+                        static_assert(TW2 <= 128u, "Tile pair exceeds register 4-load capacity");
+                        if (tc2 + 1u < tiles) {
+                            const uint32_t *words0 = row_words + size_t(tc2) * tw;
+                            const uint32_t v0 = (TW2 >= 32u || lane < TW2) ? words0[lane] : 0u;
+                            uint32_t v1 = 0u, v2 = 0u, v3 = 0u;
+                            if constexpr (TW2 > 32u) v1 = (TW2 >= 64u || (32u + lane) < TW2) ? words0[32u + lane] : 0u;
+                            if constexpr (TW2 > 64u) v2 = (TW2 >= 96u || (64u + lane) < TW2) ? words0[64u + lane] : 0u;
+                            if constexpr (TW2 > 96u) v3 = (TW2 >= 128u || (96u + lane) < TW2) ? words0[96u + lane] : 0u;
+                            auto fetch = [&](unsigned idx) -> uint32_t {
+                                if constexpr (TW2 <= 32u) {
+                                    return __shfl_sync(full, v0, idx & 31u);
+                                } else if constexpr (TW2 <= 64u) {
+                                    const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+                                    const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+                                    return (idx < 32u) ? r0 : r1;
+                                } else if constexpr (TW2 <= 96u) {
+                                    const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+                                    const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+                                    const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+                                    return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
+                                } else {
+                                    const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
+                                    const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+                                    const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+                                    const uint32_t r3 = __shfl_sync(full, v3, idx & 31u);
+                                    if (idx < 64u) return (idx < 32u) ? r0 : r1;
+                                    return (idx < 96u) ? r2 : r3;
+                                }
+                            };
+                            auto emit_tile = [&](uint32_t w_lane, unsigned f_base, unsigned tc_rel) {
+                                uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+                                {
+                                    FineRowWords fr0{};
+                                    if constexpr (FB != 0) {
+                                        unsigned f_off = f_base;
+                                        if constexpr ((FB & 4) != 0) {
+                                            fr0.lh_lo = fetch(f_off + gid);
+                                            fr0.lh_hi = fetch(f_off + 16u + gid);
+                                            f_off += 32u;
+                                        }
+                                        if constexpr ((FB & 2) != 0) {
+                                            fr0.two = fetch(f_off + gid);
+                                            f_off += 16u;
+                                        }
+                                        if constexpr ((FB & 1) != 0) {
+                                            const uint32_t ow0 = fetch(f_off + (gid >> 1));
+                                            fr0.one = (gid & 1u) ? (ow0 >> 16) : (ow0 & 0xffffu);
+                                        }
+                                    }
+                                    a0 = decode_mma_a_pair_h2_fast<FB>(lut_sm, extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + t), fr0, fb, t, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                                    a2 = decode_mma_a_pair_h2_fast<FB>(lut_sm, extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + (t + 4u)), fr0, fb, t + 4u, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                                }
+                                {
+                                    FineRowWords fr1{};
+                                    if constexpr (FB != 0) {
+                                        unsigned f_off = f_base;
+                                        if constexpr ((FB & 4) != 0) {
+                                            fr1.lh_lo = fetch(f_off + 8u + gid);
+                                            fr1.lh_hi = fetch(f_off + 24u + gid);
+                                            f_off += 32u;
+                                        }
+                                        if constexpr ((FB & 2) != 0) {
+                                            fr1.two = fetch(f_off + 8u + gid);
+                                            f_off += 16u;
+                                        }
+                                        if constexpr ((FB & 1) != 0) {
+                                            const uint32_t ow1 = fetch(f_off + ((gid + 8u) >> 1));
+                                            fr1.one = (gid & 1u) ? (ow1 >> 16) : (ow1 & 0xffffu);
+                                        }
+                                    }
+                                    a1 = decode_mma_a_pair_h2_fast<FB>(lut_sm, extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + t), fr1, fb, t, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                                    a3 = decode_mma_a_pair_h2_fast<FB>(lut_sm, extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + (t + 4u)), fr1, fb, t + 4u, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                                }
+                                run_mma_tile(a0, a1, a2, a3, tc_rel);
+                            };
+                            #pragma unroll 1
+                            for (unsigned sub = 0u; sub < 2u; ++sub) {
+                                const uint32_t w_lane_sub = (sub == 0u) ? v0 : fetch(min(TW + lane, TW2 - 1u));
+                                emit_tile(w_lane_sub, (sub == 0u) ? N_C : (TW + N_C), (tc2 - tc_beg) + sub);
+                            }
+                            continue;
+                        }
+                    }
+                    const unsigned tc_pair_end = min(tiles, tc2 + 2u);
+                    for (unsigned tc = tc2; tc < tc_pair_end; ++tc) {
+                        const uint32_t *words = row_words + size_t(tc) * tw;
+                        uint32_t w_lane = load_coarse_word_warp_t<NC>(words, n_coarse, lane);
+                        FineRowWords fr0{}, fr1{};
+                        if constexpr (FB != 0) {
+                            if (fb) {
+                                FineWarpWords fw = load_fine_warp_t<FB>(words + n_coarse, fb, lane);
+                                fr0 = load_fine_row_warp_t<FB, true>(fw, fb, gid);
+                                fr1 = load_fine_row_warp_t<FB, true>(fw, fb, gid + 8u);
+                            }
+                        }
+                        unsigned s0 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + t);
+                        unsigned s1 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + t);
+                        unsigned s2 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + (t + 4u));
+                        unsigned s3 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + (t + 4u));
+                        uint32_t a0 = decode_mma_a_pair_h2_fast<FB>(lut_sm, s0, fr0, fb, t,      w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                        uint32_t a1 = decode_mma_a_pair_h2_fast<FB>(lut_sm, s1, fr1, fb, t,      w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                        uint32_t a2 = decode_mma_a_pair_h2_fast<FB>(lut_sm, s2, fr0, fb, t + 4u, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                        uint32_t a3 = decode_mma_a_pair_h2_fast<FB>(lut_sm, s3, fr1, fb, t + 4u, w.lut_shift, w.lut_mask, delta_h2, bias_h2);
+                        run_mma_tile(a0, a1, a2, a3, tc - tc_beg);
                     }
                 }
-                if (((k0 & 224u) == 224u) || (k0 + 32u >= w.pc)) {
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        if (unsigned(ch) >= active_chunks) break;
-                        float2 p0 = __half22float2(as_half2(h0[ch]));
-                        float2 p1 = __half22float2(as_half2(h1[ch]));
-                        c[ch][0] += p0.x; c[ch][1] += p0.y;
-                        c[ch][2] += p1.x; c[ch][3] += p1.y;
-                        h0[ch] = 0u; h1[ch] = 0u;
+                if constexpr (F16Acc) {
+                    if (((k0 & 192u) == 192u) || (k0 + 64u >= w.pc)) {
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            if (unsigned(ch) >= active_chunks) break;
+                            float2 p0 = __half22float2(as_half2(h0[ch]));
+                            float2 p1 = __half22float2(as_half2(h1[ch]));
+                            c[ch][0] += p0.x; c[ch][1] += p0.y;
+                            c[ch][2] += p1.x; c[ch][3] += p1.y;
+                            h0[ch] = 0u; h1[ch] = 0u;
+                        }
                     }
                 }
             }
-            if (k0 + 32u < w.pc) {
+            if (k0 + 64u < w.pc) {
                 __syncthreads();
                 cur = next;
             }
         }
-    } else
+    };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (!x_is_sorted) run_k_loop(std::true_type{});
+    else run_k_loop(std::false_type{});
+#else
+    run_k_loop(std::false_type{});
 #endif
-    {
-        for (unsigned k0 = 0u; k0 < w.pc; k0 += 32u) {
-            const unsigned next = cur ^ 1u;
-            if (k0 + 32u < w.pc) load_b(next, k0 + 32u);
-            if (active_n) {
-                const unsigned tc_beg = k0 >> 4;
-                const unsigned tc_end = min(tiles, tc_beg + 2u);
-                for (unsigned tc = tc_beg; tc < tc_end; ++tc) {
-                    const uint32_t *words = row_words + size_t(tc) * tw;
-                    uint32_t w_lane = load_coarse_word_warp_t<NC>(words, n_coarse, lane);
-                    FineRowWords fr0{}, fr1{};
-                    if constexpr (FB != 0) {
-                        if (fb) {
-                            FineWarpWords fw = load_fine_warp_t<FB>(words + n_coarse, fb, lane);
-                            fr0 = load_fine_row_warp_t<FB, true>(fw, fb, gid);
-                            fr1 = load_fine_row_warp_t<FB, true>(fw, fb, gid + 8u);
-                        }
-                    }
-                    unsigned s0 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + t);
-                    unsigned s1 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + t);
-                    unsigned s2 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * gid + (t + 4u));
-                    unsigned s3 = extract_state_warp_t<NC>(w_lane, nc, n_coarse, 8u * (gid + 8u) + (t + 4u));
-                    uint32_t a0 = dec_a(s0, fr0, t);
-                    uint32_t a1 = dec_a(s1, fr1, t);
-                    uint32_t a2 = dec_a(s2, fr0, t + 4u);
-                    uint32_t a3 = dec_a(s3, fr1, t + 4u);
-                    const unsigned b_off = ((tc - tc_beg) << 3) + t;
-                    #pragma unroll
-                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
-                        if (unsigned(ch) >= active_chunks) break;
-                        unsigned m_loc = unsigned(ch) * 8u + gid;
-                        mma_m16n8k16_f16_f32(c[ch][0], c[ch][1], c[ch][2], c[ch][3], a0, a1, a2, a3,
-                                             sm_b[cur][m_loc][b_off], sm_b[cur][m_loc][b_off + 4u]);
-                    }
-                }
-            }
-            if (k0 + 32u < w.pc) {
-                __syncthreads();
-                cur = next;
-            }
-        }
-    }
     if (active_n) {
         const unsigned row0 = tr * 16u + gid;
         const unsigned row1 = row0 + 8u;
@@ -1751,7 +1814,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     const bool need_f16_mma = allow_f16_mma && !all_w8_fast;
     const bool need_simt = !(all_w8_fast || all_f16_fast);
     const bool large_slots = (tbl->max_slots > 1024u);
-    const uint32_t mma_tile_m = (uint64_t(n_pairs) <= uint64_t(tbl->max_slots) * 44u) ? 32u : 64u;
+    const uint32_t mma_tile_m = (uint64_t(n_pairs) <= uint64_t(tbl->max_slots) * 22u) ? 32u : 64u;
     const uint32_t min_tile_m = (all_w8_fast || all_f16_fast) ? mma_tile_m : 16u;
     const uint64_t max_tiles_u64 = std::min<uint64_t>(
         uint64_t(n_pairs),

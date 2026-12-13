@@ -507,6 +507,71 @@ typedef struct ftq_moe_gemm_desc {
     uint64_t y_token_stride_bytes;   /* 0 -> top_k * y_slot_stride */
 } ftq_moe_gemm_desc;                 /* 72 bytes, no padding */
 
+/* Optional fused post-GEMM epilogue (bias/residual add + dual/packed GLU). */
+#define FTQ_HAS_EPILOGUE             1u
+
+#define FTQ_GLU_NONE                 0u
+#define FTQ_GLU_SWIGLU               1u
+#define FTQ_GLU_GEGLU                2u
+#define FTQ_GLU_GEGLU_ERF            3u
+#define FTQ_GLU_SWIGLU_OAI           4u
+#define FTQ_GLU_SWIGLU_CLAMP         5u
+
+#define FTQ_EPILOGUE_DEFAULT         0u
+#define FTQ_EPILOGUE_PACKED_GATE_UP  (1u << 0) /* w holds packed [gate; up] rows = 2 * out_rows; w_gate must be NULL */
+#define FTQ_EPILOGUE_PACKED_SWAPPED  (1u << 1) /* packed [up; gate] instead of [gate; up]; requires PACKED_GATE_UP */
+
+#define FTQ_BIAS_NONE                0u
+#define FTQ_BIAS_BCAST               1u /* Dense/MoE [out_rows] broadcast across tokens (and top_k) */
+#define FTQ_BIAS_FULL                2u /* Dense [batch, out_rows] or MoE [n_tokens, top_k, out_rows] (exact bias == y allowed) */
+#define FTQ_BIAS_EXPERT              3u /* MoE only: [n_slots_or_experts, out_rows] indexed by raw d_ids[t, s] */
+
+/* Post-GEMM epilogue descriptor (64 bytes, offsets 0/4/8/12/16/20/24/28/32/40/48/56).
+ * Zero-initialize and set struct_size = sizeof(ftq_epilogue_desc) (or call ftq_epilogue_desc_init()).
+ * bias_dtype == 0 or FTQ_ACT_DTYPE_FP32 selects float32 bias inputs; unknown flags/tail bytes -> FTQ_E_UNSUPPORTED. */
+typedef struct ftq_epilogue_desc {
+    uint32_t struct_size;                  /* [64, 4096] -> else FTQ_E_ABI_MISMATCH; non-zero tail -> UNSUPPORTED */
+    uint32_t glu_op;                       /* FTQ_GLU_* */
+    uint32_t flags;                        /* FTQ_EPILOGUE_* */
+    uint32_t bias_kind;                    /* FTQ_BIAS_* for primary / up / residual add */
+    uint32_t gate_bias_kind;               /* FTQ_BIAS_* for gate branch when glu_op != FTQ_GLU_NONE; else FTQ_BIAS_NONE */
+    uint32_t bias_dtype;                   /* 0 or FTQ_ACT_DTYPE_FP32 */
+    float    glu_alpha;                    /* 0.0f -> default (1.702f for SWIGLU_OAI) */
+    float    glu_limit;                    /* 0.0f -> default (7.0f for SWIGLU_OAI and SWIGLU_CLAMP) */
+    uint64_t bias_row_stride_bytes;        /* 0 -> out_rows*4 (Dense FULL row stride; MoE FULL slot stride; MoE EXPERT expert stride) */
+    uint64_t bias_token_stride_bytes;      /* 0 -> top_k * bias_row_stride_bytes (MoE FULL only; 0 required for Dense/BCAST/EXPERT) */
+    uint64_t gate_bias_row_stride_bytes;   /* 0 -> out_rows*4 */
+    uint64_t gate_bias_token_stride_bytes; /* 0 -> top_k * gate_bias_row_stride_bytes (MoE FULL only) */
+} ftq_epilogue_desc;                       /* 64 bytes, no padding */
+
+static inline void ftq_epilogue_desc_init(ftq_epilogue_desc *desc) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_epilogue_desc);
+    desc->glu_op = FTQ_GLU_NONE;
+    desc->flags = FTQ_EPILOGUE_DEFAULT;
+    desc->bias_kind = FTQ_BIAS_NONE;
+    desc->gate_bias_kind = FTQ_BIAS_NONE;
+    desc->bias_dtype = FTQ_ACT_DTYPE_FP32;
+    desc->glu_alpha = 0.0f;
+    desc->glu_limit = 0.0f;
+    desc->bias_row_stride_bytes = 0u;
+    desc->bias_token_stride_bytes = 0u;
+    desc->gate_bias_row_stride_bytes = 0u;
+    desc->gate_bias_token_stride_bytes = 0u;
+}
+
+/* Pure-F32 batched dense GEMM with optional fused bias/residual and dual/packed GLU epilogue (CPU reference). */
+FTQ_API ftq_status ftq_gemm_f32_ex(
+    const ftq_tensor *w,
+    const ftq_tensor *w_gate,
+    uint32_t batch,
+    const float *x, ptrdiff_t x_row_stride_bytes,
+    const void *bias,
+    const void *gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    float *y, ptrdiff_t y_row_stride_bytes,
+    const ftq_exec *exec);
+
 /* Orthonormal 128-point Fast Walsh-Hadamard Transform in-place over n_blocks consecutive blocks.
  * If packed_signs != NULL, multiplies element i by (bit_i ? -1 : +1) BEFORE FWHT if pre_sign != 0,
  * or AFTER FWHT if pre_sign == 0 (for exact inverse R^T = diag(s) H_128). */

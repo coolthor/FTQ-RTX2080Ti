@@ -149,6 +149,16 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device(
     float *d_y,       ptrdiff_t y_row_stride_bytes,
     uint32_t gemm_flags, void *cuda_stream);
 
+/* Direct-F32 batched dense GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
+ * epilogue == NULL is equivalent to ftq_cuda_gemm_f32_device (requires w_gate == d_bias == d_gate_bias == NULL). */
+FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device_ex(
+    ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, const ftq_cuda_tensor *w_gate, uint32_t batch,
+    const float *d_x, ptrdiff_t x_row_stride_bytes,
+    const void *d_bias, const void *d_gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    float *d_y, ptrdiff_t y_row_stride_bytes,
+    uint32_t gemm_flags, void *cuda_stream);
+
 /* Quantize device activations [batch, cols] (FTQ_ACT_DTYPE_FP32 or FTQ_ACT_DTYPE_FP16) into tight
  * per-token int8_t codes d_qx[batch, out_cols] and FP32 row scales d_x_scales[batch].
  *   w_rot_ref:
@@ -242,6 +252,22 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device(
     const int32_t *d_ids,
     const int32_t *d_expert_to_slot,
     const float *d_x,
+    float *d_y,
+    void *cuda_stream);
+
+/* Routing-driven MoE GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
+ * Missing slots (resolved slot < 0) zero d_y (unless FTQ_MOE_SKIP_MISSING) without reading bias/gate_bias. */
+FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device_ex(
+    ftq_cuda_ctx *ctx,
+    const ftq_cuda_moe_table *tbl,
+    const ftq_cuda_moe_table *tbl_gate,
+    const ftq_moe_gemm_desc *desc,
+    const int32_t *d_ids,
+    const int32_t *d_expert_to_slot,
+    const float *d_x,
+    const void *d_bias,
+    const void *d_gate_bias,
+    const ftq_epilogue_desc *epilogue,
     float *d_y,
     void *cuda_stream);
 

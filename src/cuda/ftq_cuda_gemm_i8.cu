@@ -496,9 +496,202 @@ __global__ void __launch_bounds__(256) gemm_f32_simt_kernel(
     }
 }
 
+template<int N_CHUNKS>
+static __device__ __forceinline__ void write_w8a8_bn64_chunks(
+    const int32_t (&c)[N_CHUNKS][4], uint64_t m_base, uint32_t batch,
+    unsigned row0, unsigned row1, unsigned ny, float ws0, float ws1,
+    const float *x_scales, size_t x_scale_stride_elems,
+    const float *x_scale_post, size_t x_scale_post_stride_elems,
+    float *y, ptrdiff_t ld_y, unsigned t) {
+    #pragma unroll
+    for (int ch = 0; ch < N_CHUNKS; ++ch) {
+        const uint64_t m_even = m_base + uint64_t(ch) * 8u + 2u * t;
+        const uint64_t m_odd  = m_even + 1u;
+        if (m_even < uint64_t(batch)) {
+            float sx = x_scales ? x_scales[size_t(m_even) * x_scale_stride_elems] : 1.0f;
+            if (x_scale_post) sx *= x_scale_post[size_t(m_even) * x_scale_post_stride_elems];
+            if (row0 < ny) y[ptrdiff_t(m_even) * ld_y + row0] = float(c[ch][0]) * ws0 * sx;
+            if (row1 < ny) y[ptrdiff_t(m_even) * ld_y + row1] = float(c[ch][2]) * ws1 * sx;
+        }
+        if (m_odd < uint64_t(batch)) {
+            float sx = x_scales ? x_scales[size_t(m_odd) * x_scale_stride_elems] : 1.0f;
+            if (x_scale_post) sx *= x_scale_post[size_t(m_odd) * x_scale_post_stride_elems];
+            if (row0 < ny) y[ptrdiff_t(m_odd) * ld_y + row0] = float(c[ch][1]) * ws0 * sx;
+            if (row1 < ny) y[ptrdiff_t(m_odd) * ld_y + row1] = float(c[ch][3]) * ws1 * sx;
+        }
+    }
+}
+
+/* BN=64, BM=64, BK=64 (2x2 warps, 128 threads): high CTA residency for narrow/medium N prefill. */
+template<int NC_STATIC, int FB_STATIC>
+__global__ void __launch_bounds__(128, 6) gemm_w8a8_mma_bn64_bm64(
+    Weights w, unsigned pr, uint32_t batch, const int8_t *q_x, size_t qx_row_stride_bytes,
+    const float *x_scales, size_t x_scale_stride_elems,
+    const float *x_scale_post, size_t x_scale_post_stride_elems,
+    float *y, ptrdiff_t ld_y, unsigned ny) {
+    constexpr int N_CHUNKS = 4;
+    constexpr unsigned BM = 64u;
+    alignas(16) __shared__ uint16_t lut_signed[FTQ_LUT_MAX_ENTRIES * 4u];
+    __shared__ FineI8Storage<FB_STATIC> fi;
+    alignas(16) __shared__ uint32_t sm_a[2][2][2][8][32];
+    alignas(16) __shared__ uint32_t sm_b[2][64][16];
+
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned gid = lane >> 2, t = lane & 3u;
+    const unsigned w_n = warp & 1u, w_m = warp >> 1, w_k = w_m;
+    const unsigned tr0 = blockIdx.x * 4u + w_n * 2u;
+    const unsigned tr1 = tr0 + 1u;
+    const unsigned total_tr = pr >> 4u;
+    const bool active_n0 = (tr0 < total_tr);
+    const bool active_n1 = (tr1 < total_tr);
+    const size_t row_off0 = size_t(tr0) * w.tile_row_pitch_bytes;
+    const size_t row_off1 = size_t(tr1) * w.tile_row_pitch_bytes;
+    constexpr unsigned tile_bytes = unsigned((NC_STATIC / 2) + 8 * FB_STATIC) * 4u;
+    const unsigned fb = unsigned(FB_STATIC);
+    const float fine_delta = w.fixed.fine_delta;
+    const int half_step = fb ? __float2int_rn(fine_delta * 32.0f) : 0;
+    const int lf_m1 = fb ? int((1u << fb) - 1u) : 0;
+    const int fine_base = -lf_m1 * half_step;
+    const int fine_step = 2 * half_step;
+    init_fine_i8_lut(fi, fb, fine_base, fine_step);
+    load_lut_i8_signed_smem<128u>(lut_signed, w);
+
+    const unsigned tiles = w.pc / 16u;
+    const unsigned row0_0 = tr0 * 16u + gid, row1_0 = row0_0 + 8u;
+    const unsigned row0_1 = tr1 * 16u + gid, row1_1 = row0_1 + 8u;
+    const float ws0_0 = (active_n0 && row0_0 < ny) ? (w.scales[row0_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws1_0 = (active_n0 && row1_0 < ny) ? (w.scales[row1_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws0_1 = (active_n1 && row0_1 < ny) ? (w.scales[row0_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws1_1 = (active_n1 && row1_1 < ny) ? (w.scales[row1_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const unsigned b_row0 = tid >> 2, b_q4 = tid & 3u;
+    const unsigned b_sw = (gid & 6u) << 1;
+
+    auto load_stage = [&](unsigned stage, unsigned tc4, uint64_t m0) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const unsigned b_row = b_row0 + unsigned(p) * 32u;
+            const uint64_t m_tok = m0 + b_row;
+            uint4 bvec = make_uint4(0u, 0u, 0u, 0u);
+            if (m_tok < uint64_t(batch)) {
+                bvec = *reinterpret_cast<const uint4 *>(
+                    q_x + size_t(m_tok) * qx_row_stride_bytes + tc4 * 16u + b_q4 * 16u);
+            }
+            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][(b_q4 ^ ((b_row & 6u) >> 1)) * 4u]) = bvec;
+        }
+        auto load_a_pair = [&](unsigned sub_n, size_t row_off) {
+            const unsigned tc_pair = tc4 + w_k * 2u;
+            const uint32_t *words0 = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc_pair) * tile_bytes);
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            decode_w8_tile_pair_2x<NC_STATIC, FB_STATIC>(
+                words0, lut_signed, fi, fb, w.lut_shift, w.lut_mask, fine_base, fine_step, lane, gid, t, a0, a1, a2, a3);
+            sm_a[stage][w_n][sub_n][w_k * 4u + 0u][lane] = a0;
+            sm_a[stage][w_n][sub_n][w_k * 4u + 1u][lane] = a1;
+            sm_a[stage][w_n][sub_n][w_k * 4u + 2u][lane] = a2;
+            sm_a[stage][w_n][sub_n][w_k * 4u + 3u][lane] = a3;
+        };
+        if (active_n0) load_a_pair(0u, row_off0);
+        if (active_n1) load_a_pair(1u, row_off1);
+    };
+
+    for (uint64_t m0 = uint64_t(blockIdx.y) * BM; m0 < uint64_t(batch); m0 += uint64_t(gridDim.y) * BM) {
+        int32_t c0[N_CHUNKS][4], c1[N_CHUNKS][4];
+        #pragma unroll
+        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+            c0[ch][0] = 0; c0[ch][1] = 0; c0[ch][2] = 0; c0[ch][3] = 0;
+            c1[ch][0] = 0; c1[ch][1] = 0; c1[ch][2] = 0; c1[ch][3] = 0;
+        }
+        unsigned cur = 0u;
+        load_stage(0u, 0u, m0);
+        __syncthreads();
+
+        for (unsigned tc4 = 0u; tc4 < tiles; tc4 += 4u) {
+            const unsigned next = cur ^ 1u;
+            if (tc4 + 4u < tiles) load_stage(next, tc4 + 4u, m0);
+            if (active_n0 || active_n1) {
+                #pragma unroll
+                for (int k_sub = 0; k_sub < 2; ++k_sub) {
+                    const unsigned k_col = unsigned(k_sub) * 8u;
+                    const unsigned b_c0 = (k_col ^ b_sw) + t;
+                    const unsigned b_c1 = ((k_col + 4u) ^ b_sw) + t;
+                    uint32_t bv0[N_CHUNKS], bv1[N_CHUNKS];
+                    #pragma unroll
+                    for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                        const unsigned m_loc = w_m * 32u + unsigned(ch) * 8u + gid;
+                        bv0[ch] = sm_b[cur][m_loc][b_c0];
+                        bv1[ch] = sm_b[cur][m_loc][b_c1];
+                    }
+                    if (active_n0) {
+                        const uint32_t a0 = sm_a[cur][w_n][0][k_sub * 4 + 0][lane];
+                        const uint32_t a1 = sm_a[cur][w_n][0][k_sub * 4 + 1][lane];
+                        const uint32_t a2 = sm_a[cur][w_n][0][k_sub * 4 + 2][lane];
+                        const uint32_t a3 = sm_a[cur][w_n][0][k_sub * 4 + 3][lane];
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            mma_m16n8k32_s8_s32(c0[ch][0], c0[ch][1], c0[ch][2], c0[ch][3], a0, a1, a2, a3, bv0[ch], bv1[ch]);
+                        }
+                    }
+                    if (active_n1) {
+                        const uint32_t a0 = sm_a[cur][w_n][1][k_sub * 4 + 0][lane];
+                        const uint32_t a1 = sm_a[cur][w_n][1][k_sub * 4 + 1][lane];
+                        const uint32_t a2 = sm_a[cur][w_n][1][k_sub * 4 + 2][lane];
+                        const uint32_t a3 = sm_a[cur][w_n][1][k_sub * 4 + 3][lane];
+                        #pragma unroll
+                        for (int ch = 0; ch < N_CHUNKS; ++ch) {
+                            mma_m16n8k32_s8_s32(c1[ch][0], c1[ch][1], c1[ch][2], c1[ch][3], a0, a1, a2, a3, bv0[ch], bv1[ch]);
+                        }
+                    }
+                }
+            }
+            if (tc4 + 4u < tiles) {
+                __syncthreads();
+                cur = next;
+            }
+        }
+        if (active_n0) {
+            write_w8a8_bn64_chunks(c0, m0 + uint64_t(w_m) * 32u, batch, row0_0, row1_0, ny, ws0_0, ws1_0,
+                                   x_scales, x_scale_stride_elems, x_scale_post, x_scale_post_stride_elems, y, ld_y, t);
+        }
+        if (active_n1) {
+            write_w8a8_bn64_chunks(c1, m0 + uint64_t(w_m) * 32u, batch, row0_1, row1_1, ny, ws0_1, ws1_1,
+                                   x_scales, x_scale_stride_elems, x_scale_post, x_scale_post_stride_elems, y, ld_y, t);
+        }
+        if (m0 + uint64_t(gridDim.y) * BM < uint64_t(batch)) __syncthreads();
+    }
+}
+
 } // namespace
 
 namespace ftq_cuda_internal {
+
+bool try_launch_gemm_w8a8_bn64_bm64(
+    Weights v, unsigned pr, uint32_t batch,
+    const int8_t *q_x, size_t qx_row_stride_bytes,
+    const float *x_scales, size_t x_scale_stride_elems,
+    const float *x_scale_post, size_t x_scale_post_stride_elems,
+    float *y, ptrdiff_t ld_y, unsigned ny,
+    cudaStream_t stream, ftq_status *out_status) {
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(q_x) & 15u) == 0u) &&
+                           ((qx_row_stride_bytes & 15u) == 0u);
+    if (v.rates != nullptr || (v.pc % 64u) != 0u || !aligned16) return false;
+    if (batch == 0u || pr == 0u) {
+        if (out_status) *out_status = FTQ_OK;
+        return true;
+    }
+    const uint64_t gy = std::min<uint64_t>(65535u, (uint64_t(batch) + 63u) / 64u);
+    const dim3 g((pr + 63u) / 64u, unsigned(gy));
+    #define BN64_BM64_W8_CASE(NC_V, FB_V) \
+        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
+            gemm_w8a8_mma_bn64_bm64<NC_V, FB_V><<<g, 128u, 0, stream>>>( \
+                v, pr, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems, \
+                x_scale_post, x_scale_post_stride_elems, y, ld_y, ny); \
+            if (out_status) *out_status = status(cudaGetLastError()); \
+            return true
+    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
+        FTQ_RATE20_CASES(BN64_BM64_W8_CASE);
+        default: return false;
+    }
+    #undef BN64_BM64_W8_CASE
+}
 
 ftq_status launch_gemm_f32_simt_strided(
     Weights v, unsigned pr, uint32_t batch,

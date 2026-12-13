@@ -1126,3 +1126,247 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *t, uint32_t batch,
 }
 
 } // extern "C"
+
+namespace {
+
+static inline ftq_status validate_dense_bias_cpu(
+    uint32_t kind, const void *ptr, uint64_t row_stride, uint64_t tok_stride,
+    uint32_t out_rows, uint64_t *out_eff_stride) {
+    *out_eff_stride = 0ull;
+    if (kind == FTQ_BIAS_NONE) {
+        if (ptr != nullptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if (ptr == nullptr || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+    if (kind == FTQ_BIAS_BCAST) {
+        if (row_stride != 0ull) return FTQ_E_INVALID_ARG;
+        return FTQ_OK;
+    }
+    if ((row_stride & 3ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+    uint64_t min_b = (uint64_t)out_rows * sizeof(float);
+    uint64_t eff = (row_stride == 0ull) ? min_b : row_stride;
+    if (eff < min_b) return FTQ_E_INVALID_ARG;
+    if (eff > (uint64_t)PTRDIFF_MAX) return FTQ_E_BAD_SHAPE;
+    *out_eff_stride = eff;
+    return FTQ_OK;
+}
+
+static inline ftq_status dense_bias_span_cpu(
+    uint32_t kind, uint64_t eff_stride, uint32_t out_rows, uint32_t batch, uint64_t *out_span) {
+    *out_span = 0ull;
+    if (kind == FTQ_BIAS_NONE) return FTQ_OK;
+    uint64_t min_b = (uint64_t)out_rows * sizeof(float);
+    if (kind == FTQ_BIAS_BCAST) {
+        *out_span = min_b;
+        return FTQ_OK;
+    }
+    if (batch > 1u && (uint64_t)(batch - 1u) > (UINT64_MAX - min_b) / eff_stride) return FTQ_E_BAD_SHAPE;
+    uint64_t span = (batch > 1u ? (uint64_t)(batch - 1u) * eff_stride : 0ull) + min_b;
+    if (span > (uint64_t)PTRDIFF_MAX) return FTQ_E_BAD_SHAPE;
+    *out_span = span;
+    return FTQ_OK;
+}
+
+static inline float load_dense_bias_elem(
+    const void *bias_ptr, uint32_t kind, uint64_t eff_stride, uint32_t b, uint32_t r) {
+    if (kind == FTQ_BIAS_NONE) return 0.0f;
+    const uint8_t *base = static_cast<const uint8_t *>(bias_ptr);
+    if (kind == FTQ_BIAS_BCAST) {
+        return reinterpret_cast<const float *>(base)[r];
+    }
+    const float *row = reinterpret_cast<const float *>(base + (size_t)b * (size_t)eff_stride);
+    return row[r];
+}
+
+static inline float apply_glu_f32_cpu(uint32_t glu_op, float g, float u, float alpha, float limit) {
+    switch (glu_op) {
+        case FTQ_GLU_SWIGLU:
+            return (g / (1.0f + std::exp(-g))) * u;
+        case FTQ_GLU_GEGLU:
+            return 0.5f * g * (1.0f + std::tanh(0.79788456080286535587989211986876f * g * (1.0f + 0.044715f * g * g))) * u;
+        case FTQ_GLU_GEGLU_ERF:
+            return 0.5f * g * (1.0f + std::erf(g * 0.70710678118654752440f)) * u;
+        case FTQ_GLU_SWIGLU_OAI: {
+            float a = (alpha != 0.0f) ? alpha : 1.702f;
+            float lim = (limit != 0.0f) ? limit : 7.0f;
+            g = std::fmin(g, lim);
+            u = std::fmax(std::fmin(u, lim), -lim);
+            return (g / (1.0f + std::exp(-g * a))) * (1.0f + u);
+        }
+        case FTQ_GLU_SWIGLU_CLAMP: {
+            float lim = (limit != 0.0f) ? limit : 7.0f;
+            g = std::fmin(g, lim);
+            u = std::fmax(std::fmin(u, lim), -lim);
+            return (g / (1.0f + std::exp(-g))) * u;
+        }
+        default:
+            return u;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+FTQ_API ftq_status ftq_gemm_f32_ex(
+    const ftq_tensor *w, const ftq_tensor *w_gate, uint32_t batch,
+    const float *x, ptrdiff_t x_row_stride_bytes,
+    const void *bias, const void *gate_bias,
+    const ftq_epilogue_desc *epilogue,
+    float *y, ptrdiff_t y_row_stride_bytes,
+    const ftq_exec *exec) {
+    if (epilogue == nullptr) {
+        if (w_gate != nullptr || bias != nullptr || gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        return ftq_gemm_f32(w, batch, x, x_row_stride_bytes, y, y_row_stride_bytes, exec);
+    }
+
+    ftq_status st = ftq_tensor_validate(w);
+    if (st != FTQ_OK) return st;
+    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_E_INVALID_ARG;
+
+    static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
+    if (epilogue->struct_size < 64u || epilogue->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    const uint8_t *raw_ep = reinterpret_cast<const uint8_t *>(epilogue);
+    for (uint32_t i = 64u; i < epilogue->struct_size; ++i) {
+        if (raw_ep[i] != 0u) return FTQ_E_UNSUPPORTED;
+    }
+    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+    if ((epilogue->flags & ~known_flags) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    if (epilogue->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (epilogue->bias_dtype != 0u && epilogue->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
+    if (epilogue->bias_kind > FTQ_BIAS_EXPERT || epilogue->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
+    if (epilogue->bias_kind == FTQ_BIAS_EXPERT || epilogue->gate_bias_kind == FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
+
+    const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+    const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    uint32_t out_rows = w->fmt.rows;
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || gate_bias != nullptr) {
+            return FTQ_E_INVALID_ARG;
+        }
+    } else if (is_packed) {
+        if (w_gate != nullptr) return FTQ_E_INVALID_ARG;
+        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_E_BAD_SHAPE;
+        out_rows = w->fmt.rows / 2u;
+    } else {
+        if (w_gate == nullptr) return FTQ_E_INVALID_ARG;
+        st = ftq_tensor_validate(w_gate);
+        if (st != FTQ_OK) return st;
+        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_E_BAD_SHAPE;
+    }
+
+    uint64_t eff_bias_stride = 0ull, eff_gbias_stride = 0ull;
+    st = validate_dense_bias_cpu(epilogue->bias_kind, bias, epilogue->bias_row_stride_bytes,
+                                 epilogue->bias_token_stride_bytes, out_rows, &eff_bias_stride);
+    if (st != FTQ_OK) return st;
+    st = validate_dense_bias_cpu(epilogue->gate_bias_kind, gate_bias, epilogue->gate_bias_row_stride_bytes,
+                                 epilogue->gate_bias_token_stride_bytes, out_rows, &eff_gbias_stride);
+    if (st != FTQ_OK) return st;
+
+    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+    if (batch == 0u) return FTQ_OK;
+    if (!x || !y) return FTQ_E_INVALID_ARG;
+    st = ftq_internal::validate_row_stride_bytes(x_row_stride_bytes, sizeof(float), w->fmt.cols, batch);
+    if (st != FTQ_OK) return st;
+    st = ftq_internal::validate_row_stride_bytes(y_row_stride_bytes, sizeof(float), out_rows, batch);
+    if (st != FTQ_OK) return st;
+
+    const uint64_t span_x_b = (uint64_t)(batch - 1u) * (uint64_t)x_row_stride_bytes + (uint64_t)w->fmt.cols * sizeof(float);
+    const uint64_t span_y_b = (uint64_t)(batch - 1u) * (uint64_t)y_row_stride_bytes + (uint64_t)out_rows * sizeof(float);
+    uint64_t span_bias_b = 0ull, span_gbias_b = 0ull;
+    st = dense_bias_span_cpu(epilogue->bias_kind, eff_bias_stride, out_rows, batch, &span_bias_b);
+    if (st != FTQ_OK) return st;
+    st = dense_bias_span_cpu(epilogue->gate_bias_kind, eff_gbias_stride, out_rows, batch, &span_gbias_b);
+    if (st != FTQ_OK) return st;
+
+    if (bias != nullptr && ftq_internal::ranges_overlap(bias, span_bias_b, y, span_y_b)) {
+        const bool exact_inplace = (bias == static_cast<const void *>(y)) &&
+                                   (epilogue->bias_kind == FTQ_BIAS_FULL) &&
+                                   (epilogue->glu_op == FTQ_GLU_NONE) &&
+                                   (eff_bias_stride == (uint64_t)y_row_stride_bytes);
+        if (!exact_inplace) return FTQ_E_INVALID_ARG;
+    }
+    if (gate_bias != nullptr && ftq_internal::ranges_overlap(gate_bias, span_gbias_b, y, span_y_b)) {
+        return FTQ_E_INVALID_ARG;
+    }
+
+    const bool xy_overlap = ftq_internal::ranges_overlap(x, span_x_b, y, span_y_b);
+    if (epilogue->glu_op == FTQ_GLU_NONE) {
+        const bool inplace_bias = (epilogue->bias_kind == FTQ_BIAS_FULL && bias == static_cast<const void *>(y));
+        if (!xy_overlap && !inplace_bias) {
+            st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, y, y_row_stride_bytes, exec);
+            if (st != FTQ_OK) return st;
+            if (epilogue->bias_kind != FTQ_BIAS_NONE) {
+                for (uint32_t b = 0u; b < batch; ++b) {
+                    float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
+                    for (uint32_t r = 0u; r < out_rows; ++r) {
+                        yb[r] += load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+                    }
+                }
+            }
+            return FTQ_OK;
+        }
+        size_t tmp_elems = 0u, tmp_bytes = 0u;
+        if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)out_rows, &tmp_elems) ||
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+        float *tmp_y = static_cast<float *>(std::malloc(tmp_bytes));
+        if (!tmp_y) return FTQ_E_OUT_OF_MEMORY;
+        st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, tmp_y, (ptrdiff_t)((size_t)out_rows * sizeof(float)), exec);
+        if (st == FTQ_OK) {
+            for (uint32_t b = 0u; b < batch; ++b) {
+                const float *src_b = tmp_y + (size_t)b * out_rows;
+                float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
+                for (uint32_t r = 0u; r < out_rows; ++r) {
+                    yb[r] = src_b[r] + load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+                }
+            }
+        }
+        std::free(tmp_y);
+        return st;
+    }
+
+    size_t wu_elems = 0u, wu_bytes = 0u, wg_elems = 0u, wg_bytes = 0u, total_bytes = 0u;
+    if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)w->fmt.rows, &wu_elems) ||
+        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+    if (!is_packed) {
+        if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)out_rows, &wg_elems) ||
+            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) {
+            return FTQ_E_BAD_SHAPE;
+        }
+    }
+    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_E_BAD_SHAPE;
+    float *tmp_wu = static_cast<float *>(std::malloc(total_bytes));
+    if (!tmp_wu) return FTQ_E_OUT_OF_MEMORY;
+    float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
+
+    st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, tmp_wu, (ptrdiff_t)((size_t)w->fmt.rows * sizeof(float)), exec);
+    if (st == FTQ_OK && !is_packed) {
+        st = ftq_gemm_f32(w_gate, batch, x, x_row_stride_bytes, tmp_wg, (ptrdiff_t)((size_t)out_rows * sizeof(float)), exec);
+    }
+    if (st == FTQ_OK) {
+        const uint32_t g_off = is_packed ? (is_swapped ? out_rows : 0u) : 0u;
+        const uint32_t u_off = is_packed ? (is_swapped ? 0u : out_rows) : 0u;
+        for (uint32_t b = 0u; b < batch; ++b) {
+            const float *wu_b = tmp_wu + (size_t)b * w->fmt.rows;
+            const float *wg_b = is_packed ? wu_b : (tmp_wg + (size_t)b * out_rows);
+            float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
+            for (uint32_t r = 0u; r < out_rows; ++r) {
+                float g = wg_b[g_off + r] + load_dense_bias_elem(gate_bias, epilogue->gate_bias_kind, eff_gbias_stride, b, r);
+                float u = wu_b[u_off + r] + load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+                yb[r] = apply_glu_f32_cpu(epilogue->glu_op, g, u, epilogue->glu_alpha, epilogue->glu_limit);
+            }
+        }
+    }
+    std::free(tmp_wu);
+    return st;
+}
+
+} // extern "C"

@@ -191,6 +191,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_fwht.cu
     src/cuda/ftq_cuda_gemm.cu
     src/cuda/ftq_cuda_gemm_i8.cu
+    src/cuda/ftq_cuda_gemm_fused.cu
     src/cuda/ftq_cuda_decode.cu
     src/cuda/ftq_cuda_moe_table.cu
     src/cuda/ftq_cuda_moe_gemm.cu
