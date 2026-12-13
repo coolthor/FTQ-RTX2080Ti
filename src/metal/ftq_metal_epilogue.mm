@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 
+__attribute__((visibility("hidden")))
 @interface FTQEpilogueState : NSObject {
 @public
     std::mutex mu;
