@@ -236,7 +236,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 
         tbl->uniform_rate = uniform_rate;
         if (uniform_rate) {
-            const bool use_clut = (u_nc != 32u) && (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
+            const bool use_clut = (u_nc < 32u) && (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
             Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil;
             ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot, &mma_u, &tensor_u);
             if (sp_st != FTQ_OK) return sp_st;

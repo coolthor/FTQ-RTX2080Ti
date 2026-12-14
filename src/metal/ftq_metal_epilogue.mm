@@ -28,7 +28,7 @@ __attribute__((visibility("hidden")))
     bool mmaTgMemOk;
     id<MTLLibrary> lib;
     id<MTLLibrary> libTensor;
-    id<MTLComputePipelineState> applyDense, applyMoe;
+    id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs;
     NSMutableDictionary<NSNumber *, NSArray *> *pipes; /* rate key -> specialised fused pipelines */
 }
 @end
@@ -119,6 +119,49 @@ struct EpApplyArgs {
     uint64_t pad0;
 };
 static_assert(sizeof(EpApplyArgs) == 112, "EpApplyArgs layout");
+
+struct EpFwhtApplyArgs {
+    uint32_t glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint32_t bias_kind;
+    uint32_t gbias_kind;
+    uint32_t out_rows;
+    uint32_t n_rows;
+    uint32_t u_off;
+    uint32_t g_off;
+    uint32_t has_g;
+    uint32_t rot_u;
+    uint32_t rot_g;
+    uint32_t dual;
+    uint32_t skip_missing;
+    uint32_t pad0, pad1;
+    uint64_t ld_u;
+    uint64_t ld_g;
+    uint64_t ld_y;
+    uint64_t bias_row_s;
+    uint64_t bias_tok_s;
+    uint64_t gbias_row_s;
+    uint64_t gbias_tok_s;
+    uint64_t pad2;
+};
+static_assert(sizeof(EpFwhtApplyArgs) == 128, "EpFwhtApplyArgs layout");
+
+struct MoeSlotMirror {
+    uint64_t payload_off_words;
+    uint64_t scales_off_elems;
+    uint64_t row_rates_off_elems;
+    uint64_t lut_off_elems;
+    uint64_t lut_half2_off_elems;
+    uint64_t signs_in_off_bytes;
+    uint64_t signs_out_off_bytes;
+    uint32_t pr, pc, flags, lut_shift, lut_mask;
+    uint16_t nc, fine_bits;
+    uint8_t is_var, valid;
+    uint16_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(MoeSlotMirror) == 88, "MoeSlotMirror must match MetalMoeSlot");
 
 /* Mirrors MetalMoeArgs in ftq_metal_internal.hpp / kShaderCommon (consumed by the shared routing kernels). */
 struct MoeArgsMirror {
@@ -223,6 +266,32 @@ struct EpApplyArgs {
     ulong gbias_row_s;
     ulong gbias_tok_s;
     ulong pad0;
+};
+
+struct EpFwhtApplyArgs {
+    uint  glu_op;
+    float glu_alpha;
+    float glu_limit;
+    uint  bias_kind;
+    uint  gbias_kind;
+    uint  out_rows;
+    uint  n_rows;
+    uint  u_off;
+    uint  g_off;
+    uint  has_g;
+    uint  rot_u;
+    uint  rot_g;
+    uint  dual;
+    uint  skip_missing;
+    uint  pad0, pad1;
+    ulong ld_u;
+    ulong ld_g;
+    ulong ld_y;
+    ulong bias_row_s;
+    ulong bias_tok_s;
+    ulong gbias_row_s;
+    ulong gbias_tok_s;
+    ulong pad2;
 };
 
 // Rate / LUT parameters: function constants when the pipeline is specialised for one shared
@@ -1198,6 +1267,167 @@ kernel void ep_apply_moe(device const float *src_u [[buffer(0)]], device const f
     }
     y_dst[r] = val;
 }
+
+inline float4 ep_fwht_load_vec(device const float *src, device const uchar *signs, uint blk_off, uint signs_off,
+                               uint out_rows, uint lane, bool do_rot) {
+    uint index = blk_off + lane;
+    if (do_rot) {
+        float4 v(src[index], src[index + 32u], src[index + 64u], src[index + 96u]);
+        return fwht128_step_f32(v, lane) * load_fwht128_signs(signs, signs_off + blk_off, lane);
+    }
+    float4 v(0.0f);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint r = index + 32u * j;
+        if (r < out_rows) v[j] = src[r];
+    }
+    return v;
+}
+
+// Fused FWHT128_out + epilogue for dense layers (supports residual/bias add and dual or 128-aligned packed GLU).
+kernel void ep_fwht_post_apply_dense(device const float *y_rot_u [[buffer(0)]],
+                                     device const float *y_rot_g [[buffer(1)]],
+                                     device const uchar *signs_u [[buffer(2)]],
+                                     device const uchar *signs_g [[buffer(3)]],
+                                     device const float *bias    [[buffer(4)]],
+                                     device const float *gbias   [[buffer(5)]],
+                                     device float *y             [[buffer(6)]],
+                                     constant EpFwhtApplyArgs &aa [[buffer(7)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    uint m = group.y * 8u + sg;
+    if (m >= aa.n_rows) return;
+    uint blk_off = group.x * 128u;
+    uint index = blk_off + lane;
+    float4 u = ep_fwht_load_vec(y_rot_u + ulong(m) * aa.ld_u + aa.u_off, signs_u, blk_off, aa.u_off,
+                                aa.out_rows, lane, aa.rot_u != 0u);
+    float4 g(0.0f);
+    if (aa.has_g != 0u) {
+        g = ep_fwht_load_vec(y_rot_g + ulong(m) * aa.ld_g + aa.g_off, signs_g, blk_off, aa.g_off,
+                             aa.out_rows, lane, aa.rot_g != 0u);
+    }
+    device float *y_dst = y + ulong(m) * aa.ld_y;
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint r = index + 32u * j;
+        if (r < aa.out_rows) {
+            float uv = u[j] + ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
+            float val = uv;
+            if (aa.has_g != 0u) {
+                float gv = g[j] + ep_bias_dense(gbias, aa.gbias_kind, aa.gbias_row_s, m, r);
+                val = ep_glu(aa.glu_op, gv, uv, aa.glu_alpha, aa.glu_limit);
+            }
+            y_dst[r] = val;
+        }
+    }
+}
+
+inline void ep_fwht_post_apply_moe_impl(bool is_sorted,
+                                        device const float *y_rot_u, device const float *y_rot_g,
+                                        device const uchar *signs_a_base, device const uchar *signs_b_base,
+                                        device const MetalMoeSlot *slots_a, device const MetalMoeSlot *slots_b,
+                                        device const int *ids, device const int *e2s,
+                                        device const uint *sorted_pair, device const uint *totals,
+                                        device const float *bias, device const float *gbias,
+                                        device float *y, constant EpFwhtApplyArgs &aa, constant MetalMoeArgs &ma,
+                                        uint2 group, uint sg, uint lane) {
+    uint row_idx = group.y * 8u + sg;
+    uint p = 0u;
+    if (is_sorted) {
+        if (row_idx >= totals[1]) return;
+        p = sorted_pair[row_idx];
+    } else {
+        if (row_idx >= ma.n_pairs) return;
+        p = row_idx;
+    }
+    uint t = p / ma.top_k;
+    uint s = p % ma.top_k;
+    int raw_id = ep_load_raw_id(ids, ma, t, s);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a);
+    uint blk_off = group.x * 128u;
+    uint index = blk_off + lane;
+    device float *y_dst = ep_moe_y_row(y, ma, t, s);
+    if (slot < 0) {
+        if (!is_sorted && aa.skip_missing == 0u) {
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint r = index + 32u * j;
+                if (r < aa.out_rows) y_dst[r] = 0.0f;
+            }
+        }
+        return;
+    }
+    MetalMoeSlot sla = slots_a[slot];
+    float4 u = ep_fwht_load_vec(y_rot_u + ulong(row_idx) * aa.ld_u + aa.u_off,
+                                signs_a_base + sla.signs_out_off_bytes, blk_off, aa.u_off,
+                                aa.out_rows, lane, (sla.flags & 2u) != 0u);
+    float4 g(0.0f);
+    if (aa.has_g != 0u) {
+        MetalMoeSlot slb = (aa.dual != 0u) ? slots_b[slot] : sla;
+        device const uchar *sb_base = (aa.dual != 0u) ? signs_b_base : signs_a_base;
+        g = ep_fwht_load_vec(y_rot_g + ulong(row_idx) * aa.ld_g + aa.g_off,
+                             sb_base + slb.signs_out_off_bytes, blk_off, aa.g_off,
+                             aa.out_rows, lane, (slb.flags & 2u) != 0u);
+    }
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint r = index + 32u * j;
+        if (r < aa.out_rows) {
+            float uv = u[j] + ep_bias_moe(bias, aa.bias_kind, aa.bias_row_s, aa.bias_tok_s, t, s, raw_id, r);
+            float val = uv;
+            if (aa.has_g != 0u) {
+                float gv = g[j] + ep_bias_moe(gbias, aa.gbias_kind, aa.gbias_row_s, aa.gbias_tok_s, t, s, raw_id, r);
+                val = ep_glu(aa.glu_op, gv, uv, aa.glu_alpha, aa.glu_limit);
+            }
+            y_dst[r] = val;
+        }
+    }
+}
+
+kernel void ep_fwht_post_apply_moe_sorted(device const float *y_rot_u [[buffer(0)]],
+                                          device const float *y_rot_g [[buffer(1)]],
+                                          device const uchar *signs_a_base [[buffer(2)]],
+                                          device const uchar *signs_b_base [[buffer(3)]],
+                                          device const MetalMoeSlot *slots_a [[buffer(4)]],
+                                          device const MetalMoeSlot *slots_b [[buffer(5)]],
+                                          device const int *ids [[buffer(6)]],
+                                          device const int *e2s [[buffer(7)]],
+                                          device const uint *sorted_pair [[buffer(8)]],
+                                          device const uint *totals [[buffer(9)]],
+                                          device const float *bias [[buffer(10)]],
+                                          device const float *gbias [[buffer(11)]],
+                                          device float *y [[buffer(12)]],
+                                          constant EpFwhtApplyArgs &aa [[buffer(13)]],
+                                          constant MetalMoeArgs &ma [[buffer(14)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint sg [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    ep_fwht_post_apply_moe_impl(true, y_rot_u, y_rot_g, signs_a_base, signs_b_base, slots_a, slots_b,
+                                ids, e2s, sorted_pair, totals, bias, gbias, y, aa, ma, group, sg, lane);
+}
+
+kernel void ep_fwht_post_apply_moe_pairs(device const float *y_rot_u [[buffer(0)]],
+                                         device const float *y_rot_g [[buffer(1)]],
+                                         device const uchar *signs_a_base [[buffer(2)]],
+                                         device const uchar *signs_b_base [[buffer(3)]],
+                                         device const MetalMoeSlot *slots_a [[buffer(4)]],
+                                         device const MetalMoeSlot *slots_b [[buffer(5)]],
+                                         device const int *ids [[buffer(6)]],
+                                         device const int *e2s [[buffer(7)]],
+                                         device const uint *sorted_pair [[buffer(8)]],
+                                         device const uint *totals [[buffer(9)]],
+                                         device const float *bias [[buffer(10)]],
+                                         device const float *gbias [[buffer(11)]],
+                                         device float *y [[buffer(12)]],
+                                         constant EpFwhtApplyArgs &aa [[buffer(13)]],
+                                         constant MetalMoeArgs &ma [[buffer(14)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    ep_fwht_post_apply_moe_impl(false, y_rot_u, y_rot_g, signs_a_base, signs_b_base, slots_a, slots_b,
+                                ids, e2s, sorted_pair, totals, bias, gbias, y, aa, ma, group, sg, lane);
+}
 )FTQ";
 
 constexpr char ep_shader_tensor[] = R"FTQ(
@@ -1582,7 +1812,13 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     }
     st->applyDense = make_pipeline(dev, st->lib, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
     st->applyMoe = make_pipeline(dev, st->lib, @"ep_apply_moe", 256u);
-    if (!st->applyDense || !st->applyMoe) return nil;
+    st->applyFwhtDense = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
+    st->applyFwhtMoeSorted = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
+    st->applyFwhtMoePairs = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
+    if (!st->applyDense || !st->applyMoe || !st->applyFwhtDense ||
+        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs) {
+        return nil;
+    }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
     st->pipes = [NSMutableDictionary new];
 
@@ -1899,6 +2135,38 @@ bool same_in_rotation(const br::TensorView &a, const br::TensorView &b) {
                        (const uint8_t *)b.in_signs.contents + b.in_signs_offset, n) == 0;
 }
 
+/* True when two MoE tables apply the identical FWHT-128 input rotation per slot (or neither rotates input). */
+bool same_moe_in_rotation(const br::MoeTableView &a, const br::MoeTableView &b) {
+    if (a.has_rot_in != b.has_rot_in || a.pc_max != b.pc_max || a.max_slots != b.max_slots) return false;
+    if (!a.has_rot_in) return true;
+    if (a.blob == b.blob && a.slots == b.slots) return true;
+    if (!a.slots || !b.slots || !a.blob || !b.blob) return false;
+    if (a.slots.storageMode != MTLStorageModeShared || b.slots.storageMode != MTLStorageModeShared ||
+        a.blob.storageMode != MTLStorageModeShared || b.blob.storageMode != MTLStorageModeShared) {
+        return false;
+    }
+    const size_t slots_b = size_t(a.max_slots) * sizeof(MoeSlotMirror);
+    if (!span_ok(a.slots, 0u, slots_b) || !span_ok(b.slots, 0u, slots_b)) return false;
+    const auto *sa = reinterpret_cast<const MoeSlotMirror *>(a.slots.contents);
+    const auto *sb = reinterpret_cast<const MoeSlotMirror *>(b.slots.contents);
+    const auto *ba = reinterpret_cast<const uint8_t *>(a.blob.contents);
+    const auto *bb = reinterpret_cast<const uint8_t *>(b.blob.contents);
+    for (uint32_t i = 0u; i < a.max_slots; ++i) {
+        if (sa[i].valid != sb[i].valid) return false;
+        if (!sa[i].valid) continue;
+        if (((sa[i].flags ^ sb[i].flags) & 1u) != 0u || sa[i].pc != sb[i].pc) return false;
+        if ((sa[i].flags & 1u) != 0u) {
+            const size_t n = size_t(sa[i].pc) / 8u;
+            if (!span_ok(a.blob, sa[i].signs_in_off_bytes, n) ||
+                !span_ok(b.blob, sb[i].signs_in_off_bytes, n)) {
+                return false;
+            }
+            if (std::memcmp(ba + sa[i].signs_in_off_bytes, bb + sb[i].signs_in_off_bytes, n) != 0) return false;
+        }
+    }
+    return true;
+}
+
 /* True when both half2 LUTs are identical (same buffer, or equal shared-storage contents), so one
  * threadgroup copy serves both GLU branches (halves LUT threadgroup memory and raises occupancy). */
 bool same_lut_contents(Buffer a, size_t off_a, Buffer b, size_t off_b, size_t bytes) {
@@ -2207,6 +2475,77 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
             return FTQ_OK;
         }
 
+        /* Fused post-FWHT + epilogue path for rot_out dense ops (skips intermediate fwht128 crop + apply). */
+        if (rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
+            const uint32_t ld_ru = wa.out_signs ? wa.pr : wa.fmt.rows;
+            const uint32_t ld_rg = dual ? (wg.out_signs ? wg.pr : out_rows) : wa.pr;
+            size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(batch), size_t(ld_ru), &ue) ||
+                !ftq_internal::safe_mul_size(ue, sizeof(float), &ub) ||
+                !ftq_internal::safe_mul_size(size_t(batch), size_t(ld_rg), &ge) ||
+                !ftq_internal::safe_mul_size(ge, sizeof(float), &gb)) {
+                return FTQ_E_BAD_SHAPE;
+            }
+            Buffer y_rot_u = br::checkout_scratch(ctx, cmd, ub);
+            Buffer y_rot_g = dual ? br::checkout_scratch(ctx, cmd, gb) : y_rot_u;
+            if (!y_rot_u || !y_rot_g) return FTQ_E_OUT_OF_MEMORY;
+
+            br::DenseRawPrep shared_prep{};
+            const br::DenseRawPrep *prep_ptr = nullptr;
+            if (dual && use_mma && same_rot) {
+                ftq_status ps = br::prepare_dense_mma_input(ctx, w, cmd, batch, bx, off_x, x_row_stride_bytes,
+                                                            &shared_prep);
+                if (ps != FTQ_OK) return ps;
+                prep_ptr = &shared_prep;
+            }
+            ftq_status s2 = br::encode_dense_gemm_raw_f32(ctx, w, cmd, batch, bx, off_x, x_row_stride_bytes, y_rot_u, 0u,
+                                                          ptrdiff_t(size_t(ld_ru) * sizeof(float)), gemm_flags, prep_ptr);
+            if (s2 != FTQ_OK) return s2;
+            if (dual) {
+                s2 = br::encode_dense_gemm_raw_f32(ctx, w_gate, cmd, batch, bx, off_x, x_row_stride_bytes, y_rot_g,
+                                                   0u, ptrdiff_t(size_t(ld_rg) * sizeof(float)), gemm_flags, prep_ptr);
+                if (s2 != FTQ_OK) return s2;
+            }
+
+            EpFwhtApplyArgs fa{};
+            fa.glu_op = glu_op;
+            fa.glu_alpha = ea.glu_alpha;
+            fa.glu_limit = ea.glu_limit;
+            fa.bias_kind = rb.kind;
+            fa.gbias_kind = rgb.kind;
+            fa.out_rows = out_rows;
+            fa.n_rows = batch;
+            fa.u_off = (is_packed && !is_swapped) ? out_rows : 0u;
+            fa.g_off = (is_packed && is_swapped) ? out_rows : 0u;
+            fa.has_g = glu ? 1u : 0u;
+            fa.rot_u = wa.out_signs ? 1u : 0u;
+            fa.rot_g = dual ? (wg.out_signs ? 1u : 0u) : fa.rot_u;
+            fa.dual = dual ? 1u : 0u;
+            fa.ld_u = ld_ru;
+            fa.ld_g = ld_rg;
+            fa.ld_y = ld_y;
+            fa.bias_row_s = rb.row_b / sizeof(float);
+            fa.gbias_row_s = rgb.row_b / sizeof(float);
+
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            stage_barrier(e, conc, y_rot_u, (y_rot_g != y_rot_u) ? y_rot_g : nil);
+            [e setComputePipelineState:st->applyFwhtDense];
+            [e setBuffer:y_rot_u offset:0u atIndex:0];
+            [e setBuffer:y_rot_g offset:0u atIndex:1];
+            [e setBuffer:(wa.out_signs ? wa.out_signs : by) offset:(wa.out_signs ? wa.out_signs_offset : off_y) atIndex:2];
+            [e setBuffer:(wb.out_signs ? wb.out_signs : by) offset:(wb.out_signs ? wb.out_signs_offset : off_y) atIndex:3];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:4];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:5];
+            [e setBuffer:by offset:off_y atIndex:6];
+            [e setBytes:&fa length:sizeof(fa) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + 127u) / 128u, (batch + 7u) / 8u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
         /* General path: nested public GEMMs into scratch (rotation / aliasing handled there) + one apply kernel. */
         EpApplyArgs aa{};
         aa.glu_op = glu_op;
@@ -2460,14 +2799,18 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
         const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
 
         const bool overlap = (bx == by) && ftq_internal::byte_ranges_overlap(off_x, span_x_b, off_y, span_y_b);
-        const bool any_rot = ta.has_rot_in || ta.has_rot_out || (dual && (tg.has_rot_in || tg.has_rot_out));
+        const bool any_rot_in = ta.has_rot_in || (dual && tg.has_rot_in);
+        const bool any_rot_out = ta.has_rot_out || (dual && tg.has_rot_out);
+        const bool same_moe_rot = !dual || same_moe_in_rotation(ta, tg);
         const bool packed_ok = !is_packed || (out_rows % 16u) == 0u;
         const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
-        const bool fusable = !overlap && !any_rot && packed_ok && pc_ok;
         const bool use_grouped = ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (n_pairs > ta.max_slots || n_tokens >= 16u);
+        const bool gemv_fusable = !overlap && !any_rot_in && !any_rot_out && packed_ok && pc_ok;
+        /* Grouped MoE prefill prep (moe_prep_sorted_f16) handles input rotation directly. */
+        const bool grouped_fusable = !overlap && !any_rot_out && same_moe_rot && packed_ok && pc_ok;
         const SpecKey mkey = moe_spec_key(ta, dual ? &tg : nullptr);
         EpPipes pp{};
-        if (fusable && !get_pipes(st, dev, mkey, &pp)) return FTQ_E_BACKEND;
+        if ((use_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_E_BACKEND;
         const bool want_tensor = (pp.moeGroupedTensor != nil) && !force_simdgroup_mma();
         const bool grouped_avail = want_tensor || (pp.moeGroupedMma != nil);
 
@@ -2488,7 +2831,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
         ep.gbias_row_s = rgb.row_b / sizeof(float);
         ep.gbias_tok_s = rgb.tok_b / sizeof(float);
 
-        if (fusable && !use_grouped) {
+        if (gemv_fusable && !use_grouped) {
             /* Fused MoE decode: one pass over routed pairs, x read once for both branches. */
             bool owned = true, conc = false;
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
@@ -2515,7 +2858,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             return FTQ_OK;
         }
 
-        if (fusable && use_grouped && grouped_avail) {
+        if (grouped_fusable && use_grouped && grouped_avail) {
             /* Fused grouped MoE: one shared routing pass and x_sorted_f16 prep for both branches. */
             const bool fused_route = (ta.max_slots <= 256u && n_pairs <= 65536u);
             Pipeline p_route = fused_route ? br::ctx_pipeline(ctx, br::CtxPipe::moe_route_map_tiles) : nil;
@@ -2654,6 +2997,103 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             const uint32_t rows_per_tg = glu ? 32u : 64u;
             [e dispatchThreadgroups:MTLSizeMake((out_rows + rows_per_tg - 1u) / rows_per_tg, max_m_tiles, 1u)
               threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            if (owned) [e endEncoding];
+            return FTQ_OK;
+        }
+
+        /* Fused post-FWHT + epilogue for rot_out MoE ops (eliminates moeFwhtPost* + src_u/src_g + ep_apply_moe). */
+        if (any_rot_out && packed_ok && pc_ok && (!is_packed || (out_rows % 128u) == 0u)) {
+            size_t ue = 0u, ub = 0u, ge = 0u, gb = 0u;
+            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(ta.pr_max), &ue) ||
+                !ftq_internal::safe_mul_size(ue, sizeof(float), &ub) ||
+                !ftq_internal::safe_mul_size(size_t(n_pairs), size_t(dual ? tg.pr_max : ta.pr_max), &ge) ||
+                !ftq_internal::safe_mul_size(ge, sizeof(float), &gb)) {
+                return FTQ_E_BAD_SHAPE;
+            }
+            Buffer y_rot_u = br::checkout_scratch(ctx, cmd, ub);
+            Buffer y_rot_g = dual ? br::checkout_scratch(ctx, cmd, gb) : y_rot_u;
+            if (!y_rot_u || !y_rot_g) return FTQ_E_OUT_OF_MEMORY;
+
+            ftq_moe_gemm_desc sub_raw = *desc;
+            sub_raw.struct_size = sizeof(ftq_moe_gemm_desc);
+            sub_raw.flags = desc->flags | FTQ_MOE_SKIP_MISSING;
+            sub_raw.y_slot_stride_bytes = uint64_t(ta.pr_max) * sizeof(float);
+            sub_raw.y_token_stride_bytes = uint64_t(top_k) * sub_raw.y_slot_stride_bytes;
+
+            br::MoeRawPrep prep_a{}, prep_g{};
+            ftq_status s2 = br::encode_moe_gemm_raw_f32(ctx, tbl, cmd, &sub_raw, bids, off_ids, be2s,
+                                                        off_expert_to_slot, bx, off_x, y_rot_u, 0u, nullptr, &prep_a);
+            if (s2 != FTQ_OK) return s2;
+            if (dual) {
+                ftq_moe_gemm_desc sub_raw_g = sub_raw;
+                sub_raw_g.y_slot_stride_bytes = uint64_t(tg.pr_max) * sizeof(float);
+                sub_raw_g.y_token_stride_bytes = uint64_t(top_k) * sub_raw_g.y_slot_stride_bytes;
+                const br::MoeRawPrep *shared = (prep_a.grouped && same_moe_rot) ? &prep_a : nullptr;
+                s2 = br::encode_moe_gemm_raw_f32(ctx, tbl_gate, cmd, &sub_raw_g, bids, off_ids, be2s,
+                                                 off_expert_to_slot, bx, off_x, y_rot_g, 0u, shared, &prep_g);
+                if (s2 != FTQ_OK) return s2;
+            }
+
+            EpFwhtApplyArgs fa{};
+            fa.glu_op = glu_op;
+            fa.glu_alpha = ep.glu_alpha;
+            fa.glu_limit = ep.glu_limit;
+            fa.bias_kind = rb.kind;
+            fa.gbias_kind = rgb.kind;
+            fa.out_rows = out_rows;
+            fa.n_rows = n_pairs;
+            fa.u_off = (is_packed && !is_swapped) ? out_rows : 0u;
+            fa.g_off = (is_packed && is_swapped) ? out_rows : 0u;
+            fa.has_g = glu ? 1u : 0u;
+            fa.rot_u = ta.has_rot_out ? 1u : 0u;
+            fa.rot_g = dual ? (tg.has_rot_out ? 1u : 0u) : fa.rot_u;
+            fa.dual = dual ? 1u : 0u;
+            fa.skip_missing = skip_missing ? 1u : 0u;
+            fa.ld_u = ta.pr_max;
+            fa.ld_g = dual ? tg.pr_max : ta.pr_max;
+            fa.bias_row_s = ep.bias_row_s;
+            fa.bias_tok_s = ep.bias_tok_s;
+            fa.gbias_row_s = ep.gbias_row_s;
+            fa.gbias_tok_s = ep.gbias_tok_s;
+
+            bool owned = true, conc = false;
+            Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
+            if (!e) return FTQ_E_BACKEND;
+            if (prep_a.grouped && !skip_missing) {
+                Pipeline p_zero_missing = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_missing_f32);
+                if (!p_zero_missing) return FTQ_E_BACKEND;
+                MoeArgsMirror ma_zero = ma;
+                ma_zero.valid_rows = out_rows;
+                [e setComputePipelineState:p_zero_missing];
+                [e setBuffer:bids offset:off_ids atIndex:0];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
+                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:by offset:off_y atIndex:3];
+                [e setBytes:&ma_zero length:sizeof(ma_zero) atIndex:4];
+                [e setBuffer:prep_a.work offset:prep_a.off_totals atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(n_pairs, 256u), 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
+            stage_barrier(e, conc, y_rot_u, (y_rot_g != y_rot_u) ? y_rot_g : nil,
+                          (prep_a.grouped && !skip_missing) ? by : nil);
+            [e setComputePipelineState:(prep_a.grouped ? st->applyFwhtMoeSorted : st->applyFwhtMoePairs)];
+            [e setBuffer:y_rot_u offset:0u atIndex:0];
+            [e setBuffer:y_rot_g offset:0u atIndex:1];
+            [e setBuffer:ta.blob offset:0u atIndex:2];
+            [e setBuffer:(dual ? tg.blob : ta.blob) offset:0u atIndex:3];
+            [e setBuffer:ta.slots offset:0u atIndex:4];
+            [e setBuffer:(dual ? tg.slots : ta.slots) offset:0u atIndex:5];
+            [e setBuffer:bids offset:off_ids atIndex:6];
+            [e setBuffer:e2s_bind offset:e2s_off atIndex:7];
+            [e setBuffer:(prep_a.grouped ? prep_a.work : y_rot_u) offset:(prep_a.grouped ? prep_a.off_sorted : 0u) atIndex:8];
+            [e setBuffer:(prep_a.grouped ? prep_a.work : y_rot_u) offset:(prep_a.grouped ? prep_a.off_totals : 0u) atIndex:9];
+            [e setBuffer:(bb ? bb : by) offset:(bb ? off_bias : off_y) atIndex:10];
+            [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
+            [e setBuffer:by offset:off_y atIndex:12];
+            [e setBytes:&fa length:sizeof(fa) atIndex:13];
+            [e setBytes:&ma length:sizeof(ma) atIndex:14];
+            [e dispatchThreadgroups:MTLSizeMake((out_rows + 127u) / 128u, (n_pairs + 7u) / 8u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             if (owned) [e endEncoding];
             return FTQ_OK;
         }

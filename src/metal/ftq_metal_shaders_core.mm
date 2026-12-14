@@ -195,6 +195,31 @@ inline void decode_tile_to_half_sm(device const uint *tile, uint r, uint half_ba
     w4[0] = uint4(outw[0], outw[1], outw[2], outw[3]);
     w4[1] = uint4(outw[4], outw[5], outw[6], outw[7]);
 }
+
+inline float4 fwht128_step_f32(float4 v, uint lane) {
+    float4 av = abs(v);
+    float bmax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+    bool extreme = (bmax > 1e34f);
+    if (extreme) v *= 0.00390625f;
+    for (ushort h = 1; h < 32; h <<= 1) {
+        float4 other = simd_shuffle_xor(v, h);
+        v = (lane & h) ? other - v : v + other;
+    }
+    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(v.xy + v.zw, v.xy - v.zw);
+    return v * (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
+}
+
+inline float4 load_fwht128_signs(device const uchar *signs, uint block_base, uint lane) {
+    float4 sign(1.0f);
+    uint index = block_base + lane;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
+    }
+    return sign;
+}
 )FTQ";
 
 const char kShaderCore[] = R"FTQ(
@@ -802,31 +827,6 @@ kernel void decode_f32_stored(device const uint *payload [[buffer(0)]], device c
             out[base_col + ulong(rr) * pc] = tg[rr][tid];
         }
     }
-}
-
-inline float4 fwht128_step_f32(float4 v, uint lane) {
-    float4 av = abs(v);
-    float bmax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
-    bool extreme = (bmax > 1e34f);
-    if (extreme) v *= 0.00390625f;
-    for (ushort h = 1; h < 32; h <<= 1) {
-        float4 other = simd_shuffle_xor(v, h);
-        v = (lane & h) ? other - v : v + other;
-    }
-    v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
-    v = float4(v.xy + v.zw, v.xy - v.zw);
-    return v * (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
-}
-
-inline float4 load_fwht128_signs(device const uchar *signs, uint block_base, uint lane) {
-    float4 sign(1.0f);
-    uint index = block_base + lane;
-    #pragma unroll
-    for (uint j = 0; j < 4u; ++j) {
-        uint i = index + 32u * j;
-        sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
-    }
-    return sign;
 }
 
 // Fused FWHT128_in + F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs; each chunk rotates NSG 128-col blocks into X_sm

@@ -1122,6 +1122,319 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             if (verify_case(mcases[6], io_rot, 0u) != 0) return 1;
         }
 
+        /* 15g. Rotated dense & MoE epilogue parity (fused ep_fwht_post_apply_* + relaxed MoE rot_in grouped prefill) */
+        {
+            /* Dense rotated tensors (K=EC=136). */
+            EpTensors rset;
+            const uint32_t DR[6] = {128u, 128u, 128u, 256u, 128u, 100u};
+            const uint32_t DF[6] = {FTQ_F_ROT_BOTH_128, FTQ_F_ROT_BOTH_128, 0u,
+                                    FTQ_F_ROT_BOTH_128, FTQ_F_ROT_BOTH_128, FTQ_F_ROT_OUT_128};
+            for (uint32_t i = 0; i < 6u; ++i) {
+                if (ep_make_dense(ctx, pool, DR[i], EC, DF[i], 200u + i, 32u, FTQ_LUT_DEFAULT, rset) != 0) return 1;
+            }
+            struct RotDenseCase {
+                const char *name;
+                uint32_t wi;
+                int gi;
+                uint32_t glu, ep_flags, bk, gbk;
+                int inplace;
+                float alpha, limit;
+            };
+            const RotDenseCase rd_cases[] = {
+                {"dense rot_out single inplace", 5u, -1, FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 1, 0.0f, 0.0f},
+                {"dense rot_both dual swiglu", 0u, 1, FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_FULL, FTQ_BIAS_BCAST, 0, 0.0f, 0.0f},
+                {"dense rot_both dual situ", 0u, 1, FTQ_GLU_SITU, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 0, 2.0f, 4.0f},
+                {"dense mixed rot_out dual", 0u, 2, FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+                {"dense rot_both packed128", 3u, -1, FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_BCAST,
+                 FTQ_BIAS_BCAST, 0, 0.0f, 0.0f},
+                {"dense rot_both packed128 swapped", 3u, -1, FTQ_GLU_SWIGLU,
+                 FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+                {"dense rot_both packed64 fallback", 4u, -1, FTQ_GLU_GEGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE,
+                 FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+            };
+            for (const RotDenseCase &rc : rd_cases) {
+                ftq_tensor wv = rset.host[rc.wi].view();
+                ftq_tensor gv = (rc.gi >= 0) ? rset.host[rc.gi].view() : ftq_tensor{};
+                const bool pk = (rc.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+                const uint32_t RR = pk ? (wv.fmt.rows / 2u) : wv.fmt.rows;
+                for (uint32_t M : {1u, 4u, 32u}) {
+                    for (uint32_t gf : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                        const uint32_t ldx = EC + 4u, ldy = RR + 5u;
+                        std::vector<float> hx((size_t)M * ldx, 0.0f), hb, hg;
+                        fill(hx, 301u + M + gf, 0.3f);
+                        if (rc.bk != FTQ_BIAS_NONE) {
+                            hb.assign(rc.bk == FTQ_BIAS_BCAST ? RR : (size_t)M * ldy, 0.0f);
+                            fill(hb, 19u, 0.2f);
+                        }
+                        if (rc.gbk != FTQ_BIAS_NONE) {
+                            hg.assign(rc.gbk == FTQ_BIAS_BCAST ? RR : (size_t)M * ldy, 0.0f);
+                            fill(hg, 29u, 0.2f);
+                        }
+                        ftq_epilogue_desc ep = ep_init(rc.glu, rc.ep_flags, rc.bk, rc.gbk);
+                        ep.glu_alpha = rc.alpha;
+                        ep.glu_limit = rc.limit;
+                        if (rc.bk == FTQ_BIAS_FULL) ep.bias_row_stride_bytes = (uint64_t)ldy * 4u;
+                        std::vector<float> yref((size_t)M * ldy, kSent);
+                        if (rc.inplace) {
+                            for (size_t i = 0; i < yref.size(); ++i) yref[i] = hb[i];
+                        }
+                        const void *rbias = (rc.bk == FTQ_BIAS_NONE) ? nullptr
+                                                                     : (rc.inplace ? (const void *)yref.data() : hb.data());
+                        MCHECK(ftq_gemm_f32_ex(&wv, rc.gi >= 0 ? &gv : nullptr, M, hx.data(), (ptrdiff_t)ldx * 4, rbias,
+                                               rc.gbk == FTQ_BIAS_NONE ? nullptr : hg.data(), &ep, yref.data(),
+                                               (ptrdiff_t)ldy * 4, nullptr) == FTQ_OK,
+                               "15g dense cpu ref");
+                        std::vector<float> uu((size_t)M * wv.fmt.rows), gg;
+                        MCHECK(ftq_gemm_f32(&wv, M, hx.data(), (ptrdiff_t)ldx * 4, uu.data(),
+                                            (ptrdiff_t)wv.fmt.rows * 4, nullptr) == FTQ_OK,
+                               "15g dense cpu up");
+                        if (rc.gi >= 0) {
+                            gg.resize((size_t)M * RR);
+                            MCHECK(ftq_gemm_f32(&gv, M, hx.data(), (ptrdiff_t)ldx * 4, gg.data(),
+                                                (ptrdiff_t)RR * 4, nullptr) == FTQ_OK,
+                                   "15g dense cpu gate");
+                        }
+                        id<MTLBuffer> bx = newbuf(hx.size() * 4u), by = newbuf(yref.size() * 4u);
+                        id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * 4u);
+                        id<MTLBuffer> bg = hg.empty() ? nil : newbuf(hg.size() * 4u);
+                        std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                        std::memcpy(by.contents, rc.inplace ? hb.data() : yref.data(), yref.size() * 4u);
+                        if (!rc.inplace) {
+                            float *yp0 = (float *)by.contents;
+                            std::fill(yp0, yp0 + yref.size(), kSent);
+                        }
+                        if (bb) std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+                        if (bg) std::memcpy(bg.contents, hg.data(), hg.size() * 4u);
+                        void *g_bb = rc.inplace ? (__bridge void *)by : (bb ? (__bridge void *)bb : nullptr);
+                        id<MTLCommandBuffer> cmd = [q commandBuffer];
+                        MCHECK(ftq_metal_encode_gemm_f32_ex(
+                                   ctx, rset.dev[rc.wi], rc.gi >= 0 ? rset.dev[rc.gi] : nullptr, (__bridge void *)cmd, M,
+                                   (__bridge void *)bx, 0u, (ptrdiff_t)ldx * 4, g_bb, 0u,
+                                   bg ? (__bridge void *)bg : nullptr, 0u, &ep, (__bridge void *)by, 0u,
+                                   (ptrdiff_t)ldy * 4, gf) == FTQ_OK,
+                               "15g dense gpu encode");
+                        [cmd commit];
+                        [cmd waitUntilCompleted];
+                        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15g dense cmd completed");
+                        const float tol = (gf && M > 8u) ? 3e-2f : 5e-4f;
+                        const bool sw = (rc.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+                        const float *gy = (const float *)by.contents;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t r = 0; r < RR; ++r) {
+                                float u = std::fabs(uu[(size_t)m * wv.fmt.rows + (pk && !sw ? RR : 0u) + r]);
+                                float g = (rc.glu == FTQ_GLU_NONE)
+                                              ? 0.0f
+                                              : std::fabs(pk ? uu[(size_t)m * wv.fmt.rows + (sw ? RR : 0u) + r]
+                                                             : gg[(size_t)m * RR + r]);
+                                float scale = 1.0f + u + g + u * g;
+                                float diff = std::fabs(gy[(size_t)m * ldy + r] - yref[(size_t)m * ldy + r]);
+                                if (!(std::isfinite(gy[(size_t)m * ldy + r]) && diff <= tol * scale)) {
+                                    std::fprintf(stderr, "15g dense %s M=%u gf=%u m=%u r=%u gpu=%.7g ref=%.7g\n",
+                                                 rc.name, M, gf, m, r, gy[(size_t)m * ldy + r],
+                                                 yref[(size_t)m * ldy + r]);
+                                    MCHECK(false, "15g dense parity");
+                                }
+                            }
+                            for (uint32_t r = RR; r < ldy; ++r) {
+                                MCHECK(gy[(size_t)m * ldy + r] == (rc.inplace ? hb[(size_t)m * ldy + r] : kSent),
+                                       "15g dense padding untouched");
+                            }
+                        }
+                    }
+                }
+            }
+            for (ftq_metal_tensor *t : rset.dev) ftq_metal_tensor_destroy(t);
+
+            /* MoE rotated cases: rot_in grouped prefill, packed128 rot_both fused, packed64 fallback, dual SITU, single inplace. */
+            const uint32_t RNS = 4u, RNL = 6u, RTOPK = 4u, RMC = 128u;
+            std::vector<ftq::OwnedTensor> m_rin_pk, m_rb_pk128, m_rb_pk64, m_rb_single, m_rb_du_u, m_rb_du_g;
+            auto make_rmoe = [&](std::vector<ftq::OwnedTensor> &dst, uint32_t rows, uint32_t fl, uint32_t seed) {
+                for (uint32_t s = 0; s < RNS; ++s) {
+                    std::vector<float> w((size_t)rows * RMC);
+                    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * std::sin((float)(i * 7 + s * 19 + seed));
+                    ftq_encode_opts eo{};
+                    ftq_encode_opts_init(&eo);
+                    eo.quality = FTQ_QUALITY_FAST;
+                    dst.push_back(ftq::encode_f32(w.data(), rows, RMC, 32u, fl, FTQ_QUALITY_FAST, &pool, &eo));
+                }
+            };
+            make_rmoe(m_rin_pk, 96u, FTQ_F_ROT_IN_128, 1u);
+            make_rmoe(m_rb_pk128, 256u, FTQ_F_ROT_BOTH_128, 13u);
+            make_rmoe(m_rb_pk64, 128u, FTQ_F_ROT_BOTH_128, 29u);
+            make_rmoe(m_rb_single, 100u, FTQ_F_ROT_BOTH_128, 41u);
+            make_rmoe(m_rb_du_u, 128u, FTQ_F_ROT_BOTH_128, 53u);
+            make_rmoe(m_rb_du_g, 128u, FTQ_F_ROT_BOTH_128, 67u);
+            ftq_metal_moe_table *mt_rin_pk = nullptr, *mt_rb_pk128 = nullptr, *mt_rb_pk64 = nullptr,
+                                *mt_rb_single = nullptr, *mt_rb_du_u = nullptr, *mt_rb_du_g = nullptr;
+            if (ep_make_moe_table(dev, ctx, m_rin_pk, 0u, keep, &mt_rin_pk) ||
+                ep_make_moe_table(dev, ctx, m_rb_pk128, 0u, keep, &mt_rb_pk128) ||
+                ep_make_moe_table(dev, ctx, m_rb_pk64, 0u, keep, &mt_rb_pk64) ||
+                ep_make_moe_table(dev, ctx, m_rb_single, 0u, keep, &mt_rb_single) ||
+                ep_make_moe_table(dev, ctx, m_rb_du_u, 0u, keep, &mt_rb_du_u) ||
+                ep_make_moe_table(dev, ctx, m_rb_du_g, 0u, keep, &mt_rb_du_g)) {
+                return 1;
+            }
+            int32_t he2s[RNL] = {1, 3, 0, 2, -1, 0};
+            id<MTLBuffer> be2s = newbuf(sizeof(he2s));
+            std::memcpy(be2s.contents, he2s, sizeof(he2s));
+
+            struct RotMoeCase {
+                const char *name;
+                ftq_metal_moe_table *ta, *tg;
+                std::vector<ftq::OwnedTensor> *ha, *hg;
+                uint32_t out_rows, glu, ep_flags, bk, gbk;
+                int inplace;
+                float alpha, limit;
+            };
+            const RotMoeCase rm_cases[] = {
+                {"moe rot_in packed48", mt_rin_pk, nullptr, &m_rin_pk, nullptr, 48u, FTQ_GLU_SWIGLU,
+                 FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+                {"moe rot_both packed128", mt_rb_pk128, nullptr, &m_rb_pk128, nullptr, 128u, FTQ_GLU_SWIGLU,
+                 FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_EXPERT, FTQ_BIAS_BCAST, 0, 0.0f, 0.0f},
+                {"moe rot_both packed128 swapped", mt_rb_pk128, nullptr, &m_rb_pk128, nullptr, 128u, FTQ_GLU_SWIGLU,
+                 FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+                {"moe rot_both packed64 fallback", mt_rb_pk64, nullptr, &m_rb_pk64, nullptr, 64u, FTQ_GLU_GEGLU,
+                 FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 0, 0.0f, 0.0f},
+                {"moe rot_both single inplace", mt_rb_single, nullptr, &m_rb_single, nullptr, 100u, FTQ_GLU_NONE, 0u,
+                 FTQ_BIAS_FULL, FTQ_BIAS_NONE, 1, 0.0f, 0.0f},
+                {"moe rot_both dual situ", mt_rb_du_u, mt_rb_du_g, &m_rb_du_u, &m_rb_du_g, 128u, FTQ_GLU_SITU, 0u,
+                 FTQ_BIAS_BCAST, FTQ_BIAS_FULL, 0, 2.0f, 4.0f},
+            };
+            for (const RotMoeCase &mc : rm_cases) {
+                const bool pk = (mc.ep_flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
+                const bool sw = (mc.ep_flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+                for (uint32_t T : {1u, 40u}) {
+                    for (uint32_t skip : {0u, (uint32_t)FTQ_MOE_SKIP_MISSING}) {
+                        for (uint32_t gf : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
+                            const uint32_t ld_xs = RMC + 2u, ld_xt = ld_xs;
+                            const uint32_t ld_ys = mc.out_rows + 5u, ld_yt = RTOPK * ld_ys + 2u;
+                            std::vector<int32_t> hids((size_t)T * RTOPK);
+                            for (uint32_t t = 0; t < T; ++t)
+                                for (uint32_t k = 0; k < RTOPK; ++k) {
+                                    int32_t id = (int32_t)((t * 3u + k * 5u + skip) % (RNL + 2u));
+                                    hids[(size_t)t * RTOPK + k] = (id >= (int32_t)RNL) ? -1 : id;
+                                }
+                            std::vector<float> hx((size_t)T * ld_xt, 0.0f), hb, hg, yinit((size_t)T * ld_yt, kSent);
+                            fill(hx, 401u + T, 0.3f);
+                            auto bsz = [&](uint32_t kind) -> size_t {
+                                if (kind == FTQ_BIAS_BCAST) return mc.out_rows;
+                                if (kind == FTQ_BIAS_EXPERT) return (size_t)RNL * ld_ys;
+                                if (kind == FTQ_BIAS_FULL) return (size_t)T * ld_yt;
+                                return 0u;
+                            };
+                            hb.assign(bsz(mc.bk), 0.0f);
+                            hg.assign(bsz(mc.gbk), 0.0f);
+                            fill(hb, 51u, 0.2f);
+                            fill(hg, 61u, 0.2f);
+                            if (mc.inplace) yinit = hb;
+                            id<MTLBuffer> bids = newbuf(hids.size() * 4u), bx = newbuf(hx.size() * 4u),
+                                          by = newbuf(yinit.size() * 4u);
+                            id<MTLBuffer> bb = hb.empty() ? nil : newbuf(hb.size() * 4u);
+                            id<MTLBuffer> bg = hg.empty() ? nil : newbuf(hg.size() * 4u);
+                            std::memcpy(bids.contents, hids.data(), hids.size() * 4u);
+                            std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                            std::memcpy(by.contents, yinit.data(), yinit.size() * 4u);
+                            if (bb) std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+                            if (bg) std::memcpy(bg.contents, hg.data(), hg.size() * 4u);
+
+                            ftq_moe_gemm_desc d{};
+                            d.struct_size = sizeof(d);
+                            d.flags = skip | gf;
+                            d.n_tokens = T;
+                            d.top_k = RTOPK;
+                            d.n_x_slots = 1u;
+                            d.n_logical_experts = RNL;
+                            d.x_slot_stride_bytes = (uint64_t)ld_xs * 4u;
+                            d.x_token_stride_bytes = (uint64_t)ld_xt * 4u;
+                            d.y_slot_stride_bytes = (uint64_t)ld_ys * 4u;
+                            d.y_token_stride_bytes = (uint64_t)ld_yt * 4u;
+                            ftq_epilogue_desc ep = ep_init(mc.glu, mc.ep_flags, mc.bk, mc.gbk);
+                            ep.glu_alpha = mc.alpha;
+                            ep.glu_limit = mc.limit;
+                            if (mc.bk == FTQ_BIAS_FULL || mc.bk == FTQ_BIAS_EXPERT)
+                                ep.bias_row_stride_bytes = (uint64_t)ld_ys * 4u;
+                            if (mc.bk == FTQ_BIAS_FULL) ep.bias_token_stride_bytes = (uint64_t)ld_yt * 4u;
+                            if (mc.gbk == FTQ_BIAS_FULL || mc.gbk == FTQ_BIAS_EXPERT)
+                                ep.gate_bias_row_stride_bytes = (uint64_t)ld_ys * 4u;
+                            if (mc.gbk == FTQ_BIAS_FULL) ep.gate_bias_token_stride_bytes = (uint64_t)ld_yt * 4u;
+
+                            void *gb = mc.inplace ? (__bridge void *)by : (bb ? (__bridge void *)bb : nullptr);
+                            id<MTLCommandBuffer> cmd = [q commandBuffer];
+                            MCHECK(ftq_metal_encode_moe_gemm_f32_ex(
+                                       ctx, mc.ta, mc.tg, (__bridge void *)cmd, &d, (__bridge void *)bids, 0u,
+                                       (__bridge void *)be2s, 0u, (__bridge void *)bx, 0u, gb, 0u,
+                                       bg ? (__bridge void *)bg : nullptr, 0u, &ep, (__bridge void *)by, 0u) == FTQ_OK,
+                                   "15g moe gpu encode");
+                            [cmd commit];
+                            [cmd waitUntilCompleted];
+                            MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15g moe cmd completed");
+
+                            const float *gy = (const float *)by.contents;
+                            const bool f16_grp = (gf && (T * RTOPK > RNS || T >= 16u));
+                            const float tol = f16_grp ? 3e-2f : 5e-4f;
+                            for (uint32_t t = 0; t < T; ++t) {
+                                for (uint32_t k = 0; k < RTOPK; ++k) {
+                                    int32_t raw = hids[(size_t)t * RTOPK + k];
+                                    int32_t slot = (raw >= 0 && (uint32_t)raw < RNL) ? he2s[raw] : -1;
+                                    const float *yp = gy + (size_t)t * ld_yt + (size_t)k * ld_ys;
+                                    const float *y0 = yinit.data() + (size_t)t * ld_yt + (size_t)k * ld_ys;
+                                    for (uint32_t r = mc.out_rows; r < ld_ys; ++r)
+                                        MCHECK(yp[r] == y0[r], "15g moe padding untouched");
+                                    if (slot < 0) {
+                                        for (uint32_t r = 0; r < mc.out_rows; ++r) {
+                                            if (skip) MCHECK(yp[r] == y0[r], "15g moe SKIP_MISSING preserves y");
+                                            else MCHECK(yp[r] == 0.0f, "15g moe missing pair zeroed");
+                                        }
+                                        continue;
+                                    }
+                                    auto brow = [&](uint32_t kind, const std::vector<float> &h) -> const float * {
+                                        if (kind == FTQ_BIAS_BCAST) return h.data();
+                                        if (kind == FTQ_BIAS_EXPERT) return h.data() + (size_t)raw * ld_ys;
+                                        if (kind == FTQ_BIAS_FULL) return h.data() + (size_t)t * ld_yt + (size_t)k * ld_ys;
+                                        return nullptr;
+                                    };
+                                    ftq_epilogue_desc cep = ep_init(mc.glu, mc.ep_flags,
+                                                                    mc.bk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST,
+                                                                    mc.gbk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST);
+                                    cep.glu_alpha = mc.alpha;
+                                    cep.glu_limit = mc.limit;
+                                    auto av = (*mc.ha)[slot].view();
+                                    ftq_tensor gv = mc.hg ? (*mc.hg)[slot].view() : ftq_tensor{};
+                                    std::vector<float> ref(mc.out_rows), uu(av.fmt.rows), gg(mc.out_rows, 0.0f);
+                                    const float *xp = hx.data() + (size_t)t * ld_xt;
+                                    MCHECK(ftq_gemm_f32_ex(&av, mc.hg ? &gv : nullptr, 1u, xp, (ptrdiff_t)RMC * 4,
+                                                           brow(mc.bk, hb), brow(mc.gbk, hg), &cep, ref.data(),
+                                                           (ptrdiff_t)mc.out_rows * 4, nullptr) == FTQ_OK,
+                                           "15g moe cpu ref");
+                                    MCHECK(ftq_gemv_f32(&av, xp, uu.data(), nullptr) == FTQ_OK, "15g moe cpu up");
+                                    if (mc.hg) MCHECK(ftq_gemv_f32(&gv, xp, gg.data(), nullptr) == FTQ_OK, "15g moe cpu gate");
+                                    for (uint32_t r = 0; r < mc.out_rows; ++r) {
+                                        float u = std::fabs(uu[(pk && !sw ? mc.out_rows : 0u) + r]);
+                                        float g = (mc.glu == FTQ_GLU_NONE)
+                                                      ? 0.0f
+                                                      : std::fabs(pk ? uu[(sw ? mc.out_rows : 0u) + r] : gg[r]);
+                                        float scale = 1.0f + u + g + u * g;
+                                        if (!(std::isfinite(yp[r]) && std::fabs(yp[r] - ref[r]) <= tol * scale)) {
+                                            std::fprintf(stderr, "15g moe %s T=%u skip=%u gf=%u t=%u k=%u r=%u gpu=%.7g ref=%.7g\n",
+                                                         mc.name, T, skip, gf, t, k, r, yp[r], ref[r]);
+                                            MCHECK(false, "15g moe parity");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ftq_metal_moe_table_destroy(mt_rin_pk);
+            ftq_metal_moe_table_destroy(mt_rb_pk128);
+            ftq_metal_moe_table_destroy(mt_rb_pk64);
+            ftq_metal_moe_table_destroy(mt_rb_single);
+            ftq_metal_moe_table_destroy(mt_rb_du_u);
+            ftq_metal_moe_table_destroy(mt_rb_du_g);
+            std::printf("[INFO] 15g. Rotated dense & MoE epilogue parity (fused FWHT+epilogue, packed128/64, relaxed rot_in) verified\n");
+        }
+
         ftq_metal_moe_table_destroy(t_up);
         ftq_metal_moe_table_destroy(t_gate);
         ftq_metal_moe_table_destroy(t_pk);

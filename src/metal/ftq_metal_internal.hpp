@@ -357,6 +357,34 @@ FTQ_METAL_BRIDGE_API id<MTLComputeCommandEncoder> acquire_encoder(const ftq_meta
                                                                  bool *out_owned, bool *out_concurrent);
 FTQ_METAL_BRIDGE_API const char *shader_source(ShaderPart part);
 
+struct DenseRawPrep {
+    id<MTLBuffer> x_f16 = nil;
+    id<MTLBuffer> x_scales = nil;
+};
+
+struct MoeRawPrep {
+    id<MTLBuffer> work = nil;
+    id<MTLBuffer> x_sorted_f16 = nil;
+    size_t off_totals = 0u, off_sorted = 0u, off_mtiles = 0u, off_xscales = 0u;
+    uint32_t max_m_tiles = 0u;
+    bool grouped = false;
+};
+
+FTQ_METAL_BRIDGE_API ftq_status prepare_dense_mma_input(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                                        id<MTLCommandBuffer> cmd, uint32_t batch, id<MTLBuffer> bx,
+                                                        size_t off_x, ptrdiff_t x_row_stride_bytes,
+                                                        DenseRawPrep *out_prep);
+FTQ_METAL_BRIDGE_API ftq_status encode_dense_gemm_raw_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                                          id<MTLCommandBuffer> cmd, uint32_t batch, id<MTLBuffer> bx,
+                                                          size_t off_x, ptrdiff_t x_row_stride_bytes,
+                                                          id<MTLBuffer> y_rot, size_t off_y_rot,
+                                                          ptrdiff_t y_row_stride_bytes, uint32_t gemm_flags,
+                                                          const DenseRawPrep *shared_prep);
+FTQ_METAL_BRIDGE_API ftq_status encode_moe_gemm_raw_f32(
+    ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, id<MTLCommandBuffer> cmd, const ftq_moe_gemm_desc *desc,
+    id<MTLBuffer> bids, size_t off_ids, id<MTLBuffer> be2s, size_t off_expert_to_slot, id<MTLBuffer> bx, size_t off_x,
+    id<MTLBuffer> y_rot, size_t off_y_rot, const MoeRawPrep *shared_prep, MoeRawPrep *out_prep);
+
 } // namespace ftq_metal_bridge
 
 #pragma GCC visibility pop
