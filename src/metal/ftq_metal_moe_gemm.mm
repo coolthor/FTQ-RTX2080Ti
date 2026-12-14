@@ -280,8 +280,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32(
                 [e setBuffer:by offset:off_y atIndex:3];
                 [e setBytes:&ma length:sizeof(ma) atIndex:4];
                 [e setBuffer:work offset:off_totals atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake((tbl->rows + 15u) / 16u, (n_pairs + 15u) / 16u, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                [e dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(n_pairs, 256u), 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 if (!need_y_buf) stage_barrier(e, enc_conc, by);
             }
 

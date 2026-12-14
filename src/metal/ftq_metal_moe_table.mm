@@ -8,13 +8,13 @@
 using namespace ftq_metal_internal;
 
 namespace {
-ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries,
+ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries, bool use_clut,
                           Pipeline *out_gemv, Pipeline *out_gemv_norot, Pipeline *out_mma, Pipeline *out_tensor) {
     std::lock_guard<std::mutex> guard(c->lock);
     uint32_t shift = lutEntries == 1024u ? 21u : 22u, mask = lutEntries - 1u;
     bool var = false;
     uint32_t tiles = 0u;
-    NSNumber *key = @((uint64_t(lutEntries) << 12) | (uint64_t(nc) << 4) | fb);
+    NSNumber *key = @((uint64_t(use_clut ? 1u : 0u) << 28) | (uint64_t(lutEntries) << 12) | (uint64_t(nc) << 4) | fb);
     NSArray *pipelines = c->moeCache[key];
     if (!pipelines) {
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
@@ -24,8 +24,10 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
-        Pipeline moe_gemv_uniform = pipeline(c, c->librarySafe, @"moe_gemv_f32_uniform", v);
-        Pipeline moe_gemv_uniform_norot = pipeline(c, c->librarySafe, @"moe_gemv_f32_uniform_norot", v);
+        Pipeline moe_gemv_uniform =
+            pipeline(c, c->librarySafe, use_clut ? @"moe_gemv_f32_uniform_clut" : @"moe_gemv_f32_uniform", v);
+        Pipeline moe_gemv_uniform_norot = pipeline(
+            c, c->librarySafe, use_clut ? @"moe_gemv_f32_uniform_norot_clut" : @"moe_gemv_f32_uniform_norot", v);
         Pipeline moe_mma_uniform  = pipeline(c, c->libraryFast, @"moe_grouped_f16_mma_uniform", v);
         Pipeline moe_tensor_uniform = (c->hasTensor && c->libraryTensor)
                                           ? pipeline(c, c->libraryTensor, @"moe_grouped_f16_tensor_uniform", v)
@@ -234,8 +236,9 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 
         tbl->uniform_rate = uniform_rate;
         if (uniform_rate) {
+            const bool use_clut = (u_nc != 32u) && (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
             Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil;
-            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, &gemv_u, &gemv_u_norot, &mma_u, &tensor_u);
+            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot, &mma_u, &tensor_u);
             if (sp_st != FTQ_OK) return sp_st;
             tbl->moe_gemv_uniform = gemv_u;
             tbl->moe_gemv_uniform_norot = gemv_u_norot;

@@ -541,13 +541,16 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
                               device const float *xa, device const float *xb,
                               device const float *bias, device const float *gbias,
                               device float *y, constant EpDenseArgs &ea,
-                              threadgroup uint4 *tab_a, threadgroup uint4 *tab_b,
-                              threadgroup float *part_a, threadgroup float *part_b,
+                              threadgroup uint4 *tgm,
                               uint2 group, uint sg, uint lane) {
     const bool glu = ea.mode != 0u;
     const bool own_b = glu && (ea.b_lut_same == 0u);
     const uint nthr = 32u * NSG;
     uint tid = 32u * sg + lane;
+    threadgroup uint4 *tab_a = tgm;
+    threadgroup uint4 *tab_b = tgm + 256u;
+    threadgroup float *part_a = CLUT ? (threadgroup float *)tgm : (threadgroup float *)(tgm + (own_b ? 512u : 256u));
+    threadgroup float *part_b = part_a + NSG * MB * 16u;
     if (!CLUT) {
         for (uint i = tid; i <= EP_LMASK(ea.a_lmask) / 4u; i += nthr) tab_a[i] = lut_a[i];
         if (own_b) {
@@ -679,11 +682,9 @@ kernel void NAME(device const uint *pay_a [[buffer(0)]], device const TileRowRat
                  threadgroup uint4 *tgm [[threadgroup(0)]],                                              \
                  uint2 group [[threadgroup_position_in_grid]],                                           \
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {  \
-    const bool own_b = ea.mode != 0u && ea.b_lut_same == 0u;                                             \
-    threadgroup float *part_a = (threadgroup float *)(tgm + (own_b ? 512u : 256u));                      \
     EP_M1_SWITCH(MB == 1u, EP_CLUT_KEY, EP_CASE_FACTORED, ep_dense_f32_impl, (MB, NSG),                 \
                  (pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb, bias, gbias, y, ea, tgm,    \
-                  tgm + 256u, part_a, part_a + NSG * MB * 16u, group, sg, lane));                         \
+                  group, sg, lane));                                                                      \
 }
 
 EP_DENSE_F32_KERNEL(ep_dense_f32_m1_s4, 1u, 4u)
@@ -891,7 +892,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     const bool own_b = glu && (ep.b_lut_same == 0u);
     threadgroup uint4 *tab_a = tgm;
     threadgroup uint4 *tab_b = tgm + 256u;
-    threadgroup float *part_a = (threadgroup float *)(tgm + (own_b ? 512u : 256u));
+    threadgroup float *part_a = CLUT ? (threadgroup float *)tgm : (threadgroup float *)(tgm + (own_b ? 512u : 256u));
     threadgroup float *part_b = part_a + nsg * 16u;
     MetalMoeSlot sa = slots_a[slot];
     MetalMoeSlot sb = glu ? slots_b[slot] : sa;
@@ -1716,9 +1717,10 @@ bool force_simdgroup_mma() {
 
 /* ---------- Host helpers ---------- */
 
-/* Dynamic threadgroup bytes of the F32 GEMV kernels: LUT copies (B only when its table differs) + K-split partials. */
-NSUInteger gemv_tg_bytes(bool glu, bool own_b, uint32_t nsg, uint32_t mb) {
-    return NSUInteger((own_b ? 8192u : 4096u) + (glu ? 2u : 1u) * nsg * mb * 16u * sizeof(float));
+/* Dynamic threadgroup bytes of the F32 GEMV kernels: LUT copies (omitted in CLUT mode) + K-split partials. */
+NSUInteger gemv_tg_bytes(bool glu, bool own_b, bool clut, uint32_t nsg, uint32_t mb) {
+    const uint32_t lut_bytes = clut ? 0u : (own_b ? 8192u : 4096u);
+    return NSUInteger(lut_bytes + (glu ? 2u : 1u) * nsg * mb * 16u * sizeof(float));
 }
 
 /* Split-K variant for the M=1 GEMV kernels (index into EpPipes::denseM1 / moeGemv; SG count = 4 << index).
@@ -2050,8 +2052,9 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
         const bool fusable = !xy_overlap && !rot_out && packed_ok && pc_ok;
         const bool use_mma = (batch > 8u) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u);
         const bool same_rot = !dual || same_in_rotation(wa, wg);
+        const SpecKey dkey = dense_spec_key(wa, dual ? &wg : nullptr);
         EpPipes pp{};
-        if (fusable && !get_pipes(st, dev, dense_spec_key(wa, dual ? &wg : nullptr), &pp)) return FTQ_E_BACKEND;
+        if (fusable && !get_pipes(st, dev, dkey, &pp)) return FTQ_E_BACKEND;
         const bool want_tensor = (pp.gemmTensor != nil) && !force_simdgroup_mma();
         const bool mma_avail = want_tensor || (pp.gemmMma != nil);
 
@@ -2196,7 +2199,8 @@ ftq_status ftq_metal_encode_gemm_f32_ex(
             [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
             [e setBuffer:by offset:off_y atIndex:12];
             [e setBytes:&ea length:sizeof(ea) atIndex:13];
-            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ea.b_lut_same == 0u, nsg, mb) atIndex:0];
+            const bool clut = (mb == 1u) && !dkey.generic && (dkey.nc != 32u);
+            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ea.b_lut_same == 0u, clut, nsg, mb) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(n_tr, (batch + mb - 1u) / mb, 1u)
               threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];
             if (owned) [e endEncoding];
@@ -2461,8 +2465,9 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
         const bool pc_ok = !dual || (tg.pc_max == ta.pc_max);
         const bool fusable = !overlap && !any_rot && packed_ok && pc_ok;
         const bool use_grouped = ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (n_pairs > ta.max_slots || n_tokens >= 16u);
+        const SpecKey mkey = moe_spec_key(ta, dual ? &tg : nullptr);
         EpPipes pp{};
-        if (fusable && !get_pipes(st, dev, moe_spec_key(ta, dual ? &tg : nullptr), &pp)) return FTQ_E_BACKEND;
+        if (fusable && !get_pipes(st, dev, mkey, &pp)) return FTQ_E_BACKEND;
         const bool want_tensor = (pp.moeGroupedTensor != nil) && !force_simdgroup_mma();
         const bool grouped_avail = want_tensor || (pp.moeGroupedMma != nil);
 
@@ -2502,7 +2507,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             [e setBuffer:by offset:off_y atIndex:15];
             [e setBytes:&ma length:sizeof(ma) atIndex:16];
             [e setBytes:&ep length:sizeof(ep) atIndex:17];
-            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ep.b_lut_same == 0u, nsg, 1u) atIndex:0];
+            const bool clut = !mkey.generic && (mkey.nc != 32u);
+            [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ep.b_lut_same == 0u, clut, nsg, 1u) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(n_tr, n_pairs, 1u)
               threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];
             if (owned) [e endEncoding];
@@ -2625,8 +2631,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
                 [e setBuffer:by offset:off_y atIndex:3];
                 [e setBytes:&mz length:sizeof(mz) atIndex:4];
                 [e setBuffer:work offset:off_totals atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake((out_rows + 15u) / 16u, (n_pairs + 15u) / 16u, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+                [e dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(n_pairs, 256u), 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 stage_barrier(e, conc, by);
             }
 
