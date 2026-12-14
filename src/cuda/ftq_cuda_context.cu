@@ -131,6 +131,131 @@ ftq_status free_scratch_async(ftq_cuda_ctx *ctx, void *ptr, cudaStream_t stream)
     return status(sync_err != cudaSuccess ? sync_err : free_err);
 }
 
+struct SplitKPool {
+    static constexpr size_t kMaxStreamSlots = 16u;
+    static constexpr size_t kSlotPartialsBytes = size_t(256u) * 8u * 32u * sizeof(float);
+    static constexpr size_t kSlotCounterBytes = size_t(256u) * sizeof(uint32_t);
+    static constexpr size_t kSlotStrideBytes = kSlotPartialsBytes + kSlotCounterBytes;
+    static_assert((kSlotPartialsBytes % 256u) == 0u, "SplitK partials slice must be 256-byte aligned");
+    static_assert((kSlotStrideBytes % 256u) == 0u, "SplitK slot stride must be 256-byte aligned");
+
+    int device = 0;
+    std::mutex mtx;
+    uint8_t *base = nullptr;
+    size_t slot_count = 0u;
+    size_t next_slot = 0u;
+    uint64_t slot_keys[kMaxStreamSlots] = {};
+
+    ~SplitKPool() {
+        if (base) {
+            DeviceGuard guard;
+            (void)guard.enter(device);
+            (void)cudaFree(base);
+            base = nullptr;
+        }
+    }
+};
+
+static void preallocate_splitk_pool(SplitKPool *pool, int device) {
+    pool->device = device;
+    const size_t total = SplitKPool::kMaxStreamSlots * SplitKPool::kSlotStrideBytes;
+    void *raw = nullptr;
+    if (cudaMalloc(&raw, total) != cudaSuccess || !raw) {
+        (void)cudaGetLastError();
+        return;
+    }
+    cudaStream_t init_st = nullptr;
+    if (cudaStreamCreateWithFlags(&init_st, cudaStreamNonBlocking) != cudaSuccess || !init_st) {
+        (void)cudaGetLastError();
+        (void)cudaFree(raw);
+        return;
+    }
+    const cudaError_t memset_err = cudaMemsetAsync(raw, 0, total, init_st);
+    const cudaError_t sync_err = (memset_err == cudaSuccess) ? cudaStreamSynchronize(init_st) : memset_err;
+    (void)cudaStreamDestroy(init_st);
+    if (sync_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(raw);
+        return;
+    }
+    pool->base = static_cast<uint8_t *>(raw);
+    pool->slot_count = SplitKPool::kMaxStreamSlots;
+}
+
+ftq_status try_acquire_splitk_slot(
+    ftq_cuda_ctx *ctx, unsigned tr_count, unsigned split_k, unsigned partials_per_tr_sk,
+    SplitKScratch *out, bool *out_acquired, cudaStream_t stream) {
+    if (!out || !out_acquired) return FTQ_E_INVALID_ARG;
+    *out = SplitKScratch{};
+    *out_acquired = false;
+    if (!ctx || !ctx->splitk_pool) return FTQ_E_UNSUPPORTED;
+    if (tr_count == 0u || split_k < 2u || partials_per_tr_sk == 0u) return FTQ_E_INVALID_ARG;
+    size_t p_elems = 0u, p_bytes = 0u, p_aligned = 0u, c_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(tr_count), size_t(split_k), &p_elems) ||
+        !ftq_internal::safe_mul_size(p_elems, size_t(partials_per_tr_sk), &p_elems) ||
+        !ftq_internal::safe_mul_size(p_elems, sizeof(float), &p_bytes) ||
+        !align256_size(p_bytes, &p_aligned) ||
+        !ftq_internal::safe_mul_size(size_t(tr_count), sizeof(uint32_t), &c_bytes)) {
+        return FTQ_E_BAD_SHAPE;
+    }
+
+    SplitKPool *pool = ctx->splitk_pool.get();
+    if (!pool->base || pool->slot_count == 0u ||
+        p_aligned > SplitKPool::kSlotPartialsBytes || c_bytes > SplitKPool::kSlotCounterBytes) {
+        return FTQ_OK;
+    }
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+    if (cap_err != cudaSuccess) {
+        return status(cap_err);
+    }
+    if (cap_status == cudaStreamCaptureStatusInvalidated) {
+        return status(cudaErrorStreamCaptureInvalidated);
+    }
+    if (cap_status == cudaStreamCaptureStatusActive) {
+        // Bypass persistent scratch during CUDA Graph capture so concurrent clones of the
+        // same instantiated graph never share partials/counters.
+        return FTQ_OK;
+    }
+
+    uint64_t stream_key = 0u;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    unsigned long long sid = 0ull;
+    if (cudaStreamGetId(stream, &sid) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return FTQ_OK;
+    }
+    stream_key = uint64_t(sid);
+#else
+    if (stream == nullptr || stream == cudaStreamPerThread) {
+        return FTQ_OK;
+    }
+    stream_key = uint64_t(reinterpret_cast<uintptr_t>(stream));
+#endif
+
+    std::lock_guard<std::mutex> lk(pool->mtx);
+    size_t slot_idx = pool->next_slot;
+    for (size_t i = 0u; i < pool->next_slot; ++i) {
+        if (pool->slot_keys[i] == stream_key) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == pool->next_slot) {
+        if (pool->next_slot >= pool->slot_count) {
+            return FTQ_OK;
+        }
+        pool->slot_keys[slot_idx] = stream_key;
+        pool->next_slot = slot_idx + 1u;
+    }
+    uint8_t *slot_ptr = pool->base + slot_idx * SplitKPool::kSlotStrideBytes;
+    out->partials = reinterpret_cast<float *>(slot_ptr);
+    out->counters = reinterpret_cast<uint32_t *>(slot_ptr + SplitKPool::kSlotPartialsBytes);
+    *out_acquired = true;
+    return FTQ_OK;
+}
+
 bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowRate *rates, unsigned nr,
                          const TileRowRate &fixed) {
     float max_lut = 0.0f;
@@ -244,6 +369,12 @@ ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
     FTQ_CUDA_RETURN_IF_ERROR(cudaGetDeviceProperties(&ctx->prop, device_id));
     ctx->device = device_id;
     ctx->sm_count = (ctx->prop.multiProcessorCount > 0) ? unsigned(ctx->prop.multiProcessorCount) : 1u;
+    try {
+        ctx->splitk_pool = std::make_shared<SplitKPool>();
+        preallocate_splitk_pool(ctx->splitk_pool.get(), device_id);
+    } catch (...) {
+        return FTQ_E_OUT_OF_MEMORY;
+    }
     int mempool_supported = 0;
     if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, device_id) == cudaSuccess &&
         mempool_supported) {
@@ -261,19 +392,6 @@ ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
             (void)cudaGetLastError();
         }
     }
-    const size_t splitk_partial_elems = size_t(ftq_cuda_ctx::splitk_ring_slots) * ftq_cuda_ctx::splitk_max_tr * ftq_cuda_ctx::splitk_max_k * 16u;
-    const size_t splitk_counter_elems = size_t(ftq_cuda_ctx::splitk_ring_slots) * ftq_cuda_ctx::splitk_max_tr;
-    if (ctx->splitk_partials.alloc(splitk_partial_elems) == FTQ_OK &&
-        ctx->splitk_counters.alloc(splitk_counter_elems) == FTQ_OK) {
-        if (cudaMemset(ctx->splitk_counters.p, 0, splitk_counter_elems * sizeof(uint32_t)) != cudaSuccess) {
-            (void)ctx->splitk_partials.release();
-            (void)ctx->splitk_counters.release();
-            (void)cudaGetLastError();
-        }
-    } else {
-        (void)ctx->splitk_partials.release();
-        (void)ctx->splitk_counters.release();
-    }
     *out_ctx = ctx.release();
     return FTQ_OK;
 }
@@ -281,12 +399,11 @@ void ftq_cuda_destroy(ftq_cuda_ctx *ctx) {
     if (!ctx) return;
     DeviceGuard guard;
     (void)guard.enter(ctx->device);
-    (void)ctx->splitk_partials.release();
-    (void)ctx->splitk_counters.release();
     if (ctx->scratch_pool) {
         (void)cudaMemPoolDestroy(ctx->scratch_pool);
         ctx->scratch_pool = nullptr;
     }
+    ctx->splitk_pool.reset();
     delete ctx;
 }
 const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx) {

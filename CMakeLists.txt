@@ -205,6 +205,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_decode.cu
     src/cuda/ftq_cuda_moe_table.cu
     src/cuda/ftq_cuda_moe_gemm.cu
+    src/cuda/ftq_cuda_moe_prefill_fast.cu
 )
 if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_context.cu")
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 
@@ -29,6 +30,9 @@
 #endif
 
 namespace ftq_cuda_internal {
+
+struct BuiltinLutCacheEntry;
+struct SplitKPool;
 
 constexpr unsigned threads = 128;
 constexpr unsigned full = 0xffffffffu;
@@ -1843,17 +1847,12 @@ static __device__ __forceinline__ int32_t resolve_moe_slot(
 
 
 struct ftq_cuda_ctx {
-    static constexpr unsigned splitk_ring_slots = 4u;
-    static constexpr unsigned splitk_max_tr = 256u;
-    static constexpr unsigned splitk_max_k = 8u;
     int device;
     unsigned sm_count;
     bool mempool_supported = false;
     cudaDeviceProp prop;
     cudaMemPool_t scratch_pool = nullptr;
-    ftq_cuda_internal::Buffer<float> splitk_partials;
-    ftq_cuda_internal::Buffer<uint32_t> splitk_counters;
-    std::atomic<uint32_t> splitk_ring{0u};
+    std::shared_ptr<ftq_cuda_internal::SplitKPool> splitk_pool;
     std::mutex lut_cache_mtx;
     std::vector<std::unique_ptr<ftq_cuda_internal::BuiltinLutCacheEntry>> builtin_luts;
 };
@@ -1936,13 +1935,38 @@ inline ftq_status bind_moe(::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl,
     return guard.enter(ctx->device);
 }
 
+/* Device-scope acq_rel atomic increment for Split-K partial-sum rendezvous across CTAs. */
+static __device__ __forceinline__ unsigned atomic_inc_acq_rel_gpu(uint32_t *addr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    unsigned old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(addr) : "memory");
+    return old;
+#else
+    __threadfence();
+    unsigned old = atomicAdd(addr, 1u);
+    __threadfence();
+    return old;
+#endif
+}
+
 // Cross-TU internal helpers implemented in ftq_cuda_context.cu
 ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
                               const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
                               uint32_t *out_entries);
 bool probe_cpu_decode_uses_fma();
+struct SplitKScratch {
+    float *partials = nullptr;
+    uint32_t *counters = nullptr;
+};
 ftq_status alloc_scratch_async(::ftq_cuda_ctx *ctx, void **ptr, size_t bytes, cudaStream_t stream);
 ftq_status free_scratch_async(::ftq_cuda_ctx *ctx, void *ptr, cudaStream_t stream);
+// Returns FTQ_OK with *out_acquired = true when a persistent exclusive slot is ready,
+// FTQ_OK with *out_acquired = false when caller should fall back to scratch-free / non-Split-K
+// (e.g. active CUDA Graph capture, stream cache limit reached, CUDA < 12 per-thread stream, or OOM),
+// or an error status on invalid arguments / invalidated stream capture.
+ftq_status try_acquire_splitk_slot(::ftq_cuda_ctx *ctx, unsigned tr_count, unsigned split_k,
+                                   unsigned partials_per_tr_sk, SplitKScratch *out,
+                                   bool *out_acquired, cudaStream_t stream);
 bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowRate *rates,
                          unsigned nr, const TileRowRate &fixed);
 ftq_status probe_actual_i8_overflow(const ::ftq_cuda_tensor &w, bool *out_ovf);

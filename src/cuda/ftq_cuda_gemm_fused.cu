@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -337,31 +338,32 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2_bias_kernel(
     __syncthreads();
 
     if constexpr (SplitK) {
-        __shared__ unsigned is_last_cta;
-        if (warp == 0u && lane < 16u) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
-            splitk_partials[(size_t(tr) * gridDim.y + blockIdx.y) * 16u + r] = sum;
-        }
-        __syncthreads();
-        if (tid == 0u) {
-            __threadfence();
-            unsigned old = atomicAdd(&splitk_counters[tr], 1u);
-            bool last = (old == gridDim.y - 1u);
-            if (last) atomicExch(&splitk_counters[tr], 0u);
-            is_last_cta = last ? 1u : 0u;
-        }
-        __syncthreads();
-        if (is_last_cta && warp == 0u && lane < 16u) {
-            unsigned row = tr * 16u + r;
-            if (row < ny) {
-                const float *p_tr = splitk_partials + size_t(tr) * gridDim.y * 16u + r;
-                float total = 0.0f;
-                for (unsigned sk = 0u; sk < gridDim.y; ++sk) total += __ldcg(p_tr + size_t(sk) * 16u);
-                float val = total * w.scales[row];
-                if (d_bias) val += d_bias[row];
-                y[row] = val;
+        if (splitk_partials && splitk_counters) {
+            __shared__ unsigned is_last_cta;
+            if (warp == 0u && lane < 16u) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+                splitk_partials[(size_t(tr) * gridDim.y + blockIdx.y) * 16u + r] = sum;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                unsigned old = atomic_inc_acq_rel_gpu(&splitk_counters[tr]);
+                bool last = (old == gridDim.y - 1u);
+                if (last) atomicExch(&splitk_counters[tr], 0u);
+                is_last_cta = last ? 1u : 0u;
+            }
+            __syncthreads();
+            if (is_last_cta && warp == 0u && lane < 16u) {
+                unsigned row = tr * 16u + r;
+                if (row < ny) {
+                    const float *p_tr = splitk_partials + size_t(tr) * gridDim.y * 16u + r;
+                    float total = 0.0f;
+                    for (unsigned sk = 0u; sk < gridDim.y; ++sk) total += __ldcg(p_tr + size_t(sk) * 16u);
+                    float val = total * w.scales[row];
+                    if (d_bias) val += d_bias[row];
+                    y[row] = val;
+                }
             }
         }
         return;
@@ -498,8 +500,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2_glu_kernel(
         }
         __syncthreads();
         if (tid == 0u) {
-            __threadfence();
-            unsigned old = atomicAdd(&splitk_counters[tr], 1u);
+            unsigned old = atomic_inc_acq_rel_gpu(&splitk_counters[tr]);
             bool last = (old == gridDim.y - 1u);
             if (last) atomicExch(&splitk_counters[tr], 0u);
             is_last_cta = last ? 1u : 0u;
@@ -829,9 +830,9 @@ __global__ void moe_epilogue_f32_kernel(
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
     const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= out_rows) return;
-    for (uint32_t pair = blockIdx.y; pair < n_pairs; pair += gridDim.y) {
-        const uint32_t t = pair / top_k;
-        const uint32_t s = pair - t * top_k;
+    for (uint64_t pair = blockIdx.y; pair < uint64_t(n_pairs); pair += uint64_t(gridDim.y)) {
+        const uint32_t t = uint32_t(pair / top_k);
+        const uint32_t s = uint32_t(pair - uint64_t(t) * top_k);
         const int32_t raw_id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
         const int32_t slot = resolve_moe_slot(raw_id, d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
         float *y_dst = d_y + ptrdiff_t(t) * y_tok_s + ptrdiff_t(s) * y_slot_s;
@@ -852,24 +853,6 @@ __global__ void moe_epilogue_f32_kernel(
 }
 
 /* ---------- Host Dispatch Helpers ---------- */
-
-static inline bool acquire_splitk_ring(
-    ftq_cuda_ctx *ctx, unsigned tr_count, unsigned split_k, unsigned partials_per_tr_sk,
-    float **out_partials, uint32_t **out_counters) {
-    if (!ctx || !ctx->splitk_partials.p || !ctx->splitk_counters.p) return false;
-    if (tr_count > ftq_cuda_ctx::splitk_max_tr || split_k < 2u) return false;
-    if (size_t(tr_count) * size_t(split_k) * size_t(partials_per_tr_sk) >
-        size_t(ftq_cuda_ctx::splitk_max_tr) * ftq_cuda_ctx::splitk_max_k * 16u) {
-        return false;
-    }
-    const uint32_t slot = ctx->splitk_ring.fetch_add(1u, std::memory_order_relaxed) &
-                          (ftq_cuda_ctx::splitk_ring_slots - 1u);
-    constexpr size_t slot_p_elems = size_t(ftq_cuda_ctx::splitk_max_tr) * ftq_cuda_ctx::splitk_max_k * 16u;
-    constexpr size_t slot_c_elems = size_t(ftq_cuda_ctx::splitk_max_tr);
-    *out_partials = ctx->splitk_partials.p + size_t(slot) * slot_p_elems;
-    *out_counters = ctx->splitk_counters.p + size_t(slot) * slot_c_elems;
-    return true;
-}
 
 template<bool SplitK, int H2_WARPS>
 static ftq_status dispatch_gemv_h2_bias_rate(
@@ -911,23 +894,32 @@ static ftq_status launch_dense_gemv_bias(
     }
     const unsigned pairs = v.pc / 32u;
     const unsigned rem = (ctx->sm_count > 0u) ? (tr_count % ctx->sm_count) : 0u;
-    const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count) &&
+    const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count * 2u) &&
                           (rem > 0u) && (rem <= ctx->sm_count / 3u) && (pairs >= 64u);
-    if (ctx->sm_count > 0u && (tr_count < ctx->sm_count || bad_tail) && pairs >= 32u) {
-        const unsigned want = (tr_count < ctx->sm_count) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
-        const unsigned max_sk = (tr_count < ctx->sm_count / 4u) ? 8u : 4u;
+    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 256u);
+    if (pool_ok && ctx->sm_count > 0u && (tr_count <= ctx->sm_count * 2u || bad_tail) && pairs >= 32u) {
+        const unsigned want = (tr_count <= ctx->sm_count * 2u) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
+        const unsigned max_sk = (tr_count <= ctx->sm_count / 2u) ? 8u : 4u;
         const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
-        float *slot_p = nullptr;
-        uint32_t *slot_c = nullptr;
-        if (acquire_splitk_ring(ctx, tr_count, split_k, 16u, &slot_p, &slot_c)) {
-            return dispatch_gemv_h2_bias_rate<true, 4>(
-                v, dim3(tr_count, split_k), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream, slot_p, slot_c);
+        if (split_k >= 2u) {
+            SplitKScratch sk{};
+            bool acquired = false;
+            FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, tr_count, split_k, 16u, &sk, &acquired, stream));
+            if (acquired) {
+                return dispatch_gemv_h2_bias_rate<true, 4>(
+                    v, dim3(tr_count, split_k), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream, sk.partials, sk.counters);
+            }
         }
     }
-    const bool use_w8 = (v.pc >= 1024u) && (ctx->sm_count == 0u || tr_count <= ctx->sm_count * 6u);
-    return use_w8
-        ? dispatch_gemv_h2_bias_rate<false, 8>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream)
-        : dispatch_gemv_h2_bias_rate<false, 4>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream);
+    if (v.pc >= 1024u) {
+        if (ctx->sm_count > 0u && tr_count <= ctx->sm_count * 2u) {
+            return dispatch_gemv_h2_bias_rate<false, 16>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream);
+        }
+        if (ctx->sm_count == 0u || tr_count <= ctx->sm_count * 6u) {
+            return dispatch_gemv_h2_bias_rate<false, 8>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream);
+        }
+    }
+    return dispatch_gemv_h2_bias_rate<false, 4>(v, dim3(tr_count), d_x, w->fmt.cols, d_bias, d_y, w->fmt.rows, stream);
 }
 
 template<bool SplitK, int H2_WARPS>
@@ -981,26 +973,37 @@ static ftq_status launch_dense_gemv_glu(
     const Weights vu = w->view();
     const unsigned out_tr = out_rows / 16u;
     const unsigned pairs = vg.pc / 32u;
-    if (ctx->sm_count > 0u && out_tr < ctx->sm_count && (vg.pc % 32u == 0u) && pairs >= 32u) {
+    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (out_tr <= 256u);
+    if (pool_ok && ctx->sm_count > 0u && out_tr <= ctx->sm_count * 2u && (vg.pc % 32u == 0u) && pairs >= 32u) {
         const unsigned want = (ctx->sm_count * 4u + out_tr - 1u) / out_tr;
-        const unsigned max_sk = (out_tr < ctx->sm_count / 4u) ? 8u : 4u;
+        const unsigned max_sk = (out_tr <= ctx->sm_count / 2u) ? 8u : 4u;
         const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
-        float *slot_p = nullptr;
-        uint32_t *slot_c = nullptr;
-        if (acquire_splitk_ring(ctx, out_tr, split_k, 32u, &slot_p, &slot_c)) {
-            return dispatch_gemv_h2_glu_rate<true, 4>(
-                vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr, split_k),
-                d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream, slot_p, slot_c);
+        if (split_k >= 2u) {
+            SplitKScratch sk{};
+            bool acquired = false;
+            FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, out_tr, split_k, 32u, &sk, &acquired, stream));
+            if (acquired) {
+                return dispatch_gemv_h2_glu_rate<true, 4>(
+                    vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr, split_k),
+                    d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream, sk.partials, sk.counters);
+            }
         }
     }
-    const bool use_w8 = (vg.pc >= 1024u) && (ctx->sm_count == 0u || out_tr <= ctx->sm_count * 6u);
-    return use_w8
-        ? dispatch_gemv_h2_glu_rate<false, 8>(
-              vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
-              d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream)
-        : dispatch_gemv_h2_glu_rate<false, 4>(
-              vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
-              d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream);
+    if (vg.pc >= 1024u) {
+        if (ctx->sm_count > 0u && out_tr <= ctx->sm_count * 2u) {
+            return dispatch_gemv_h2_glu_rate<false, 16>(
+                vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
+                d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream);
+        }
+        if (ctx->sm_count == 0u || out_tr <= ctx->sm_count * 6u) {
+            return dispatch_gemv_h2_glu_rate<false, 8>(
+                vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
+                d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream);
+        }
+    }
+    return dispatch_gemv_h2_glu_rate<false, 4>(
+        vg, vu, is_packed, packed_swapped, out_tr, dim3(out_tr),
+        d_x, w->fmt.cols, d_gbias, d_bias, glu_op, glu_alpha, glu_limit, d_y, stream);
 }
 
 template<int H2_WARPS>
@@ -1430,6 +1433,34 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
                   top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
                   d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
                   d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
+    }
+
+    /* Fused packed gate/up + GLU grouped Prefill (declines when not applicable) */
+    if (n_tokens > 4u && is_packed && epilogue->glu_op != FTQ_GLU_NONE) {
+        MoePrefillFastGlu pg{};
+        pg.glu_op = epilogue->glu_op;
+        pg.glu_alpha = epilogue->glu_alpha;
+        pg.glu_limit = epilogue->glu_limit;
+        pg.packed_swapped = is_swapped;
+        pg.bias_kind = rb.kind;
+        pg.d_bias = rb.ptr;
+        pg.bias_row_s = rb.row_stride_elems;
+        pg.gate_bias_kind = rgb.kind;
+        pg.d_gate_bias = rgb.ptr;
+        pg.gate_bias_row_s = rgb.row_stride_elems;
+        pg.d_ids = d_ids;
+        pg.ids_slot_s = ids_slot_s;
+        pg.ids_tok_s = ids_tok_s;
+        pg.d_expert_to_slot = d_expert_to_slot;
+        pg.n_logical_experts = n_logical_experts;
+        pg.d_y = d_y;
+        pg.y_slot_s = y_slot_s;
+        pg.y_tok_s = y_tok_s;
+        pg.skip_missing = skip_missing;
+        bool handled = false;
+        const ftq_status pg_st = try_launch_moe_prefill_packed_glu(
+            ctx, tbl, n_tokens, top_k, n_x_slots, d_x, x_slot_s, x_tok_s, flags, pg, stream, &handled);
+        if (handled || pg_st != FTQ_OK) return pg_st;
     }
 
     /* General Fallback */

@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "test_cuda_common.cuh"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 using namespace ftq_cuda_test;
 
@@ -122,6 +125,9 @@ int ftq_test_cuda_gemm_f32(void) {
             if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_FP16, 1.0f, 3e-3, "dense f32 allow_fp16") != 0) return 1;
             if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_FP16, 70000.0f, 3e-3, "dense f32 unrot 70000 allow_fp16") != 0) return 1;
             if (run_dense_f32(enc_u.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8, 1.0f, 2e-2, "dense f32 allow_w8a8 int8") != 0) return 1;
+            /* batch=1 |x| > 65504 runs the fast dp4a / half2 GEMV: per-tile activation scaling must stay finite */
+            if (run_dense_f32(enc_u.view(), 1u, 0, 0, FTQ_GEMM_ALLOW_W8A8, 70000.0f, 1.5e-2, "dense f32 b1 70000 allow_w8a8") != 0) return 1;
+            if (run_dense_f32(enc_u.view(), 1u, 0, 0, FTQ_GEMM_ALLOW_FP16, 70000.0f, 3e-3, "dense f32 b1 70000 allow_fp16") != 0) return 1;
             /* ALLOW_W8A8 WITHOUT ALLOW_FP16 on FP16-LUT tensor MUST fall back to pure-F32 (no Inf on >65504!) */
             if (run_dense_f32(enc_fp16lut.view(), 35u, xs_nt, ys_nt, FTQ_GEMM_ALLOW_W8A8, 70000.0f, 1e-4, "dense f32 allow_w8a8->f32 fallback >65504") != 0) return 1;
             /* ALLOW_W8A8 | ALLOW_FP16 on FP16-LUT tensor falls back cleanly to FP16 MMA */
@@ -465,6 +471,520 @@ int ftq_test_cuda_gemm_f32(void) {
             ep.flags = FTQ_EPILOGUE_DEFAULT;
             if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 dual mixed rate") != 0) return 1;
             if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 16u, R_small, ep, FTQ_GEMM_ALLOW_W8A8, false, true, 3e-2, "ex M=16 dual mixed w8a8 x==y") != 0) return 1;
+        }
+
+        /* Fast batch=1 GEMV (dp4a INT8 under ALLOW_W8A8, half2 under ALLOW_FP16): plain, bias, in-place residual,
+         * packed normal/swapped GLU and same-rate dual GLU across (nc, fb) = (32, 2), (32, 0), (44, 0). */
+        {
+            auto w_small_g2 = make_rand_w(R_small, C, 32u, 0u, 19);    /* Same rate as w_small: dual fast path */
+            auto w_r16 = make_rand_w(R_large, C, 16u, 0u, 20);         /* (nc 32, fb 0) */
+            auto w_r22_p = make_rand_w(2u * R_small, C, 22u, 0u, 21);  /* (nc 44, fb 0) packed */
+            ftq_cuda_tensor *cw_small_g2 = nullptr, *cw_r16 = nullptr, *cw_r22_p = nullptr;
+            if (create_ct(w_small_g2, &cw_small_g2) || create_ct(w_r16, &cw_r16) || create_ct(w_r22_p, &cw_r22_p)) return 1;
+
+            /* Plain batch=1: F32 GEMV never quantizes activations, so FTQ_GEMM_ALLOW_W8A8 alone takes the exact F32
+             * launch_gemv path (matching FTQ_GEMM_DEFAULT within 1e-6 under Split-K atomicAdd), while
+             * FTQ_GEMM_ALLOW_FP16 runs the fast half2 kernel. */
+            for (int wi = 0; wi < 2; ++wi) {
+                const ftq::OwnedTensor &ot = wi ? w_r16 : w_small;
+                ftq_cuda_tensor *ct = wi ? cw_r16 : cw_small;
+                const ftq_tensor tv = ot.view();
+                const uint32_t R = tv.fmt.rows;
+                std::vector<float> hx(C), y_cpu(R), y_def(R), y_w8(R), y_h2(R);
+                for (uint32_t c = 0; c < C; ++c) hx[c] = 0.35f * std::sin(float(c * 7u + 5u));
+                CCHECK(ftq_gemv_f32(&tv, hx.data(), y_cpu.data(), nullptr) == FTQ_OK, "fast b1 cpu ref");
+                float *dx = nullptr, *dy = nullptr;
+                CCHECK(cudaMalloc(&dx, C * sizeof(float)) == cudaSuccess, "fast b1 malloc dx");
+                CCHECK(cudaMalloc(&dy, R * sizeof(float)) == cudaSuccess, "fast b1 malloc dy");
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), C * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "fast b1 h2d");
+                const uint32_t fl[3] = {FTQ_GEMM_DEFAULT, FTQ_GEMM_ALLOW_W8A8, FTQ_GEMM_ALLOW_FP16};
+                float *outs[3] = {y_def.data(), y_w8.data(), y_h2.data()};
+                for (int k = 0; k < 3; ++k) {
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx, ct, 1u, dx, 0, dy, 0, fl[k], stream) == FTQ_OK, "fast b1 gemm");
+                    CCHECK(cudaMemcpyAsync(outs[k], dy, R * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fast b1 d2h");
+                }
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "fast b1 sync");
+                double dw2 = 0.0, dn2 = 0.0;
+                for (uint32_t r = 0; r < R; ++r) {
+                    const double dw = double(y_w8[r]) - double(y_def[r]);
+                    dw2 += dw * dw;
+                    dn2 += double(y_def[r]) * double(y_def[r]);
+                }
+                CCHECK(std::sqrt(dw2 / (dn2 + 1e-12)) < 1e-6, "fast b1 W8-only matches DEFAULT F32");
+                const double tols[3] = {1e-5, 1e-5, 3e-3};
+                for (int k = 0; k < 3; ++k) {
+                    double err2 = 0.0, norm2 = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        CCHECK(std::isfinite(outs[k][r]), "fast b1 finite");
+                        const double d = double(outs[k][r]) - double(y_cpu[r]);
+                        err2 += d * d;
+                        norm2 += double(y_cpu[r]) * double(y_cpu[r]);
+                    }
+                    CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < tols[k], "fast b1 rel err");
+                }
+                cudaFree(dy); cudaFree(dx);
+            }
+
+            ftq_epilogue_desc ep{};
+            ftq_epilogue_desc_init(&ep);
+            const uint32_t W8 = FTQ_GEMM_ALLOW_W8A8, H2 = FTQ_GEMM_ALLOW_FP16;
+            ep.bias_kind = FTQ_BIAS_BCAST;
+            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 bcast f32-fallback") != 0) return 1;
+            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 bcast fp16") != 0) return 1;
+            if (run_ex_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 r16 bcast f32-fallback") != 0) return 1;
+            if (run_ex_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 r16 bcast fp16") != 0) return 1;
+            ep.bias_kind = FTQ_BIAS_FULL;
+            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, true, false, 1e-4, "fast M=1 bias==y f32-fallback") != 0) return 1;
+            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, H2, true, false, 3e-3, "fast M=1 large bias==y fp16") != 0) return 1;
+            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, W8 | H2, false, false, 3e-3, "fast M=1 large full w8a8|fp16") != 0) return 1;
+
+            for (uint32_t glu : {FTQ_GLU_SWIGLU, FTQ_GLU_GEGLU, FTQ_GLU_SWIGLU_OAI}) {
+                ftq_epilogue_desc_init(&ep);
+                ep.glu_op = glu;
+                if (glu == FTQ_GLU_SWIGLU_OAI) { ep.glu_alpha = 1.5f; ep.glu_limit = 5.0f; }
+                ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                ep.bias_kind = FTQ_BIAS_BCAST;
+                ep.gate_bias_kind = FTQ_BIAS_FULL;
+                if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 packed glu f32-fallback") != 0) return 1;
+                if (run_ex_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 large packed glu fp16") != 0) return 1;
+                if (run_ex_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 r22 packed glu fp16") != 0) return 1;
+                if (run_ex_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 r22 packed glu f32-fallback") != 0) return 1;
+                ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+                ep.bias_kind = FTQ_BIAS_FULL;
+                ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 packed swapped fp16") != 0) return 1;
+                if (run_ex_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 large packed swapped f32-fallback") != 0) return 1;
+                ep.flags = FTQ_EPILOGUE_DEFAULT;
+                if (run_ex_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 dual f32-fallback") != 0) return 1;
+                if (run_ex_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 dual fp16") != 0) return 1;
+                /* Mixed-rate dual declines the fast kernel and falls back to the existing batch=1 GLU path */
+                if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, W8 | H2, false, false, 3e-3, "fast M=1 dual mixed fallback") != 0) return 1;
+            }
+
+            /* 8-stream concurrent Split-K stress test (verifies per-launch scratch isolation across streams) */
+            {
+                constexpr int NS = 8;
+                const uint32_t SK_C = 2048u, SK_R = 256u;
+                auto w_sk = make_rand_w(SK_R, SK_C, 16u, 0u, 31);
+                auto w_skp = make_rand_w(2u * SK_R, SK_C, 16u, 0u, 32);
+                const ftq_tensor tv_sk = w_sk.view(), tv_skp = w_skp.view();
+                ftq_cuda_tensor *cw_sk = nullptr, *cw_skp = nullptr;
+                CCHECK(ftq_cuda_tensor_create(ctx, &tv_sk, &cw_sk) == FTQ_OK, "sk create");
+                CCHECK(ftq_cuda_tensor_create(ctx, &tv_skp, &cw_skp) == FTQ_OK, "skp create");
+                cudaStream_t sts[NS]{};
+                float *d_x[NS]{}, *d_y0[NS]{}, *d_y1[NS]{}, *d_y2[NS]{}, *d_b[NS]{}, *d_gb[NS]{};
+                std::vector<float> hx_s[NS], hb_s[NS], hgb_s[NS], ref0_s[NS], ref1_s[NS], ref2_s[NS];
+                ftq_epilogue_desc ep_b{}, ep_g{};
+                ftq_epilogue_desc_init(&ep_b);
+                ep_b.bias_kind = FTQ_BIAS_FULL;
+                ftq_epilogue_desc_init(&ep_g);
+                ep_g.glu_op = FTQ_GLU_SWIGLU;
+                ep_g.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                ep_g.bias_kind = FTQ_BIAS_FULL;
+                ep_g.gate_bias_kind = FTQ_BIAS_BCAST;
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaStreamCreate(&sts[s]) == cudaSuccess, "sk stream create");
+                    hx_s[s].resize(SK_C);
+                    hb_s[s].resize(SK_R);
+                    hgb_s[s].resize(SK_R);
+                    ref0_s[s].resize(SK_R);
+                    ref1_s[s].resize(SK_R);
+                    ref2_s[s].resize(SK_R);
+                    for (uint32_t i = 0; i < SK_C; ++i) hx_s[s][i] = 0.25f * std::sin(float(i * 3u + s + 1));
+                    for (uint32_t i = 0; i < SK_R; ++i) {
+                        hb_s[s][i] = 0.2f * std::cos(float(i * 5u + s + 2));
+                        hgb_s[s][i] = -0.15f * std::sin(float(i * 7u + s + 3));
+                        ref1_s[s][i] = hb_s[s][i];
+                    }
+                    CCHECK(ftq_gemv_f32(&tv_sk, hx_s[s].data(), ref0_s[s].data(), nullptr) == FTQ_OK, "sk ref0");
+                    CCHECK(ftq_gemm_f32_ex(&tv_sk, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
+                                           ref1_s[s].data(), nullptr, &ep_b, ref1_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref1");
+                    CCHECK(ftq_gemm_f32_ex(&tv_skp, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
+                                           hb_s[s].data(), hgb_s[s].data(), &ep_g, ref2_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref2");
+                    CCHECK(cudaMalloc(&d_x[s], SK_C * sizeof(float)) == cudaSuccess, "sk malloc x");
+                    CCHECK(cudaMalloc(&d_y0[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc y0");
+                    CCHECK(cudaMalloc(&d_y1[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc y1");
+                    CCHECK(cudaMalloc(&d_y2[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc y2");
+                    CCHECK(cudaMalloc(&d_b[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc b");
+                    CCHECK(cudaMalloc(&d_gb[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc gb");
+                    CCHECK(cudaMemcpyAsync(d_x[s], hx_s[s].data(), SK_C * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk h2d x");
+                    CCHECK(cudaMemcpyAsync(d_y1[s], hb_s[s].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk h2d y1");
+                    CCHECK(cudaMemcpyAsync(d_b[s], hb_s[s].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk h2d b");
+                    CCHECK(cudaMemcpyAsync(d_gb[s], hgb_s[s].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk h2d gb");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[s], 0, d_y0[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 0");
+                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 1");
+                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 2");
+                }
+                std::vector<float> out(SK_R);
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaStreamSynchronize(sts[s]) == cudaSuccess, "sk sync");
+                    const float *ds[3] = {d_y0[s], d_y1[s], d_y2[s]};
+                    const std::vector<float> *refs[3] = {&ref0_s[s], &ref1_s[s], &ref2_s[s]};
+                    for (int k = 0; k < 3; ++k) {
+                        CCHECK(cudaMemcpy(out.data(), ds[k], SK_R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "sk d2h");
+                        double e2 = 0.0, n2 = 0.0;
+                        for (uint32_t i = 0; i < SK_R; ++i) {
+                            const double diff = double(out[i]) - double((*refs[k])[i]);
+                            e2 += diff * diff;
+                            n2 += double((*refs[k])[i]) * double((*refs[k])[i]);
+                        }
+                        CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < 3e-3, "sk multi-stream splitk err");
+                    }
+                }
+                /* Also capture 8 overlapping independent CUDA graphs and replay all 8 concurrently */
+                cudaGraph_t graphs[NS]{};
+                cudaGraphExec_t execs[NS]{};
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaMemsetAsync(d_y0[s], 0, SK_R * sizeof(float), sts[s]) == cudaSuccess, "sk graph zero y0");
+                    CCHECK(cudaMemcpyAsync(d_y1[s], hb_s[s].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk graph reset y1");
+                    CCHECK(cudaMemsetAsync(d_y2[s], 0, SK_R * sizeof(float), sts[s]) == cudaSuccess, "sk graph zero y2");
+                    CCHECK(cudaStreamSynchronize(sts[s]) == cudaSuccess, "sk graph pre-sync");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaStreamBeginCapture(sts[s], cudaStreamCaptureModeThreadLocal) == cudaSuccess, "sk graph begin");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[s], 0, d_y0[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 0");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 1");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 2");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaStreamEndCapture(sts[s], &graphs[s]) == cudaSuccess, "sk graph end");
+                }
+                for (int s = 0; s < NS; ++s) {
+                    CCHECK(cudaGraphInstantiate(&execs[s], graphs[s], nullptr, nullptr, 0) == cudaSuccess, "sk graph inst");
+                }
+                for (int rep = 0; rep < 3; ++rep) {
+                    for (int s = 0; s < NS; ++s) {
+                        CCHECK(cudaMemcpyAsync(d_y1[s], hb_s[s].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[s]) == cudaSuccess, "sk greplay reset y1");
+                    }
+                    for (int s = 0; s < NS; ++s) {
+                        CCHECK(cudaGraphLaunch(execs[s], sts[s]) == cudaSuccess, "sk greplay launch");
+                    }
+                    for (int s = 0; s < NS; ++s) {
+                        CCHECK(cudaStreamSynchronize(sts[s]) == cudaSuccess, "sk greplay sync");
+                        const float *ds[3] = {d_y0[s], d_y1[s], d_y2[s]};
+                        const std::vector<float> *refs[3] = {&ref0_s[s], &ref1_s[s], &ref2_s[s]};
+                        for (int k = 0; k < 3; ++k) {
+                            CCHECK(cudaMemcpy(out.data(), ds[k], SK_R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "sk greplay d2h");
+                            double e2 = 0.0, n2 = 0.0;
+                            for (uint32_t i = 0; i < SK_R; ++i) {
+                                const double diff = double(out[i]) - double((*refs[k])[i]);
+                                e2 += diff * diff;
+                                n2 += double((*refs[k])[i]) * double((*refs[k])[i]);
+                            }
+                            CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < 3e-3, "sk multi-stream graph replay err");
+                        }
+                    }
+                }
+                for (int s = 0; s < NS; ++s) {
+                    cudaGraphExecDestroy(execs[s]);
+                    cudaGraphDestroy(graphs[s]);
+                }
+
+                /* Regression A: two host threads passing cudaStreamPerThread sharing one ftq_cuda_ctx */
+                {
+                    std::thread th[2];
+                    int th_rc[2]{1, 1};
+                    for (int t = 0; t < 2; ++t) {
+                        th[t] = std::thread([&, t]() {
+                            auto run_pt = [&]() -> int {
+                                CCHECK(cudaSetDevice(0) == cudaSuccess, "perthread setDevice");
+                                CCHECK(cudaMemsetAsync(d_y0[t], 0, SK_R * sizeof(float), cudaStreamPerThread) == cudaSuccess, "pt zero y0");
+                                CCHECK(cudaMemcpyAsync(d_y1[t], hb_s[t].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread) == cudaSuccess, "pt h2d y1");
+                                CCHECK(cudaMemsetAsync(d_y2[t], 0, SK_R * sizeof(float), cudaStreamPerThread) == cudaSuccess, "pt zero y2");
+                                CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[t], 0, d_y0[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 0");
+                                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[t], 0, d_y1[t], nullptr, &ep_b, d_y1[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 1");
+                                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[t], 0, d_b[t], d_gb[t], &ep_g, d_y2[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 2");
+                                CCHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess, "pt sync");
+                                return 0;
+                            };
+                            th_rc[t] = run_pt();
+                        });
+                    }
+                    th[0].join();
+                    th[1].join();
+                    CCHECK(th_rc[0] == 0 && th_rc[1] == 0, "cudaStreamPerThread worker failed");
+                    for (int t = 0; t < 2; ++t) {
+                        const float *ds[3] = {d_y0[t], d_y1[t], d_y2[t]};
+                        const std::vector<float> *refs[3] = {&ref0_s[t], &ref1_s[t], &ref2_s[t]};
+                        for (int k = 0; k < 3; ++k) {
+                            CCHECK(cudaMemcpy(out.data(), ds[k], SK_R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "pt d2h");
+                            double e2 = 0.0, n2 = 0.0;
+                            for (uint32_t i = 0; i < SK_R; ++i) {
+                                const double diff = double(out[i]) - double((*refs[k])[i]);
+                                e2 += diff * diff;
+                                n2 += double((*refs[k])[i]) * double((*refs[k])[i]);
+                            }
+                            CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < 3e-3, "cudaStreamPerThread err");
+                        }
+                    }
+                }
+
+                /* Regression B: two cudaGraphExec_t instantiated from ONE captured cudaGraph_t, rebound via cudaGraphExecUpdate to distinct I/O, and launched concurrently */
+                {
+                    float *d_y1_in_a = nullptr, *d_y1_in_b = nullptr;
+                    float *d_y1_out_a = nullptr, *d_y1_out_b = nullptr;
+                    CCHECK(cudaMalloc(&d_y1_in_a, SK_R * sizeof(float)) == cudaSuccess, "dup malloc y1_in_a");
+                    CCHECK(cudaMalloc(&d_y1_in_b, SK_R * sizeof(float)) == cudaSuccess, "dup malloc y1_in_b");
+                    CCHECK(cudaMalloc(&d_y1_out_a, SK_R * sizeof(float)) == cudaSuccess, "dup malloc y1_out_a");
+                    CCHECK(cudaMalloc(&d_y1_out_b, SK_R * sizeof(float)) == cudaSuccess, "dup malloc y1_out_b");
+                    cudaGraph_t g_a = nullptr, g_b = nullptr;
+                    cudaGraphExec_t ex_a = nullptr, ex_b = nullptr;
+                    auto capture_one = [&](cudaStream_t st_cap, int idx, float *d_y1_in, float *d_y1_out, cudaGraph_t *out_g) -> int {
+                        CCHECK(cudaStreamSynchronize(st_cap) == cudaSuccess, "dup presync");
+                        CCHECK(cudaStreamBeginCapture(st_cap, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "dup begin");
+                        CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[idx], 0, d_y0[idx], 0, H2, st_cap) == FTQ_OK, "dup cap 0");
+                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_y1_in, nullptr, &ep_b, d_y1_in, 0, H2, st_cap) == FTQ_OK, "dup cap 1 inplace");
+                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_b[idx], nullptr, &ep_b, d_y1_out, 0, H2, st_cap) == FTQ_OK, "dup cap 1 oop");
+                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[idx], 0, d_b[idx], d_gb[idx], &ep_g, d_y2[idx], 0, H2, st_cap) == FTQ_OK, "dup cap 2");
+                        CCHECK(cudaStreamEndCapture(st_cap, out_g) == cudaSuccess, "dup end");
+                        return 0;
+                    };
+                    CCHECK(capture_one(sts[0], 0, d_y1_in_a, d_y1_out_a, &g_a) == 0, "dup cap a");
+                    CCHECK(capture_one(sts[1], 1, d_y1_in_b, d_y1_out_b, &g_b) == 0, "dup cap b");
+                    CCHECK(cudaGraphInstantiate(&ex_a, g_a, nullptr, nullptr, 0) == cudaSuccess, "dup inst a");
+                    CCHECK(cudaGraphInstantiate(&ex_b, g_a, nullptr, nullptr, 0) == cudaSuccess, "dup inst b");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+                    cudaGraphExecUpdateResultInfo up_info{};
+                    CCHECK(cudaGraphExecUpdate(ex_b, g_b, &up_info) == cudaSuccess &&
+                           up_info.result == cudaGraphExecUpdateSuccess, "dup exec update b");
+#else
+                    cudaGraphNode_t err_node = nullptr;
+                    cudaGraphExecUpdateResult up_res = cudaGraphExecUpdateSuccess;
+                    CCHECK(cudaGraphExecUpdate(ex_b, g_b, &err_node, &up_res) == cudaSuccess &&
+                           up_res == cudaGraphExecUpdateSuccess, "dup exec update b");
+#endif
+                    for (int rep = 0; rep < 3; ++rep) {
+                        CCHECK(cudaMemcpyAsync(d_y1_in_a, hb_s[0].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[0]) == cudaSuccess, "dup reset a");
+                        CCHECK(cudaMemcpyAsync(d_y1_in_b, hb_s[1].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, sts[1]) == cudaSuccess, "dup reset b");
+                        CCHECK(cudaGraphLaunch(ex_a, sts[0]) == cudaSuccess, "dup launch a");
+                        CCHECK(cudaGraphLaunch(ex_b, sts[1]) == cudaSuccess, "dup launch b");
+                        CCHECK(cudaStreamSynchronize(sts[0]) == cudaSuccess, "dup sync a");
+                        CCHECK(cudaStreamSynchronize(sts[1]) == cudaSuccess, "dup sync b");
+                        const float *ds_pair[2][4] = {
+                            {d_y0[0], d_y1_in_a, d_y1_out_a, d_y2[0]},
+                            {d_y0[1], d_y1_in_b, d_y1_out_b, d_y2[1]},
+                        };
+                        const std::vector<float> *refs_pair[2][4] = {
+                            {&ref0_s[0], &ref1_s[0], &ref1_s[0], &ref2_s[0]},
+                            {&ref0_s[1], &ref1_s[1], &ref1_s[1], &ref2_s[1]},
+                        };
+                        for (int idx = 0; idx < 2; ++idx) {
+                            for (int k = 0; k < 4; ++k) {
+                                CCHECK(cudaMemcpy(out.data(), ds_pair[idx][k], SK_R * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "dup d2h");
+                                double e2 = 0.0, n2 = 0.0;
+                                for (uint32_t i = 0; i < SK_R; ++i) {
+                                    const double diff = double(out[i]) - double((*refs_pair[idx][k])[i]);
+                                    e2 += diff * diff;
+                                    n2 += double((*refs_pair[idx][k])[i]) * double((*refs_pair[idx][k])[i]);
+                                }
+                                CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < 3e-3, "dual graph exec clone err");
+                            }
+                        }
+                    }
+                    cudaGraphExecDestroy(ex_b);
+                    cudaGraphExecDestroy(ex_a);
+                    cudaGraphDestroy(g_b);
+                    cudaGraphDestroy(g_a);
+                    cudaFree(d_y1_out_b);
+                    cudaFree(d_y1_out_a);
+                    cudaFree(d_y1_in_b);
+                    cudaFree(d_y1_in_a);
+                }
+
+                for (int s = 0; s < NS; ++s) {
+                    cudaFree(d_gb[s]); cudaFree(d_b[s]); cudaFree(d_y2[s]); cudaFree(d_y1[s]); cudaFree(d_y0[s]); cudaFree(d_x[s]);
+                    cudaStreamDestroy(sts[s]);
+                }
+                ftq_cuda_tensor_destroy(cw_skp);
+                ftq_cuda_tensor_destroy(cw_sk);
+            }
+
+            /* Regression C & D: Global CUDA Graph capture vs concurrent cold stream, plus cancellation/overflow across capture and >16-stream pool exhaustion */
+            {
+                ftq_cuda_ctx *ctx_iso = nullptr;
+                CCHECK(ftq_cuda_create(0, &ctx_iso) == FTQ_OK && ctx_iso != nullptr, "iso ctx create");
+
+                const uint32_t R16 = 16u, C1024 = 1024u;
+                std::vector<float> hw_ones(size_t(R16) * C1024, 1.0f);
+                auto enc_base = ftq::encode_f32(hw_ones.data(), R16, C1024, FTQ_BPW_3_000, 0u, FTQ_QUALITY_FAST, &pool);
+                const ftq_tensor tv_b = enc_base.view();
+                std::vector<uint8_t> can_payload(static_cast<const uint8_t *>(tv_b.payload),
+                                                 static_cast<const uint8_t *>(tv_b.payload) + tv_b.payload_bytes);
+                const size_t half_pb = can_payload.size() / 2u;
+                std::memcpy(can_payload.data() + half_pb, can_payload.data(), half_pb);
+                std::vector<float> can_scales(R16, 2.0f);
+                ftq_format can_fmt = tv_b.fmt;
+                can_fmt.scale_kind = FTQ_SCALE_FP32;
+                ftq_section_spans sp_can{};
+                sp_can.payload = can_payload.data();
+                sp_can.payload_bytes = can_payload.size();
+                sp_can.scales = can_scales.data();
+                sp_can.scales_bytes = can_scales.size() * sizeof(float);
+                ftq_tensor tv_can{};
+                CCHECK(ftq_tensor_from_sections(&can_fmt, &sp_can, &tv_can) == FTQ_OK, "can sections");
+                ftq_cuda_tensor *cw_can = nullptr;
+                CCHECK(ftq_cuda_tensor_create(ctx_iso, &tv_can, &cw_can) == FTQ_OK, "can cuda create");
+
+                std::vector<float> hx_ovf(C1024), hx_bias(C1024), hb_one(R16, 1.0f);
+                for (uint32_t i = 0; i < 512u; ++i) {
+                    hx_ovf[i] = 4.0e35f;
+                    hx_ovf[512u + i] = -4.0e35f;
+                    hx_bias[i] = 2.6e5f;
+                    hx_bias[512u + i] = -2.6e5f;
+                }
+                float *d_xa = nullptr, *d_xo = nullptr, *d_xb = nullptr, *d_bone = nullptr, *d_ya = nullptr, *d_yo = nullptr, *d_yb = nullptr;
+                CCHECK(cudaMalloc(&d_xa, C1024 * sizeof(float)) == cudaSuccess, "cd malloc xa");
+                CCHECK(cudaMalloc(&d_xo, C1024 * sizeof(float)) == cudaSuccess, "cd malloc xo");
+                CCHECK(cudaMalloc(&d_xb, C1024 * sizeof(float)) == cudaSuccess, "cd malloc xb");
+                CCHECK(cudaMalloc(&d_bone, R16 * sizeof(float)) == cudaSuccess, "cd malloc bone");
+                CCHECK(cudaMalloc(&d_ya, R16 * sizeof(float)) == cudaSuccess, "cd malloc ya");
+                CCHECK(cudaMalloc(&d_yo, R16 * sizeof(float)) == cudaSuccess, "cd malloc yo");
+                CCHECK(cudaMalloc(&d_yb, R16 * sizeof(float)) == cudaSuccess, "cd malloc yb");
+                std::vector<float> hx_unit(C1024, 0.25f), ref_unit(R16, 0.0f);
+                CCHECK(ftq_gemv_f32(&tv_can, hx_unit.data(), ref_unit.data(), nullptr) == FTQ_OK, "cd unit ref");
+                CCHECK(cudaMemcpy(d_xa, hx_unit.data(), C1024 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cd h2d xa");
+                CCHECK(cudaMemcpy(d_xo, hx_ovf.data(), C1024 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cd h2d xo");
+                CCHECK(cudaMemcpy(d_xb, hx_bias.data(), C1024 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cd h2d xb");
+                CCHECK(cudaMemcpy(d_bone, hb_one.data(), R16 * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "cd h2d bone");
+                CCHECK(cudaDeviceSynchronize() == cudaSuccess, "cd h2d sync");
+
+                cudaStream_t stA = nullptr, stB = nullptr;
+                CCHECK(cudaStreamCreateWithFlags(&stA, cudaStreamNonBlocking) == cudaSuccess, "cd stA");
+                CCHECK(cudaStreamCreateWithFlags(&stB, cudaStreamNonBlocking) == cudaSuccess, "cd stB");
+                std::mutex mtx_g;
+                std::condition_variable cv_g;
+                int step_g = 0, worker_rc = 1;
+                std::thread th_b([&]() {
+                    struct NotifyOnExit {
+                        std::mutex &m;
+                        std::condition_variable &cv;
+                        int &step;
+                        ~NotifyOnExit() {
+                            std::lock_guard<std::mutex> lk(m);
+                            step = 2;
+                            cv.notify_all();
+                        }
+                    };
+                    auto run_b = [&]() -> int {
+                        NotifyOnExit notify{mtx_g, cv_g, step_g};
+                        {
+                            std::unique_lock<std::mutex> lk(mtx_g);
+                            cv_g.wait(lk, [&]() { return step_g != 0; });
+                            if (step_g < 0) return 0;
+                        }
+                        CCHECK(cudaSetDevice(0) == cudaSuccess, "thB setDevice");
+                        CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xa, 0, d_ya, 0, H2, stB) == FTQ_OK, "thB cold gemv");
+                        return 0;
+                    };
+                    worker_rc = run_b();
+                });
+                struct ThreadGuard {
+                    std::thread &th;
+                    std::mutex &m;
+                    std::condition_variable &cv;
+                    int &step;
+                    ~ThreadGuard() {
+                        if (th.joinable()) {
+                            {
+                                std::lock_guard<std::mutex> lk(m);
+                                if (step == 0) step = -1;
+                            }
+                            cv.notify_all();
+                            th.join();
+                        }
+                    }
+                } th_guard{th_b, mtx_g, cv_g, step_g};
+                CCHECK(cudaStreamBeginCapture(stA, cudaStreamCaptureModeGlobal) == cudaSuccess, "global cap begin");
+                {
+                    std::lock_guard<std::mutex> lk(mtx_g);
+                    step_g = 1;
+                }
+                cv_g.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(mtx_g);
+                    cv_g.wait(lk, [&]() { return step_g == 2; });
+                }
+                th_b.join();
+                if (worker_rc != 0) {
+                    cudaGraph_t g_abort = nullptr;
+                    (void)cudaStreamEndCapture(stA, &g_abort);
+                    if (g_abort) (void)cudaGraphDestroy(g_abort);
+                    CCHECK(worker_rc == 0, "global cap concurrent cold stream failed");
+                }
+                CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xa, 0, d_yo, 0, H2, stA) == FTQ_OK, "global cap gemv");
+                cudaGraph_t g_global = nullptr;
+                cudaGraphExec_t ex_global = nullptr;
+                CCHECK(cudaStreamEndCapture(stA, &g_global) == cudaSuccess && g_global != nullptr, "global cap end");
+                CCHECK(cudaStreamSynchronize(stB) == cudaSuccess, "thB post-capture sync");
+                CCHECK(cudaGraphInstantiate(&ex_global, g_global, nullptr, nullptr, 0) == cudaSuccess, "global cap inst");
+                CCHECK(cudaGraphLaunch(ex_global, stA) == cudaSuccess, "global cap launch");
+                CCHECK(cudaStreamSynchronize(stA) == cudaSuccess, "global cap sync");
+                std::vector<float> h_chk(R16);
+                for (const float *dp : {d_ya, d_yo}) {
+                    CCHECK(cudaMemcpy(h_chk.data(), dp, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "global d2h");
+                    for (uint32_t i = 0; i < R16; ++i) {
+                        CCHECK(std::fabs(h_chk[i] - ref_unit[i]) <= 1e-2f * (1.0f + std::fabs(ref_unit[i])), "global cap mismatch");
+                    }
+                }
+                cudaGraphExecDestroy(ex_global);
+                cudaGraphDestroy(g_global);
+
+                const std::vector<float> h_sentinel(R16, 77.0f);
+                ftq_epilogue_desc ep_can{};
+                ftq_epilogue_desc_init(&ep_can);
+                ep_can.bias_kind = FTQ_BIAS_BCAST;
+                cudaGraph_t g_can = nullptr;
+                cudaGraphExec_t ex_can = nullptr;
+                CCHECK(cudaStreamBeginCapture(stA, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "can cap begin");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xo, 0, d_yo, 0, H2, stA) == FTQ_OK, "can cap ovf");
+                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, stA) == FTQ_OK, "can cap bias");
+                CCHECK(cudaStreamEndCapture(stA, &g_can) == cudaSuccess && g_can != nullptr, "can cap end");
+                CCHECK(cudaGraphInstantiate(&ex_can, g_can, nullptr, nullptr, 0) == cudaSuccess, "can cap inst");
+                CCHECK(cudaMemcpyAsync(d_yo, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, stA) == cudaSuccess, "can sentinel o");
+                CCHECK(cudaMemcpyAsync(d_yb, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, stA) == cudaSuccess, "can sentinel b");
+                CCHECK(cudaGraphLaunch(ex_can, stA) == cudaSuccess, "can cap launch");
+                CCHECK(cudaStreamSynchronize(stA) == cudaSuccess, "can cap sync");
+                CCHECK(cudaMemcpy(h_chk.data(), d_yo, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "can cap d2h o");
+                for (float v : h_chk) CCHECK(std::isfinite(v) && std::fabs(v) == 0.0f, "can cap ovf mismatch");
+                CCHECK(cudaMemcpy(h_chk.data(), d_yb, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "can cap d2h b");
+                for (float v : h_chk) CCHECK(std::isfinite(v) && std::fabs(v - 1.0f) < 1e-4f, "can cap bias mismatch");
+                cudaGraphExecDestroy(ex_can);
+                cudaGraphDestroy(g_can);
+
+                constexpr int N_OVERFLOW = 18;
+                std::vector<cudaStream_t> st_pool(N_OVERFLOW, nullptr);
+                for (int i = 0; i < N_OVERFLOW; ++i) {
+                    CCHECK(cudaStreamCreateWithFlags(&st_pool[i], cudaStreamNonBlocking) == cudaSuccess, "pool overflow st");
+                    CCHECK(cudaMemcpyAsync(d_yo, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, st_pool[i]) == cudaSuccess, "pool sentinel o");
+                    CCHECK(cudaMemcpyAsync(d_yb, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, st_pool[i]) == cudaSuccess, "pool sentinel b");
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xo, 0, d_yo, 0, H2, st_pool[i]) == FTQ_OK, "pool ovf launch");
+                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, st_pool[i]) == FTQ_OK, "pool bias launch");
+                    CCHECK(cudaStreamSynchronize(st_pool[i]) == cudaSuccess, "pool ovf sync");
+                    CCHECK(cudaMemcpy(h_chk.data(), d_yo, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "pool d2h o");
+                    for (float v : h_chk) CCHECK(std::isfinite(v) && std::fabs(v) == 0.0f, "pool ovf mismatch");
+                    CCHECK(cudaMemcpy(h_chk.data(), d_yb, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "pool d2h b");
+                    for (float v : h_chk) CCHECK(std::isfinite(v) && std::fabs(v - 1.0f) < 1e-4f, "pool bias mismatch");
+                }
+                for (cudaStream_t s : st_pool) cudaStreamDestroy(s);
+                cudaStreamDestroy(stB);
+                cudaStreamDestroy(stA);
+                cudaFree(d_yb); cudaFree(d_yo); cudaFree(d_ya);
+                cudaFree(d_bone); cudaFree(d_xb); cudaFree(d_xo); cudaFree(d_xa);
+                ftq_cuda_tensor_destroy(cw_can);
+                ftq_cuda_destroy(ctx_iso);
+            }
+
+            ftq_cuda_tensor_destroy(cw_r22_p);
+            ftq_cuda_tensor_destroy(cw_r16);
+            ftq_cuda_tensor_destroy(cw_small_g2);
         }
 
         ftq_cuda_tensor_destroy(cw_rot_p);

@@ -1071,6 +1071,338 @@ int ftq_test_cuda_moe(void) {
                 ftq_cuda_moe_table_destroy(tbl_g); cudaFree(d_bg);
                 ftq_cuda_moe_table_destroy(tbl_u); cudaFree(d_bu);
             }
+
+            /* 7c. Fast MoE Decode (T = 1..4, dp4a INT8 / half2) and fused packed gate/up + GLU grouped Prefill (T = 48) */
+            {
+                const uint32_t out_r = 64u, cols = 256u, n_slots = 4u, n_log = 6u, K = 4u;
+                const uint32_t W8 = FTQ_GEMM_ALLOW_W8A8, H2 = FTQ_GEMM_ALLOW_FP16, SKIP = FTQ_MOE_SKIP_MISSING;
+                std::vector<ftq::OwnedTensor> ot_u, ot_g, ot_p32, ot_p16, ot_p22;
+                std::vector<ftq_tensor> tv_u, tv_g, tv_p32, tv_p16, tv_p22;
+                uint8_t *d_bu = nullptr, *d_bg = nullptr, *d_b32 = nullptr, *d_b16 = nullptr, *d_b22 = nullptr;
+                ftq_cuda_moe_table *tbl_u = nullptr, *tbl_g = nullptr, *tbl_p32 = nullptr, *tbl_p16 = nullptr, *tbl_p22 = nullptr;
+                if (build_moe_table(n_slots, out_r, cols, {32u, 32u, 32u, 32u}, 0u, ot_u, tv_u, &d_bu, &tbl_u) != 0) return 1;
+                if (build_moe_table(n_slots, out_r, cols, {32u, 32u, 32u, 32u}, 0u, ot_g, tv_g, &d_bg, &tbl_g) != 0) return 1;
+                if (build_moe_table(n_slots, 2u * out_r, cols, {32u, 32u, 32u, 32u}, 0u, ot_p32, tv_p32, &d_b32, &tbl_p32) != 0) return 1;
+                if (build_moe_table(n_slots, 2u * out_r, cols, {16u, 16u, 16u, 16u}, 0u, ot_p16, tv_p16, &d_b16, &tbl_p16) != 0) return 1;
+                if (build_moe_table(n_slots, 2u * out_r, cols, {22u, 22u, 22u, 22u}, 0u, ot_p22, tv_p22, &d_b22, &tbl_p22) != 0) return 1;
+
+                const std::vector<int32_t> e2s = {2, -1, 0, 3, -1, 1}; /* logical experts 1 & 4 missing */
+                auto make_ids = [&](uint32_t T, bool logical) {
+                    std::vector<int32_t> ids(size_t(T) * K);
+                    for (uint32_t i = 0; i < ids.size(); ++i) {
+                        if (logical) ids[i] = int32_t((i * 5u + 1u) % n_log);
+                        else ids[i] = (i % 7u == 3u) ? -1 : int32_t((i * 3u + i / K) % n_slots);
+                    }
+                    return ids;
+                };
+
+                ftq_epilogue_desc ep{};
+                for (uint32_t T = 1u; T <= 4u; ++T) {
+                    const std::vector<int32_t> ids = make_ids(T, false);
+                    const std::vector<int32_t> lids = make_ids(T, true);
+                    for (uint32_t fl : {W8, H2}) {
+                        const double tol = 3e-3;
+                        /* Plain MoE decode (no epilogue work) routes through ftq_cuda_moe_gemm_f32_device */
+                        ftq_epilogue_desc_init(&ep);
+                        if (run_moe_ex(tbl_u, nullptr, tv_u, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl, false, tol, "moe fast dec plain") != 0) return 1;
+                        if (run_moe_ex(tbl_u, nullptr, tv_u, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl | SKIP, false, tol, "moe fast dec plain skip") != 0) return 1;
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        if (run_moe_ex(tbl_u, nullptr, tv_u, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl, false, tol, "moe fast dec bcast") != 0) return 1;
+                        ep.bias_kind = FTQ_BIAS_EXPERT;
+                        if (run_moe_ex(tbl_u, nullptr, tv_u, nullptr, T, K, 1u, n_log, &e2s, lids,
+                                       out_r, cols, ep, fl | SKIP, false, tol, "moe fast dec expert e2s skip") != 0) return 1;
+                        ep.bias_kind = FTQ_BIAS_FULL;
+                        if (run_moe_ex(tbl_u, nullptr, tv_u, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl, true, tol, "moe fast dec bias==y") != 0) return 1;
+
+                        ftq_epilogue_desc_init(&ep);
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        ep.gate_bias_kind = FTQ_BIAS_EXPERT;
+                        if (run_moe_ex(tbl_p32, nullptr, tv_p32, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl, false, tol, "moe fast dec packed glu") != 0) return 1;
+                        ep.glu_op = FTQ_GLU_GEGLU;
+                        ep.flags |= FTQ_EPILOGUE_PACKED_SWAPPED;
+                        ep.bias_kind = FTQ_BIAS_FULL;
+                        ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                        if (run_moe_ex(tbl_p32, nullptr, tv_p32, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                       out_r, cols, ep, fl | SKIP, false, tol, "moe fast dec packed swapped skip") != 0) return 1;
+                        ep.glu_op = FTQ_GLU_SWIGLU_OAI;
+                        ep.glu_alpha = 1.5f;
+                        ep.glu_limit = 5.0f;
+                        ep.flags = FTQ_EPILOGUE_DEFAULT;
+                        ep.bias_kind = FTQ_BIAS_EXPERT;
+                        ep.gate_bias_kind = FTQ_BIAS_EXPERT;
+                        if (run_moe_ex(tbl_u, tbl_g, tv_u, &tv_g, T, K, 1u, n_log, &e2s, lids,
+                                       out_r, cols, ep, fl, false, tol, "moe fast dec dual expert e2s") != 0) return 1;
+                    }
+                }
+
+                /* Prefill T = 48 (192 pairs, all slots eligible): fused packed GLU on W8A8 (32/2, 32/0) and FP16 (44/0) */
+                {
+                    const uint32_t T = 48u;
+                    const std::vector<int32_t> ids = make_ids(T, false);
+                    const std::vector<int32_t> lids = make_ids(T, true);
+                    struct PfCase { ftq_cuda_moe_table *tbl; const std::vector<ftq_tensor> *tv; uint32_t flags; double tol; const char *tag; };
+                    const PfCase cases[] = {
+                        {tbl_p32, &tv_p32, W8, 1.5e-2, "moe pf glu w8a8 32/2"},
+                        {tbl_p16, &tv_p16, W8, 1.5e-2, "moe pf glu w8a8 32/0"},
+                        {tbl_p22, &tv_p22, H2, 3e-3, "moe pf glu fp16 44/0"},
+                        {tbl_p32, &tv_p32, H2, 3e-3, "moe pf glu w8a8 off fp16 32/2"},
+                        {tbl_p32, &tv_p32, W8 | H2, 1.5e-2, "moe pf glu w8a8|fp16 32/2"},
+                        {tbl_p32, &tv_p32, 0u, 1e-4, "moe pf glu default f32 fallback"},
+                    };
+                    for (const PfCase &pc : cases) {
+                        for (int variant = 0; variant < 4; ++variant) {
+                            ftq_epilogue_desc_init(&ep);
+                            ep.glu_op = (variant & 1) ? FTQ_GLU_SWIGLU_CLAMP : FTQ_GLU_SWIGLU;
+                            if (variant & 1) ep.glu_limit = 4.0f;
+                            ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | ((variant & 1) ? FTQ_EPILOGUE_PACKED_SWAPPED : 0u);
+                            ep.bias_kind = (variant & 2) ? FTQ_BIAS_EXPERT : FTQ_BIAS_BCAST;
+                            ep.gate_bias_kind = (variant & 2) ? FTQ_BIAS_BCAST : FTQ_BIAS_EXPERT;
+                            const uint32_t fl = pc.flags | ((variant == 3) ? SKIP : 0u);
+                            if (variant < 2) {
+                                if (run_moe_ex(pc.tbl, nullptr, *pc.tv, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                               out_r, cols, ep, fl, false, pc.tol, pc.tag) != 0) return 1;
+                            } else {
+                                if (run_moe_ex(pc.tbl, nullptr, *pc.tv, nullptr, T, K, 1u, n_log, &e2s, lids,
+                                               out_r, cols, ep, fl, false, pc.tol, pc.tag) != 0) return 1;
+                            }
+                        }
+                    }
+                    /* T = 16 (64 pairs <= 22 * slots) selects the M_TILE = 32 fused W8A8 kernel */
+                    {
+                        const std::vector<int32_t> ids16 = make_ids(16u, false);
+                        ftq_epilogue_desc_init(&ep);
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        ep.gate_bias_kind = FTQ_BIAS_EXPERT;
+                        for (const PfCase &pc : {cases[0], cases[1]}) {
+                            if (run_moe_ex(pc.tbl, nullptr, *pc.tv, nullptr, 16u, K, 1u, 0u, nullptr, ids16,
+                                           out_r, cols, ep, pc.flags, false, pc.tol, "moe pf glu w8a8 T=16 m32") != 0) return 1;
+                        }
+                    }
+                    /* Unsupported FULL bias declines the fused route and takes the general fallback */
+                    ftq_epilogue_desc_init(&ep);
+                    ep.glu_op = FTQ_GLU_SWIGLU;
+                    ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                    ep.bias_kind = FTQ_BIAS_FULL;
+                    if (run_moe_ex(tbl_p32, nullptr, tv_p32, nullptr, T, K, 1u, 0u, nullptr, ids,
+                                   out_r, cols, ep, W8, false, 1.5e-2, "moe pf glu full bias fallback") != 0) return 1;
+                }
+
+                /* Tall packed table (out_rows 512): decode at T = 4 selects the two-row-tile (TRC = 2) fast kernel */
+                {
+                    const uint32_t out_t = 512u;
+                    std::vector<ftq::OwnedTensor> ot_t;
+                    std::vector<ftq_tensor> tv_t;
+                    uint8_t *d_bt = nullptr;
+                    ftq_cuda_moe_table *tbl_t = nullptr;
+                    if (build_moe_table(n_slots, 2u * out_t, cols, {32u, 32u, 32u, 32u}, 0u, ot_t, tv_t, &d_bt, &tbl_t) != 0) return 1;
+                    const std::vector<int32_t> ids4 = make_ids(4u, false);
+                    for (uint32_t fl : {W8, H2}) {
+                        const double tol = 3e-3;
+                        ftq_epilogue_desc_init(&ep);
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        if (run_moe_ex(tbl_t, nullptr, tv_t, nullptr, 4u, K, 1u, 0u, nullptr, ids4,
+                                       out_t, cols, ep, fl, false, tol, "moe fast dec tall packed glu") != 0) return 1;
+                        ftq_epilogue_desc_init(&ep);
+                        ep.bias_kind = FTQ_BIAS_BCAST;
+                        if (run_moe_ex(tbl_t, nullptr, tv_t, nullptr, 4u, K, 1u, 0u, nullptr, ids4,
+                                       2u * out_t, cols, ep, fl | SKIP, false, tol, "moe fast dec tall bcast skip") != 0) return 1;
+                    }
+                    ftq_cuda_moe_table_destroy(tbl_t);
+                    cudaFree(d_bt);
+                }
+
+                /* ROT_IN-only packed table at T = 48: the fused prefill consumes sorted, rotated activations */
+                {
+                    std::vector<ftq::OwnedTensor> ot_r;
+                    std::vector<ftq_tensor> tv_r;
+                    uint8_t *d_br = nullptr;
+                    ftq_cuda_moe_table *tbl_r = nullptr;
+                    if (build_moe_table(n_slots, 2u * out_r, cols, {32u, 32u, 32u, 32u}, FTQ_F_ROT_IN_128, ot_r, tv_r, &d_br, &tbl_r) != 0) return 1;
+                    const std::vector<int32_t> ids48 = make_ids(48u, false);
+                    /* Rotated W8A8 GLU error matches the unfused grouped route (max per-pair ~2e-2), hence 2.5e-2 */
+                    for (uint32_t fl : {W8, H2, W8 | SKIP}) {
+                        const double tol = (fl & W8) ? 2.5e-2 : 3e-3;
+                        ftq_epilogue_desc_init(&ep);
+                        ep.glu_op = FTQ_GLU_SWIGLU;
+                        ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+                        ep.bias_kind = FTQ_BIAS_EXPERT;
+                        ep.gate_bias_kind = FTQ_BIAS_BCAST;
+                        if (run_moe_ex(tbl_r, nullptr, tv_r, nullptr, 48u, K, 1u, 0u, nullptr, ids48,
+                                       out_r, cols, ep, fl, false, tol, "moe pf glu rot_in") != 0) return 1;
+                    }
+                    ftq_cuda_moe_table_destroy(tbl_r);
+                    cudaFree(d_br);
+                }
+
+                ftq_cuda_moe_table_destroy(tbl_p22); cudaFree(d_b22);
+                ftq_cuda_moe_table_destroy(tbl_p16); cudaFree(d_b16);
+                ftq_cuda_moe_table_destroy(tbl_p32); cudaFree(d_b32);
+                ftq_cuda_moe_table_destroy(tbl_g); cudaFree(d_bg);
+                ftq_cuda_moe_table_destroy(tbl_u); cudaFree(d_bu);
+            }
+
+            /* P1-1 regression: FB=2 with fine_delta=2.0 (step=128 > 85) must not carry across bytes in pf_fine_i8x4<2> */
+            {
+                const uint32_t R_fb = 32u, out_fb = 16u, C_fb = 64u, T_fb = 32u;
+                ftq_format fmt_fb{};
+                ftq_format_init(&fmt_fb, R_fb, C_fb, 32u); /* nc=32, fb=2 */
+                fmt_fb.flags = FTQ_F_CUSTOM_LUT;
+                fmt_fb.lut_kind = FTQ_LUT_INT8_1024;
+                fmt_fb.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt_fb.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt_fb.scale_kind = FTQ_SCALE_FP32;
+                fmt_fb.fine_delta = 2.0f;
+                ftq_buffer_sizes bsz{};
+                CCHECK(ftq_encode_sizes(&fmt_fb, nullptr, &bsz) == FTQ_OK, "fb2 enc sizes");
+                std::vector<uint8_t> pay(bsz.payload_bytes, 0u);
+                ftq_rate_spec sp32{};
+                CCHECK(ftq_rate_info(32u, &sp32) == FTQ_OK && sp32.nc == 32u && sp32.fine_bits == 2u, "fb2 rate32");
+                const size_t n_tiles = bsz.payload_bytes / sp32.tile_bytes;
+                for (size_t ti = 0; ti < n_tiles; ++ti) {
+                    std::memset(pay.data() + ti * sp32.tile_bytes + size_t(sp32.coarse_words) * 4u,
+                                0xAAu, size_t(sp32.fine_words) * 4u); /* fine code=2 -> +64/64 = +1.0 */
+                }
+                std::vector<float> sc(R_fb, 1.0f);
+                std::vector<int8_t> clut(bsz.lut_bytes, 0); /* coarse=0 -> total weight exactly +64 -> 1.0 */
+                ftq_section_spans sp{};
+                sp.payload = pay.data(); sp.payload_bytes = pay.size();
+                sp.scales = sc.data(); sp.scales_bytes = sc.size() * sizeof(float);
+                sp.lut = clut.data(); sp.lut_bytes = clut.size();
+                ftq_tensor tv_fb{};
+                CCHECK(ftq_tensor_from_sections(&fmt_fb, &sp, &tv_fb) == FTQ_OK, "fb2 tv");
+                uint64_t blob_bytes = 0u, written = 0u;
+                CCHECK(ftq_blob_size(&tv_fb, &blob_bytes) == FTQ_OK, "fb2 blob size");
+                std::vector<uint8_t> blob(blob_bytes);
+                CCHECK(ftq_blob_write(&tv_fb, blob.data(), blob.size(), &written) == FTQ_OK, "fb2 blob write");
+                uint8_t *d_blob = nullptr;
+                CCHECK(cudaMalloc(&d_blob, blob.size()) == cudaSuccess, "fb2 malloc");
+                CCHECK(cudaMemcpy(d_blob, blob.data(), blob.size(), cudaMemcpyHostToDevice) == cudaSuccess, "fb2 h2d");
+                ftq_cuda_moe_table *tbl_fb = nullptr;
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, 1u, blob.data(), d_blob, blob_bytes, &tbl_fb) == FTQ_OK, "fb2 tbl");
+
+                std::vector<float> hx(size_t(T_fb) * C_fb, 1.0f), hy_plain(size_t(T_fb) * R_fb), hy_glu(size_t(T_fb) * out_fb);
+                std::vector<int32_t> ids_fb(T_fb, 0);
+                float *dx = nullptr, *dy = nullptr;
+                int32_t *dids = nullptr;
+                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "fb2 dx");
+                CCHECK(cudaMalloc(&dy, size_t(T_fb) * R_fb * sizeof(float)) == cudaSuccess, "fb2 dy");
+                CCHECK(cudaMalloc(&dids, ids_fb.size() * sizeof(int32_t)) == cudaSuccess, "fb2 dids");
+                CCHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "fb2 hx");
+                CCHECK(cudaMemcpy(dids, ids_fb.data(), ids_fb.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "fb2 dids h2d");
+
+                ftq_moe_gemm_desc mdesc{};
+                mdesc.struct_size = sizeof(ftq_moe_gemm_desc);
+                mdesc.n_tokens = T_fb;
+                mdesc.top_k = 1u;
+                mdesc.n_x_slots = 1u;
+                mdesc.ids_slot_stride_bytes = sizeof(int32_t);
+                mdesc.ids_token_stride_bytes = sizeof(int32_t);
+                mdesc.x_slot_stride_bytes = size_t(C_fb) * sizeof(float);
+                mdesc.x_token_stride_bytes = size_t(C_fb) * sizeof(float);
+                mdesc.y_slot_stride_bytes = size_t(R_fb) * sizeof(float);
+                mdesc.y_token_stride_bytes = size_t(R_fb) * sizeof(float);
+                mdesc.flags = FTQ_GEMM_ALLOW_W8A8;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_fb, &mdesc, dids, nullptr, dx, dy, stream) == FTQ_OK, "fb2 plain");
+                CCHECK(cudaMemcpyAsync(hy_plain.data(), dy, hy_plain.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fb2 d2h plain");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "fb2 sync plain");
+                for (float v : hy_plain) CCHECK(std::fabs(v - float(C_fb)) < 1e-3f, "fb2 step128 plain exact");
+
+                ftq_epilogue_desc ep_fb{};
+                ftq_epilogue_desc_init(&ep_fb);
+                ep_fb.glu_op = FTQ_GLU_SWIGLU;
+                ep_fb.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                mdesc.y_slot_stride_bytes = size_t(out_fb) * sizeof(float);
+                mdesc.y_token_stride_bytes = size_t(out_fb) * sizeof(float);
+                CCHECK(ftq_cuda_moe_gemm_f32_device_ex(ctx, tbl_fb, nullptr, &mdesc, dids, nullptr, dx,
+                                                       nullptr, nullptr, &ep_fb, dy, stream) == FTQ_OK, "fb2 glu");
+                CCHECK(cudaMemcpyAsync(hy_glu.data(), dy, hy_glu.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fb2 d2h glu");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "fb2 sync glu");
+                const float exp_glu = (float(C_fb) / (1.0f + std::exp(-float(C_fb)))) * float(C_fb);
+                for (float v : hy_glu) CCHECK(std::fabs(v - exp_glu) <= 1e-3f * exp_glu, "fb2 step128 glu exact");
+
+                cudaFree(dids); cudaFree(dy); cudaFree(dx);
+                ftq_cuda_moe_table_destroy(tbl_fb);
+                cudaFree(d_blob);
+            }
+
+            /* P1-3 regression: K=133152 (> 133120 W8A8 single-warp INT32 limit) must fall back cleanly without INT32 wrap */
+            {
+                const uint32_t R_k = 16u, C_k = 133152u, T_k = 16u;
+                ftq_format fmt_k{};
+                ftq_format_init(&fmt_k, R_k, C_k, 16u); /* nc=32, fb=0 */
+                fmt_k.flags = FTQ_F_CUSTOM_LUT;
+                fmt_k.lut_kind = FTQ_LUT_INT8_512;
+                fmt_k.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt_k.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt_k.scale_kind = FTQ_SCALE_FP32;
+                ftq_buffer_sizes bsz{};
+                CCHECK(ftq_encode_sizes(&fmt_k, nullptr, &bsz) == FTQ_OK, "k133152 enc sizes");
+                std::vector<uint8_t> pay(bsz.payload_bytes, 0u);
+                std::vector<float> sc(R_k, 1.0f);
+                std::vector<int8_t> clut(bsz.lut_bytes, 0);
+                clut[0] = 127; clut[1] = 127;
+                ftq_section_spans sp{};
+                sp.payload = pay.data(); sp.payload_bytes = pay.size();
+                sp.scales = sc.data(); sp.scales_bytes = sc.size() * sizeof(float);
+                sp.lut = clut.data(); sp.lut_bytes = clut.size();
+                ftq_tensor tv_k{};
+                CCHECK(ftq_tensor_from_sections(&fmt_k, &sp, &tv_k) == FTQ_OK, "k133152 tv");
+                uint64_t blob_bytes = 0u, written = 0u;
+                CCHECK(ftq_blob_size(&tv_k, &blob_bytes) == FTQ_OK, "k133152 blob size");
+                std::vector<uint8_t> blob(blob_bytes);
+                CCHECK(ftq_blob_write(&tv_k, blob.data(), blob.size(), &written) == FTQ_OK, "k133152 blob write");
+                uint8_t *d_blob = nullptr;
+                CCHECK(cudaMalloc(&d_blob, blob.size()) == cudaSuccess, "k133152 malloc");
+                CCHECK(cudaMemcpy(d_blob, blob.data(), blob.size(), cudaMemcpyHostToDevice) == cudaSuccess, "k133152 h2d");
+                ftq_cuda_moe_table *tbl_k = nullptr;
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, 1u, blob.data(), d_blob, blob_bytes, &tbl_k) == FTQ_OK, "k133152 tbl");
+
+                std::vector<float> hx(size_t(T_k) * C_k, 1.0f), hy(size_t(T_k) * R_k);
+                std::vector<int32_t> ids_k(T_k, 0);
+                float *dx = nullptr, *dy = nullptr;
+                int32_t *dids = nullptr;
+                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "k133152 dx");
+                CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, "k133152 dy");
+                CCHECK(cudaMalloc(&dids, ids_k.size() * sizeof(int32_t)) == cudaSuccess, "k133152 dids");
+                CCHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "k133152 hx");
+                CCHECK(cudaMemcpy(dids, ids_k.data(), ids_k.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "k133152 dids");
+
+                ftq_moe_gemm_desc mdesc{};
+                mdesc.struct_size = sizeof(ftq_moe_gemm_desc);
+                mdesc.n_tokens = T_k;
+                mdesc.top_k = 1u;
+                mdesc.n_x_slots = 1u;
+                mdesc.ids_slot_stride_bytes = sizeof(int32_t);
+                mdesc.ids_token_stride_bytes = sizeof(int32_t);
+                mdesc.x_slot_stride_bytes = size_t(C_k) * sizeof(float);
+                mdesc.x_token_stride_bytes = size_t(C_k) * sizeof(float);
+                mdesc.y_slot_stride_bytes = size_t(R_k) * sizeof(float);
+                mdesc.y_token_stride_bytes = size_t(R_k) * sizeof(float);
+                const float expected = float(C_k) * (127.0f / 64.0f);
+                for (uint32_t fl : {uint32_t(FTQ_GEMM_ALLOW_W8A8), uint32_t(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)}) {
+                    mdesc.flags = fl;
+                    CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_k, &mdesc, dids, nullptr, dx, dy, stream) == FTQ_OK, "k133152 gemm");
+                    CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "k133152 d2h");
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "k133152 sync");
+                    for (float v : hy) {
+                        CCHECK(std::fabs(v - expected) <= 5e-3f * expected, "k133152 positive non-wrapped output");
+                    }
+                }
+                cudaFree(dids); cudaFree(dy); cudaFree(dx);
+                ftq_cuda_moe_table_destroy(tbl_k);
+                cudaFree(d_blob);
+            }
         }
     }
 

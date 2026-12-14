@@ -127,8 +127,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
             }
             __syncthreads();
             if (tid == 0u) {
-                __threadfence();
-                unsigned old = atomicAdd(&splitk_counters[tr], 1u);
+                unsigned old = atomic_inc_acq_rel_gpu(&splitk_counters[tr]);
                 bool last = (old == gridDim.y - 1u);
                 if (last) atomicExch(&splitk_counters[tr], 0u);
                 is_last_cta = last ? 1u : 0u;
@@ -145,8 +144,8 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
                     write_value(y + row, total * w.scales[row]);
                 }
             }
-            return;
         }
+        return;
     }
     if (tr_valid && warp == 0u && lane < 16u) {
         unsigned row = tr * 16u + r;
@@ -154,14 +153,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
             float sum = 0.0f;
             #pragma unroll
             for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
-            float val = sum * w.scales[row];
-            if constexpr (SplitK) {
-                if constexpr (std::is_same<Y, float>::value) {
-                    atomicAdd(reinterpret_cast<float *>(y + row), val);
-                }
-            } else {
-                write_value(y + row, val);
-            }
+            write_value(y + row, sum * w.scales[row]);
         }
     }
 }
@@ -1059,46 +1051,44 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
     }
     const unsigned tr_count = pr / 16u;
     if constexpr (std::is_same<Y, float>::value) {
-        if (sm_count > 0u) {
+        const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 256u);
+        if (pool_ok && sm_count > 0u) {
             const unsigned pairs = v.pc / 32u;
             const unsigned rem = tr_count % sm_count;
-            const bool ring_ok = ctx && ctx->splitk_partials.p && ctx->splitk_counters.p &&
-                                 tr_count <= ftq_cuda_ctx::splitk_max_tr;
-            const bool bad_tail = std::is_same<X, float>::value && ring_ok &&
-                                  (tr_count > sm_count) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
+            const bool bad_tail = std::is_same<X, float>::value &&
+                                  (tr_count > sm_count * 2u) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
             const bool want_splitk = std::is_same<X, float>::value
-                ? ((tr_count < sm_count || bad_tail) && pairs >= 32u)
+                ? ((tr_count <= sm_count * 2u || bad_tail) && pairs >= 32u)
                 : (tr_count < sm_count * 3u && pairs >= 16u && tr_count * pairs >= 2048u);
             if (want_splitk) {
                 const unsigned want = std::is_same<X, float>::value
-                    ? ((tr_count < sm_count) ? ((sm_count * 4u + tr_count - 1u) / tr_count) : 2u)
+                    ? ((tr_count <= sm_count * 2u) ? ((sm_count * 4u + tr_count - 1u) / tr_count) : 2u)
                     : ((sm_count * 4u + tr_count - 1u) / tr_count);
                 const unsigned max_sk = std::is_same<X, float>::value
-                    ? ((tr_count < sm_count / 4u) ? 8u : 4u)
+                    ? ((tr_count <= sm_count / 2u) ? 8u : 4u)
                     : 8u;
                 const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
                 if (split_k >= 2u) {
-                    if (ctx && ctx->splitk_partials.p && ctx->splitk_counters.p &&
-                        tr_count <= ftq_cuda_ctx::splitk_max_tr && split_k <= ftq_cuda_ctx::splitk_max_k) {
-                        const uint32_t slot = ctx->splitk_ring.fetch_add(1u, std::memory_order_relaxed) &
-                                              (ftq_cuda_ctx::splitk_ring_slots - 1u);
-                        constexpr size_t slot_p_elems =
-                            size_t(ftq_cuda_ctx::splitk_max_tr) * ftq_cuda_ctx::splitk_max_k * 16u;
-                        constexpr size_t slot_c_elems = size_t(ftq_cuda_ctx::splitk_max_tr);
-                        float *slot_p = ctx->splitk_partials.p + size_t(slot) * slot_p_elems;
-                        uint32_t *slot_c = ctx->splitk_counters.p + size_t(slot) * slot_c_elems;
+                    SplitKScratch sk{};
+                    bool acquired = false;
+                    FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, tr_count, split_k, 16u, &sk, &acquired, stream));
+                    if (acquired) {
                         return dispatch_gemv_h2_rate<true, 4>(
-                            v, dim3(tr_count, split_k), x, nx, y, ny, stream, slot_p, slot_c);
+                            v, dim3(tr_count, split_k), x, nx, y, ny, stream, sk.partials, sk.counters);
                     }
-                    FTQ_CUDA_RETURN_IF_ERROR(cudaMemsetAsync(y, 0, size_t(ny) * sizeof(float), stream));
-                    return dispatch_gemv_h2_rate<true, 4>(v, dim3(tr_count, split_k), x, nx, y, ny, stream);
                 }
             }
         }
     }
     if constexpr (std::is_same<X, float>::value) {
-        const bool use_w8 = (v.pc >= 1024u) && (sm_count == 0u || tr_count <= sm_count * 6u);
-        if (use_w8) return dispatch_gemv_h2_rate<false, 8>(v, dim3(tr_count), x, nx, y, ny, stream);
+        if (v.pc >= 1024u) {
+            if (sm_count > 0u && tr_count <= sm_count * 2u) {
+                return dispatch_gemv_h2_rate<false, 16>(v, dim3(tr_count), x, nx, y, ny, stream);
+            }
+            if (sm_count == 0u || tr_count <= sm_count * 6u) {
+                return dispatch_gemv_h2_rate<false, 8>(v, dim3(tr_count), x, nx, y, ny, stream);
+            }
+        }
     }
     return dispatch_gemv_h2_rate<false, 4>(v, dim3(tr_count), x, nx, y, ny, stream);
 }
