@@ -995,6 +995,249 @@ int ftq_test_cuda_gemm_f32(void) {
         ftq_cuda_tensor_destroy(cw_small_p);
         ftq_cuda_tensor_destroy(cw_small_g);
         ftq_cuda_tensor_destroy(cw_small);
+
+        /* Regression E: sm_89 dense FP16 accumulation overflow guard (N=8192, K=256, B=64, max_abs_w=64, x=8) */
+        {
+            const uint32_t R_ovf = 8192u, C_ovf = 256u, B_ovf = 64u;
+            ftq_format fmt{};
+            ftq_format_init(&fmt, R_ovf, C_ovf, FTQ_BPW_2_000); /* nc=32, fb=0 */
+            fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+            fmt.lut_kind = FTQ_LUT_FP16_1024;
+            fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+            fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+            fmt.scale_kind = FTQ_SCALE_FP32;
+
+            ftq_buffer_sizes sz{};
+            ftq_encode_sizes(&fmt, nullptr, &sz);
+            std::vector<uint8_t> payload(sz.payload_bytes, 0u);
+            std::vector<uint8_t> custom_lut(sz.lut_bytes, 0u);
+            const uint16_t h64 = f32_to_f16(64.0f);
+            for (size_t off = 0; off + 2u <= custom_lut.size(); off += 2u) {
+                std::memcpy(custom_lut.data() + off, &h64, 2u);
+            }
+            std::vector<float> scales(R_ovf);
+            for (uint32_t r = 0u; r < R_ovf; ++r) scales[r] = 0.5f + 0.01f * float(r % 13u);
+
+            ftq_tensor tv_ovf{};
+            tv_ovf.fmt = fmt;
+            tv_ovf.payload = payload.data();
+            tv_ovf.payload_bytes = payload.size();
+            tv_ovf.scales = scales.data();
+            tv_ovf.scales_bytes = scales.size() * sizeof(float);
+            tv_ovf.lut = custom_lut.data();
+
+            ftq_cuda_tensor *ct_ovf = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_ovf, &ct_ovf) == FTQ_OK, "fp16 accum ovf create");
+
+            std::vector<float> hx(size_t(B_ovf) * C_ovf), hy(size_t(B_ovf) * R_ovf, 0.0f), ref_y(size_t(B_ovf) * R_ovf, 0.0f);
+            for (uint32_t m = 0u; m < B_ovf; ++m) {
+                const float xv = (m & 1u) ? 7.5f : 8.0f;
+                for (uint32_t c = 0u; c < C_ovf; ++c) hx[size_t(m) * C_ovf + c] = xv;
+            }
+            CCHECK(ftq_gemm_f32(&tv_ovf, B_ovf, hx.data(), ptrdiff_t(C_ovf * sizeof(float)),
+                                ref_y.data(), ptrdiff_t(R_ovf * sizeof(float)), nullptr) == FTQ_OK, "fp16 accum ovf cpu ref");
+
+            float *dx = nullptr, *dy = nullptr;
+            CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "fp16 accum ovf dx");
+            CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, "fp16 accum ovf dy");
+            CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "fp16 accum ovf h2d");
+            CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_ovf, B_ovf, dx, 0, dy, 0, FTQ_GEMM_ALLOW_FP16, stream) == FTQ_OK, "fp16 accum ovf gemm");
+            CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "fp16 accum ovf d2h");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "fp16 accum ovf sync");
+
+            for (uint32_t m = 0u; m < B_ovf; ++m) {
+                double err2 = 0.0, norm2 = 0.0;
+                for (uint32_t r = 0u; r < R_ovf; ++r) {
+                    float gv = hy[size_t(m) * R_ovf + r];
+                    CCHECK(std::isfinite(gv), "fp16 accum ovf output finite");
+                    double rv = double(ref_y[size_t(m) * R_ovf + r]);
+                    double d = double(gv) - rv;
+                    err2 += d * d;
+                    norm2 += rv * rv;
+                }
+                CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < 3e-3, "fp16 accum ovf matches CPU ref");
+            }
+
+            cudaFree(dy);
+            cudaFree(dx);
+            ftq_cuda_tensor_destroy(ct_ovf);
+        }
+
+        /* Regression F: tiny normal W8A8 input (amax = ldexpf(1.0f, -123)) distinguishes amax vs amax/2 */
+        {
+            const uint32_t R_t = 32u, C_t = 128u, B_t = 4u;
+            std::vector<float> W_t(size_t(R_t) * C_t);
+            for (size_t i = 0; i < W_t.size(); ++i) W_t[i] = 0.75f + 0.25f * std::sin(float(i * 13u + 7u));
+            auto enc_t = ftq::encode_f32(W_t.data(), R_t, C_t, FTQ_BPW_4_000, 0u, FTQ_QUALITY_FAST,
+                                         &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+            const ftq_tensor tv_t = enc_t.view();
+            ftq_cuda_tensor *ct_t = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_t, &ct_t) == FTQ_OK, "tiny w8a8 create");
+            CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_t) == 1, "tiny w8a8 eligible");
+
+            const float amax = ldexpf(1.0f, -123);
+            std::vector<float> hx(size_t(B_t) * C_t, 0.0f), hy(size_t(B_t) * R_t, 0.0f), ref_y(size_t(B_t) * R_t, 0.0f);
+            for (uint32_t c = 0u; c < C_t; ++c) {
+                hx[0u * C_t + c] = amax;
+                hx[1u * C_t + c] = amax * 0.5f;
+                hx[2u * C_t + c] = (c < C_t / 2u) ? amax : (amax * 0.5f);
+                hx[3u * C_t + c] = (c < C_t / 2u) ? amax : 0.0f;
+            }
+            CCHECK(ftq_gemm_f32(&tv_t, B_t, hx.data(), ptrdiff_t(C_t * sizeof(float)),
+                                ref_y.data(), ptrdiff_t(R_t * sizeof(float)), nullptr) == FTQ_OK, "tiny w8a8 cpu ref");
+
+            float *dx = nullptr, *dy = nullptr;
+            CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "tiny w8a8 dx");
+            CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, "tiny w8a8 dy");
+            CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "tiny w8a8 h2d");
+            CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_t, B_t, dx, 0, dy, 0, FTQ_GEMM_ALLOW_W8A8, stream) == FTQ_OK, "tiny w8a8 gemm");
+            CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "tiny w8a8 d2h");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "tiny w8a8 sync");
+
+            for (uint32_t m = 0u; m < B_t; ++m) {
+                double err2 = 0.0, norm2 = 0.0;
+                for (uint32_t r = 0u; r < R_t; ++r) {
+                    float gv = hy[size_t(m) * R_t + r];
+                    CCHECK(std::isfinite(gv) && gv > 0.0f, "tiny w8a8 output finite and positive");
+                    double rv = double(ref_y[size_t(m) * R_t + r]);
+                    double d = double(gv) - rv;
+                    err2 += d * d;
+                    norm2 += rv * rv;
+                }
+                CCHECK(std::sqrt(err2 / (norm2 + 1e-100)) < 2e-2, "tiny w8a8 matches CPU ref");
+            }
+            for (uint32_t r = 0u; r < R_t; ++r) {
+                const float y0 = hy[0u * R_t + r];
+                const float y1 = hy[1u * R_t + r];
+                const float y2 = hy[2u * R_t + r];
+                const float y3 = hy[3u * R_t + r];
+                CCHECK(std::fabs(y0 - y1) > 0.25f * std::fabs(y0), "tiny w8a8 distinguishes amax row vs amax/2 row");
+                CCHECK(std::fabs(y0 - y2) > 0.1f * std::fabs(y0), "tiny w8a8 distinguishes amax vs amax/2 within row");
+                CCHECK(std::fabs(y0 - y3) > 0.25f * std::fabs(y0), "tiny w8a8 preserves zero vs amax");
+            }
+
+            cudaFree(dy);
+            cudaFree(dx);
+            ftq_cuda_tensor_destroy(ct_t);
+        }
+
+        /* Regression G: FTQ_VERIFY_I8_OVERFLOW=OFF W8A8 coarse+fine (+127 + 1) saturates to +127 (no -128 wrap) */
+        {
+            for (uint16_t rq3 : {uint16_t(24u), uint16_t(32u)}) {
+                for (uint32_t R_sat : {uint32_t(32u), uint32_t(4096u)}) {
+                    const uint32_t C_sat = 64u;
+                    const uint32_t B_sat = (R_sat > 32u) ? 128u : 16u;
+                    ftq_format fmt_s{};
+                    ftq_format_init(&fmt_s, R_sat, C_sat, rq3);
+                    fmt_s.flags = FTQ_FLAG_CUSTOM_LUT;
+                    fmt_s.lut_kind = FTQ_LUT_INT8_1024;
+                    fmt_s.lut_id = FTQ_LUT_ID_CUSTOM;
+                    fmt_s.lut_version = FTQ_LUT_VER_CUSTOM;
+                    fmt_s.scale_kind = FTQ_SCALE_FP32;
+                    fmt_s.fine_delta = 1.0f / 32.0f; /* half_step = 1 */
+                    ftq_buffer_sizes bsz{};
+                    CCHECK(ftq_encode_sizes(&fmt_s, nullptr, &bsz) == FTQ_OK, "sat127 enc sizes");
+                    ftq_rate_spec spr{};
+                    CCHECK(ftq_rate_info(rq3, &spr) == FTQ_OK, "sat127 rate info");
+                    std::vector<uint8_t> pay(bsz.payload_bytes, 0u);
+                    const size_t n_tiles = bsz.payload_bytes / spr.tile_bytes;
+                    for (size_t ti = 0; ti < n_tiles; ++ti) {
+                        std::memset(pay.data() + ti * spr.tile_bytes + size_t(spr.coarse_words) * 4u,
+                                    0xFFu, size_t(spr.fine_words) * 4u); /* max fine code (+1 for FB=1, +3 for FB=2) */
+                    }
+                    std::vector<int8_t> clut(bsz.lut_bytes, 127);
+                    std::vector<float> sc(R_sat, 64.0f);
+                    ftq_tensor tv_s{};
+                    tv_s.fmt = fmt_s;
+                    tv_s.payload = pay.data();
+                    tv_s.payload_bytes = pay.size();
+                    tv_s.scales = sc.data();
+                    tv_s.scales_bytes = sc.size() * sizeof(float);
+                    tv_s.lut = clut.data();
+
+                    ftq_cuda_tensor *ct_s = nullptr;
+                    CCHECK(ftq_cuda_tensor_create(ctx, &tv_s, &ct_s) == FTQ_OK, "sat127 create");
+                    std::vector<float> hx(size_t(B_sat) * C_sat, 1.0f), hy(size_t(B_sat) * R_sat, 0.0f);
+                    float *dx = nullptr, *dy = nullptr;
+                    CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, "sat127 dx");
+                    CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, "sat127 dy");
+                    CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, "sat127 h2d");
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_s, B_sat, dx, 0, dy, 0, FTQ_GEMM_ALLOW_W8A8, stream) == FTQ_OK, "sat127 gemm");
+                    CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "sat127 d2h");
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "sat127 sync");
+
+#if !defined(FTQ_VERIFY_I8_OVERFLOW)
+                    CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_s) == 1, "sat127 eligible when verify=OFF");
+                    const float expected = 127.0f * float(C_sat);
+#else
+                    CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_s) == 0, "sat127 ineligible when verify=ON");
+                    const float expected = float(127 + ((rq3 == 24u) ? 1 : 3)) * float(C_sat);
+#endif
+                    for (float v : hy) {
+                        CCHECK(std::isfinite(v) && v > 0.0f, "sat127 positive non-wrapped output");
+                        CCHECK(std::fabs(v - expected) <= 1e-2f * expected, "sat127 exact value");
+                    }
+                    cudaFree(dy);
+                    cudaFree(dx);
+                    ftq_cuda_tensor_destroy(ct_s);
+                }
+            }
+        }
+
+        /* Regression H: W8A8 extreme w_scale FTZ (2^-124) & complementary scale (2^120 * 2^-100) */
+        {
+            for (uint32_t R_ex : {uint32_t(32u), uint32_t(4096u)}) {
+                const uint32_t C_ex = 64u;
+                const uint32_t B_ex = (R_ex > 32u) ? 128u : 16u;
+                ftq_format fmt_ex{};
+                ftq_format_init(&fmt_ex, R_ex, C_ex, 16u); /* nc=32, fb=0 */
+                fmt_ex.flags = FTQ_FLAG_CUSTOM_LUT;
+                fmt_ex.lut_kind = FTQ_LUT_INT8_1024;
+                fmt_ex.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt_ex.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt_ex.scale_kind = FTQ_SCALE_FP32;
+                ftq_buffer_sizes bsz{};
+                CCHECK(ftq_encode_sizes(&fmt_ex, nullptr, &bsz) == FTQ_OK, "w8a8 ex enc sizes");
+                std::vector<uint8_t> pay(bsz.payload_bytes, 0u);
+                std::vector<int8_t> clut(bsz.lut_bytes, 64); /* +64/64 = +1.0 per element */
+
+                const struct { float w_sc; float x_v; const char *tag; } cases[2] = {
+                    {std::ldexp(1.0f, -124), 1.0f, "w8a8 tiny w_scale 2^-124"},
+                    {std::ldexp(1.0f, 120), std::ldexp(1.0f, -100), "w8a8 comp scales 2^120 * 2^-100"},
+                };
+                for (const auto &cs_ex : cases) {
+                    std::vector<float> sc(R_ex, cs_ex.w_sc);
+                    ftq_tensor tv_ex{};
+                    tv_ex.fmt = fmt_ex;
+                    tv_ex.payload = pay.data();
+                    tv_ex.payload_bytes = pay.size();
+                    tv_ex.scales = sc.data();
+                    tv_ex.scales_bytes = sc.size() * sizeof(float);
+                    tv_ex.lut = clut.data();
+
+                    ftq_cuda_tensor *ct_ex = nullptr;
+                    CCHECK(ftq_cuda_tensor_create(ctx, &tv_ex, &ct_ex) == FTQ_OK, cs_ex.tag);
+                    CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct_ex) == 1, cs_ex.tag);
+                    std::vector<float> hx(size_t(B_ex) * C_ex, cs_ex.x_v), hy(size_t(B_ex) * R_ex, 0.0f);
+                    float *dx = nullptr, *dy = nullptr;
+                    CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, cs_ex.tag);
+                    CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, cs_ex.tag);
+                    CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, cs_ex.tag);
+                    CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_ex, B_ex, dx, 0, dy, 0, FTQ_GEMM_ALLOW_W8A8, stream) == FTQ_OK, cs_ex.tag);
+                    CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, cs_ex.tag);
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, cs_ex.tag);
+
+                    const double expected = double(C_ex) * double(cs_ex.w_sc) * double(cs_ex.x_v);
+                    for (float v : hy) {
+                        CCHECK(std::isfinite(v) && v > 0.0f, cs_ex.tag);
+                        CCHECK(std::fabs(double(v) - expected) <= 2e-2 * expected, cs_ex.tag);
+                    }
+                    cudaFree(dy);
+                    cudaFree(dx);
+                    ftq_cuda_tensor_destroy(ct_ex);
+                }
+            }
+        }
     }
 
     cudaStreamDestroy(stream);

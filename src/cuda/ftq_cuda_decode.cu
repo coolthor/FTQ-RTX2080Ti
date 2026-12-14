@@ -71,6 +71,18 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
         unsigned n_coarse = rate.nc >> 1;
         float half_range = rate.fine_bits ? 0.5f * ((1u << rate.fine_bits) - 1u) : 0.0f;
         bool row_eligible = (i8_grid_mode == 1u) || (i8_grid_mode == 2u && tile_row_i8_grid_eligible[tr] != 0u);
+#if !defined(FTQ_VERIFY_I8_OVERFLOW)
+        if (row_eligible) {
+            if (threadIdx.x < 16u) {
+                unsigned row = tr * 16u + threadIdx.x;
+                if (row < rows) {
+                    out_scales[row] = mul_ieee(w.scales[row], ftq_internal::FTQ_INT8_DYADIC_SCALE);
+                    out_inv[row] = -1.0f;
+                }
+            }
+            continue;
+        }
+#endif
         if (threadIdx.x == 0u) smem_ovf_mask = 0u;
         if (threadIdx.x < 16u) {
             smem_row_mx_bits[threadIdx.x] = 0u;
@@ -80,7 +92,7 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
         __syncthreads();
 
         unsigned local_ovf = 0u;
-        float local_mx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        unsigned local_mx_bits[4] = {0u, 0u, 0u, 0u};
         for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
             const uint32_t *words = reinterpret_cast<const uint32_t *>(
                 w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
@@ -108,8 +120,8 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
                         if (col0 < cols && (qa < -127 || qa > 127)) local_ovf |= (1u << r);
                         if (col0 + 1u < cols && (qb < -127 || qb > 127)) local_ovf |= (1u << r);
                     }
-                    if (col0 < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(a, rscale)));
-                    if (col0 + 1u < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(b, rscale)));
+                    if (col0 < cols) local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], mul_ieee(a, rscale));
+                    if (col0 + 1u < cols) local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], mul_ieee(b, rscale));
                 }
             }
         }
@@ -120,11 +132,11 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
         }
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            float mx = local_mx[k];
+            unsigned mx_bits = local_mx_bits[k];
             #pragma unroll
-            for (int d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+            for (int d = 4; d; d >>= 1) mx_bits = max_u32_bits(mx_bits, __shfl_xor_sync(full, mx_bits, d));
             unsigned r = r0 + 4u * k;
-            if (i == 0u && (tr * 16u + r) < rows) atomicMax(&smem_row_mx_bits[r], __float_as_uint(mx));
+            if (i == 0u && (tr * 16u + r) < rows) atomicMax(&smem_row_mx_bits[r], mx_bits);
         }
         __syncthreads();
 
@@ -137,10 +149,12 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
                     out_scales[row] = mul_ieee(smem_row_rscale[r], ftq_internal::FTQ_INT8_DYADIC_SCALE);
                     out_inv[row] = -1.0f;
                 } else {
-                    float mx = __uint_as_float(smem_row_mx_bits[r]);
-                    float scale = __fdiv_rn(mx, 127.0f);
+                    unsigned umx = smem_row_mx_bits[r];
+                    float mx = __uint_as_float(umx);
+                    float scale = sym_i8_scale_from_amax(mx);
                     out_scales[row] = scale;
-                    out_inv[row] = (scale > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+                    /* Non-FTZ sentinel: tiny amax < 2^-116 stores -mx (detected via sign+nonzero bits). */
+                    out_inv[row] = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
                 }
             }
         }
@@ -228,12 +242,21 @@ __global__ void decode_i8_cached_t(
                         }
                     }
                     float inv = inv_k[k];
-                    float qa_f = (inv < 0.0f) ? mul_ieee(a, 64.0f) : mul_ieee(mul_ieee(a, sc_k[k]), inv);
-                    float qb_f = (inv < 0.0f) ? mul_ieee(b, 64.0f) : mul_ieee(mul_ieee(b, sc_k[k]), inv);
-                    ca8 = int8_t(max(-127, min(127, __float2int_rn(qa_f))));
-                    cb8 = int8_t(max(-127, min(127, __float2int_rn(qb_f))));
+                    unsigned uinv = __float_as_uint(inv);
+                    if (inv <= -0.5f) {
+                        ca8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(a, 64.0f)))));
+                        cb8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(b, 64.0f)))));
+                    } else if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
+                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
+                        cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
+                    } else {
+                        ca8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(mul_ieee(a, sc_k[k]), inv)))));
+                        cb8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(mul_ieee(b, sc_k[k]), inv)))));
+                    }
                 }
-                write_i8x4_warp(dst + ptrdiff_t(row) * dst_stride, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
+                int8_t *dst_r = (row < rows) ? (dst + ptrdiff_t(row) * dst_stride) : dst;
+                write_i8x4_warp(dst_r, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
             }
         }
     }
@@ -314,7 +337,8 @@ __global__ void decode_i8_grid_codes_t(
                     ca8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(a, 64.0f)))));
                     cb8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(b, 64.0f)))));
                 }
-                write_i8x4_warp(dst + ptrdiff_t(row) * dst_stride, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
+                int8_t *dst_r = (row < rows) ? (dst + ptrdiff_t(row) * dst_stride) : dst;
+                write_i8x4_warp(dst_r, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
             }
         }
     }
@@ -360,6 +384,7 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
         if (threadIdx.x == 0u) smem_ovf_mask = 0u;
         if (threadIdx.x < 16u) {
             smem_row_mx_bits[threadIdx.x] = 0u;
+            smem_row_inv[threadIdx.x] = 0.0f;
             unsigned row = tr * 16u + threadIdx.x;
             float rsc = (row < rows) ? w.scales[row] : 0.0f;
             smem_row_rscale[threadIdx.x] = rsc;
@@ -371,7 +396,7 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
         for (unsigned k = 0; k < 4u; ++k) sc_k[k] = smem_row_rscale[r0 + 4u * k];
 
         unsigned local_ovf = 0u;
-        float local_mx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        unsigned local_mx_bits[4] = {0u, 0u, 0u, 0u};
         for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
             const uint32_t *words = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc) * tile_bytes);
             uint32_t w_lane = load_coarse_word_warp_t<NC_STATIC>(words, n_coarse, lane);
@@ -404,16 +429,17 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
                     unsigned col0 = tc * 16u + 2u * i;
                     if (col0 < cols) {
                         if (qa < -127 || qa > 127) local_ovf |= (1u << r);
-                        local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(a, sc_k[k])));
+                        local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], mul_ieee(a, sc_k[k]));
                     }
                     if (col0 + 1u < cols) {
                         if (qb < -127 || qb > 127) local_ovf |= (1u << r);
-                        local_mx[k] = fmaxf(local_mx[k], fabsf(mul_ieee(b, sc_k[k])));
+                        local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], mul_ieee(b, sc_k[k]));
                     }
                     ca8 = int8_t(max(-127, min(127, qa)));
                     cb8 = int8_t(max(-127, min(127, qb)));
                 }
-                write_i8x4_warp(dst + ptrdiff_t(row) * dst_stride, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
+                int8_t *dst_r = (row < rows) ? (dst + ptrdiff_t(row) * dst_stride) : dst;
+                write_i8x4_warp(dst_r, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
             }
         }
         #pragma unroll
@@ -426,11 +452,11 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
 
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            float mx = local_mx[k];
+            unsigned mx_bits = local_mx_bits[k];
             #pragma unroll
-            for (int d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+            for (int d = 4; d; d >>= 1) mx_bits = max_u32_bits(mx_bits, __shfl_xor_sync(full, mx_bits, d));
             unsigned r = r0 + 4u * k;
-            if (i == 0u && ((ovf_mask >> r) & 1u)) atomicMax(&smem_row_mx_bits[r], __float_as_uint(mx));
+            if (i == 0u && ((ovf_mask >> r) & 1u)) atomicMax(&smem_row_mx_bits[r], mx_bits);
         }
         __syncthreads();
 
@@ -438,9 +464,10 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
             unsigned r = threadIdx.x;
             if ((ovf_mask >> r) & 1u) {
                 unsigned row = tr * 16u + r;
-                float mx = __uint_as_float(smem_row_mx_bits[r]);
-                float scale = __fdiv_rn(mx, 127.0f);
-                float inv = (scale > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+                unsigned umx = smem_row_mx_bits[r];
+                float mx = __uint_as_float(umx);
+                float scale = sym_i8_scale_from_amax(mx);
+                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
                 smem_row_inv[r] = inv;
                 if (row < rows) dst_row_scales[row] = scale;
             }
@@ -478,12 +505,21 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
                             b = apply_fine_delta(b, fine_delta, float(cb) - half_range, fused);
                         }
                     }
-                    int qa = __float2int_rn(mul_ieee(mul_ieee(a, sc_k[k]), inv_k[k]));
-                    int qb = __float2int_rn(mul_ieee(mul_ieee(b, sc_k[k]), inv_k[k]));
-                    ca8 = int8_t(max(-127, min(127, qa)));
-                    cb8 = int8_t(max(-127, min(127, qb)));
+                    float inv = inv_k[k];
+                    unsigned uinv = __float_as_uint(inv);
+                    if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
+                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
+                        cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
+                    } else {
+                        int qa = __float2int_rn(mul_ieee(mul_ieee(a, sc_k[k]), inv));
+                        int qb = __float2int_rn(mul_ieee(mul_ieee(b, sc_k[k]), inv));
+                        ca8 = int8_t(max(-127, min(127, qa)));
+                        cb8 = int8_t(max(-127, min(127, qb)));
+                    }
                 }
-                write_i8x4_warp(dst + ptrdiff_t(row) * dst_stride, tc * 16u + 2u * i, cols, i, ca8, cb8, active);
+                int8_t *dst_r = active ? (dst + ptrdiff_t(row) * dst_stride) : dst;
+                write_i8x4_warp(dst_r, tc * 16u + 2u * i, cols, i, ca8, cb8, active);
             }
         }
     }
@@ -527,6 +563,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
         float half_range = fb ? 0.5f * ((1u << fb) - 1u) : 0.0f;
         if (threadIdx.x < 16u) {
             smem_row_mx_bits[threadIdx.x] = 0u;
+            smem_row_inv[threadIdx.x] = 0.0f;
             unsigned row = tr * 16u + threadIdx.x;
             smem_row_rscale[threadIdx.x] = (row < rows) ? w.scales[row] : 0.0f;
         }
@@ -535,7 +572,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
         #pragma unroll
         for (unsigned k = 0; k < 4u; ++k) sc_k[k] = smem_row_rscale[r0 + 4u * k];
 
-        float local_mx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        unsigned local_mx_bits[4] = {0u, 0u, 0u, 0u};
         for (unsigned tc = warp_id; tc < tpr_valid; tc += 8u) {
             const uint32_t *words = reinterpret_cast<const uint32_t *>(w.payload + row_off + size_t(tc) * tile_bytes);
             uint32_t w_lane = load_coarse_word_warp_t<NC_STATIC>(words, n_coarse, lane);
@@ -562,22 +599,21 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
                             b = apply_fine_delta(b, fine_delta, float(cb) - half_range, fused);
                         }
                     }
-                    // Use monotonicity of IEEE RN multiplication for rscale >= 0: reduce |a|, |b| in registers and multiply rscale once outside the loop.
                     unsigned col0 = tc * 16u + 2u * i;
-                    if (col0 < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(a));
-                    if (col0 + 1u < cols) local_mx[k] = fmaxf(local_mx[k], fabsf(b));
+                    if (col0 < cols) local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], a);
+                    if (col0 + 1u < cols) local_mx_bits[k] = max_f32_abs_bits(local_mx_bits[k], b);
                 }
             }
         }
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            float mx = local_mx[k];
+            unsigned mx_bits = local_mx_bits[k];
             #pragma unroll
-            for (int d = 4; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, d));
+            for (int d = 4; d; d >>= 1) mx_bits = max_u32_bits(mx_bits, __shfl_xor_sync(full, mx_bits, d));
             unsigned r = r0 + 4u * k;
             if (i == 0u && (tr * 16u + r) < rows) {
-                float row_mx = fabsf(mul_ieee(mx, sc_k[k]));
-                atomicMax(&smem_row_mx_bits[r], __float_as_uint(row_mx));
+                float row_mx = mul_ieee(__uint_as_float(mx_bits), sc_k[k]);
+                atomicMax(&smem_row_mx_bits[r], abs_f32_bits(row_mx));
             }
         }
         __syncthreads();
@@ -586,9 +622,10 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
             unsigned r = threadIdx.x;
             unsigned row = tr * 16u + r;
             if (row < rows) {
-                float mx = __uint_as_float(smem_row_mx_bits[r]);
-                float scale = __fdiv_rn(mx, 127.0f);
-                float inv = (scale > 0.0f) ? __fdiv_rn(127.0f, mx) : 0.0f;
+                unsigned umx = smem_row_mx_bits[r];
+                float mx = __uint_as_float(umx);
+                float scale = sym_i8_scale_from_amax(mx);
+                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
                 smem_row_inv[r] = inv;
                 dst_row_scales[row] = scale;
             }
@@ -625,12 +662,21 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
                             b = apply_fine_delta(b, fine_delta, float(cb) - half_range, fused);
                         }
                     }
-                    int qa = __float2int_rn(mul_ieee(mul_ieee(a, sc_k[k]), inv_k[k]));
-                    int qb = __float2int_rn(mul_ieee(mul_ieee(b, sc_k[k]), inv_k[k]));
-                    ca8 = int8_t(max(-127, min(127, qa)));
-                    cb8 = int8_t(max(-127, min(127, qb)));
+                    float inv = inv_k[k];
+                    unsigned uinv = __float_as_uint(inv);
+                    if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
+                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
+                        cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
+                    } else {
+                        int qa = __float2int_rn(mul_ieee(mul_ieee(a, sc_k[k]), inv));
+                        int qb = __float2int_rn(mul_ieee(mul_ieee(b, sc_k[k]), inv));
+                        ca8 = int8_t(max(-127, min(127, qa)));
+                        cb8 = int8_t(max(-127, min(127, qb)));
+                    }
                 }
-                write_i8x4_warp(dst + ptrdiff_t(row) * dst_stride, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
+                int8_t *dst_r = (row < rows) ? (dst + ptrdiff_t(row) * dst_stride) : dst;
+                write_i8x4_warp(dst_r, tc * 16u + 2u * i, cols, i, ca8, cb8, row < rows);
             }
         }
     }
@@ -701,7 +747,8 @@ __global__ void decode_f16_stored_t(Weights w, unsigned total_tr, unsigned tpr_v
                     va = mul_ieee(a, sc_k[k]);
                     vb = mul_ieee(b, sc_k[k]);
                 }
-                write_f16x4_warp(dst + ptrdiff_t(row) * dst_stride_elems, tc * 16u + 2u * i, cols, i, va, vb, row < rows);
+                uint16_t *dst_r = (row < rows) ? (dst + ptrdiff_t(row) * dst_stride_elems) : dst;
+                write_f16x4_warp(dst_r, tc * 16u + 2u * i, cols, i, va, vb, row < rows);
             }
         }
     }
@@ -1165,7 +1212,15 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     const uint8_t *tile_row_i8_grid_eligible =
         (w->i8_grid_mode == i8_grid_mixed) ? w->tile_row_i8_grid_eligible.p : nullptr;
     if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
-        if (w->may_have_i8_grid_overflow) {
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+        const unsigned probed_rows = w->signs_out_ptr ? w->pr : w->fmt.rows;
+        const unsigned probed_cols = w->signs_in_ptr ? w->pc : w->fmt.cols;
+        const bool need_row_owned_check = w->has_actual_i8_overflow ||
+            (padded && w->may_have_i8_grid_overflow && (rows > probed_rows || cols > probed_cols));
+#else
+        const bool need_row_owned_check = false;
+#endif
+        if (need_row_owned_check) {
             FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
                 constexpr int NC = decltype(rate)::nc;
                 constexpr int FB = decltype(rate)::fb;

@@ -343,19 +343,25 @@ static inline uint32_t max_lut_abs_i8_from_raw(uint8_t lut_kind, uint32_t lut_id
     return mx;
 }
 
-/* Classify INT8 grid overflow risk per tile-row: overflow checks can be skipped only when max_lut_abs_i8 + max_fine <= 127. */
+/* Classify INT8 grid overflow risk per tile-row: overflow checks can be skipped only when max_lut_abs_i8 + max_fine <= 127
+ * (or unconditionally when FTQ_VERIFY_I8_OVERFLOW is disabled). */
 static inline I8GridClass classify_tile_row_i8_grid(uint8_t lut_kind, uint8_t fine_bits,
                                                     float fine_delta, uint32_t max_lut_abs_i8) {
     int half_step = 0;
     if (!is_tile_row_i8_grid_eligible(lut_kind, fine_bits, fine_delta, &half_step)) {
         return I8GridClass::off_grid;
     }
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     if (fine_bits == 0u || half_step == 0) {
         return (max_lut_abs_i8 <= 127u) ? I8GridClass::grid_safe : I8GridClass::grid_may_overflow;
     }
     uint64_t max_fine = ((uint64_t(1) << fine_bits) - 1ull) * uint64_t(half_step);
     return (uint64_t(max_lut_abs_i8) + max_fine <= 127ull) ? I8GridClass::grid_safe
                                                             : I8GridClass::grid_may_overflow;
+#else
+    (void)max_lut_abs_i8;
+    return I8GridClass::grid_safe;
+#endif
 }
 
 static inline void populate_lut_ab(PairLutF32 &lut) {
@@ -368,6 +374,7 @@ static inline void populate_lut_ab(PairLutF32 &lut) {
 /* Resolve PairLutF32 (CPU/SIMD/GPU), exact INT8 LUT (single-pass dequant_i8), or packed half2 (Metal/CUDA).
  * Implemented inline using public ftq_builtin_lut_resolve() so GPU backends link cleanly against libftq shared. */
 static inline void resolve_lut_f32_from_raw(uint8_t lut_kind, const void *lut_ptr, PairLutF32 &out) {
+    std::memset(&out, 0, sizeof(out));
     const uint32_t M = lut_entry_count(lut_kind);
     out.entries = M;
     out.shift   = (M == FTQ_LUT_FIB1024) ? 21u : 22u;
@@ -569,6 +576,34 @@ struct KernelTable {
     void (*fwht128_cols_f32)(float *data, uint32_t n_row_blocks, uint32_t col_begin, uint32_t col_end,
                              size_t row_stride_floats, const uint8_t *packed_signs, int pre_sign);
 };
+
+static inline void quantize_row_absmax_i8_from_absmax_scalar(
+    const float *src, int8_t *dst, uint32_t cols, float mx, float *out_scale) {
+    if (!(mx > 0.0f)) {
+        *out_scale = 0.0f;
+        if (cols > 0u) std::memset(dst, 0, cols);
+        return;
+    }
+    const float inv_sc_f = 127.0f / mx;
+    if (mx < 1e-35f || !std::isfinite(inv_sc_f)) {
+        *out_scale = (float)((double)mx / 127.0);
+        const double inv_sc = 127.0 / (double)mx;
+        for (uint32_t col = 0; col < cols; col++) {
+            long q = std::lrint((double)src[col] * inv_sc);
+            if (q < -127L) q = -127L;
+            else if (q > 127L) q = 127L;
+            dst[col] = (int8_t)q;
+        }
+        return;
+    }
+    *out_scale = mx / 127.0f;
+    for (uint32_t col = 0; col < cols; col++) {
+        long q = std::lrintf(src[col] * inv_sc_f);
+        if (q < -127L) q = -127L;
+        else if (q > 127L) q = 127L;
+        dst[col] = (int8_t)q;
+    }
+}
 
 const KernelTable &get_kernels();
 

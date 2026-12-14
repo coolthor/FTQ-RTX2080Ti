@@ -24,6 +24,7 @@ struct MetalMoeSlot {
     ulong row_rates_off_elems;
     ulong lut_off_elems;
     ulong lut_half2_off_elems;
+    ulong lut_i8_off_elems;
     ulong signs_in_off_bytes;
     ulong signs_out_off_bytes;
     uint  pr;
@@ -69,6 +70,72 @@ struct MetalMoeArgs {
 constant uint lut_shift [[function_constant(3)]];
 constant uint lut_mask [[function_constant(4)]];
 constant uint tiles_per_row [[function_constant(5)]];
+
+inline float ldexp_pow2_f32(float x, int delta_exp) {
+    uint u = as_type<uint>(x);
+    uint sign = u & 0x80000000u;
+    int exp = int((u >> 23u) & 0xFFu);
+    uint mant = u & 0x007FFFFFu;
+    if (exp == 255 || (exp == 0 && mant == 0u)) return x;
+    if (exp == 0) {
+        int lz = clz(mant) - 8;
+        mant = (mant << uint(lz)) & 0x007FFFFFu;
+        exp = 1 - lz;
+    }
+    int new_exp = exp + delta_exp;
+    if (new_exp >= 255) return as_type<float>(sign | 0x7F800000u);
+    if (new_exp > 0) return as_type<float>(sign | (uint(new_exp) << 23u) | mant);
+    int shift = 1 - new_exp;
+    if (shift > 25) return as_type<float>(sign);
+    uint full_mant = 0x00800000u | mant;
+    uint half_bit = 1u << (shift - 1);
+    uint rem_mask = (1u << shift) - 1u;
+    uint rounded = (full_mant >> shift) + (((full_mant & rem_mask) > half_bit ||
+                    ((full_mant & rem_mask) == half_bit && ((full_mant >> shift) & 1u) != 0u)) ? 1u : 0u);
+    return as_type<float>(sign | rounded);
+}
+
+inline float scale_w8a8_dot(int dot_i32, float ws, float xs) {
+    float v = float(dot_i32) * 0.015625f;
+    int shift = 0;
+    uint wu = as_type<uint>(ws) & 0x7FFFFFFFu;
+    uint xu = as_type<uint>(xs) & 0x7FFFFFFFu;
+    if (wu > 0u && wu < 0x21800000u) {
+        ws = ldexp_pow2_f32(ws, 64);
+        shift -= 64;
+    } else if (wu > 0x5D800000u && wu < 0x7F800000u) {
+        ws = ldexp_pow2_f32(ws, -64);
+        shift += 64;
+    }
+    if (xu > 0u && xu < 0x21800000u) {
+        xs = ldexp_pow2_f32(xs, 64);
+        shift -= 64;
+    } else if (xu > 0x5D800000u && xu < 0x7F800000u) {
+        xs = ldexp_pow2_f32(xs, -64);
+        shift += 64;
+    }
+    float res = (fabs(ws) > fabs(xs)) ? ((v * xs) * ws) : ((v * ws) * xs);
+    return (shift != 0) ? ldexp_pow2_f32(res, shift) : res;
+}
+
+// Dekker fma double-single ratio round((x * 127.0) / m) matching Core double arithmetic even on exact 0.5 ties.
+inline float quant_i8_exact_ratio(float x, float m) {
+    float p_hi = x * 127.0f;
+    float p_lo = fma(x, 127.0f, -p_hi);
+    float q_hi = p_hi / m;
+    float rem = fma(-q_hi, m, p_hi) + p_lo;
+    float q_lo = rem / m;
+    float q_int = rint(q_hi);
+    float diff = q_hi - q_int;
+    float frac = diff + q_lo;
+    if (frac > 0.5f) return q_int + 1.0f;
+    if (frac < -0.5f) return q_int - 1.0f;
+    if (frac == 0.5f || frac == -0.5f) {
+        long qi = long(q_int);
+        if ((qi & 1L) != 0L) return q_int + (frac > 0.0f ? 1.0f : -1.0f);
+    }
+    return q_int;
+}
 
 
 inline uint state32(uint curr, uint prev, uint p) {
@@ -196,18 +263,104 @@ inline void decode_tile_to_half_sm(device const uint *tile, uint r, uint half_ba
     w4[1] = uint4(outw[4], outw[5], outw[6], outw[7]);
 }
 
+inline void decode_tile_i8_pairs(device const uint *tile, uint r, uint half_base, uint prev_lane,
+                                 uint nc, uint fb, float delta,
+                                 thread const RingRowPlan &rp, threadgroup const ushort *lut_tg,
+                                 uint lshift, uint lmask, thread int out_q[16]) {
+    uint st[8];
+    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
+    if (fb) {
+        device const uint *plane = tile + (nc >> 1);
+        if (fb & 4u) {
+            f4_lo = plane[r];
+            f4_hi = plane[16u + r];
+            plane += 32;
+        }
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
+    int half_step = fb ? int(rint(delta * 32.0f)) : 0;
+    int bias_2 = fb ? ((1 << fb) - 1) : 0;
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        uint h = st[p] * 0x61C88647u;
+        uint lp = uint(lut_tg[(h >> lshift) & lmask]);
+        int q0 = int(lp & 0xFFu);
+        int q1 = int(lp >> 8u);
+        if ((h & 0x00008000u) != 0u) q0 = -q0;
+        if ((h & 0x80000000u) != 0u) q1 = -q1;
+        if (fb) {
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w, w >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w = f2_w >> (4u * p);
+                u |= (uint2(w, w >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w = f1_m >> (2u * p);
+                u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
+            }
+            q0 += (2 * int(u.x) - bias_2) * half_step;
+            q1 += (2 * int(u.y) - bias_2) * half_step;
+        }
+        out_q[2u * p] = q0;
+        out_q[2u * p + 1u] = q1;
+    }
+}
+
+inline void decode_tile_to_i8_sm(device const uint *tile, uint r, uint half_base, uint prev_lane,
+                                 uint nc, uint fb, float delta,
+                                 thread const RingRowPlan &rp, threadgroup const ushort *lut_tg,
+                                 uint lshift, uint lmask, threadgroup uint *w_tg_u32) {
+    int q[16];
+    decode_tile_i8_pairs(tile, r, half_base, prev_lane, nc, fb, delta, rp, lut_tg, lshift, lmask, q);
+    uint outw[4] = {0u, 0u, 0u, 0u};
+    #pragma unroll
+    for (uint p = 0u; p < 8u; ++p) {
+        int q0 = q[2u * p];
+        int q1 = q[2u * p + 1u];
+        if (fb > 0u) {
+            q0 = clamp(q0, -127, 127);
+            q1 = clamp(q1, -127, 127);
+        }
+        uint packed2 = uint(uchar(char(q0))) | (uint(uchar(char(q1))) << 8u);
+        outw[p >> 1] |= packed2 << (16u * (p & 1u));
+    }
+    *((threadgroup uint4 *)w_tg_u32) = uint4(outw[0], outw[1], outw[2], outw[3]);
+}
+
 inline float4 fwht128_step_f32(float4 v, uint lane) {
-    float4 av = abs(v);
-    float bmax = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
-    bool extreme = (bmax > 1e34f);
-    if (extreme) v *= 0.00390625f;
+    uint4 au = as_type<uint4>(v) & 0x7FFFFFFFu;
+    uint umax = simd_max(max(max(au.x, au.y), max(au.z, au.w)));
+    bool extreme = (umax > 0x78000000u && umax < 0x7F800000u);
+    bool tiny = (umax > 0u && umax < 0x05800000u);
+    if (extreme) {
+        v *= 0.00390625f;
+    } else if (tiny) {
+        v = float4(ldexp_pow2_f32(v.x, 64), ldexp_pow2_f32(v.y, 64),
+                   ldexp_pow2_f32(v.z, 64), ldexp_pow2_f32(v.w, 64));
+    }
     for (ushort h = 1; h < 32; h <<= 1) {
         float4 other = simd_shuffle_xor(v, h);
         v = (lane & h) ? other - v : v + other;
     }
     v = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
     v = float4(v.xy + v.zw, v.xy - v.zw);
-    return v * (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
+    v *= (extreme ? (256.0f * 0.08838834764831844f) : 0.08838834764831844f);
+    if (tiny) {
+        v = float4(ldexp_pow2_f32(v.x, -64), ldexp_pow2_f32(v.y, -64),
+                   ldexp_pow2_f32(v.z, -64), ldexp_pow2_f32(v.w, -64));
+    }
+    return v;
 }
 
 inline float4 load_fwht128_signs(device const uchar *signs, uint block_base, uint lane) {
@@ -219,6 +372,17 @@ inline float4 load_fwht128_signs(device const uchar *signs, uint block_base, uin
         sign[j] = ((signs[i >> 3] >> (i & 7u)) & 1u) ? -1.0f : 1.0f;
     }
     return sign;
+}
+
+inline float4 apply_fwht128_signs(float4 v, device const uchar *signs, uint block_base, uint lane) {
+    uint index = block_base + lane;
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        uint sb = ((signs[i >> 3] >> (i & 7u)) & 1u) << 31u;
+        v[j] = as_type<float>(as_type<uint>(v[j]) ^ sb);
+    }
+    return v;
 }
 )FTQ";
 
@@ -418,18 +582,6 @@ inline void fast_gemv(device const uint *payload, device const TileRowRate *tile
         for (uint i = 0; i < 16; ++i) sum += partial[i][r];
         y[16*group+r] = Y(sum*stored_row_scales[16*group+r]);
     }
-}
-
-kernel void gemv_f32_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
-                          device const uint4 *lut_buf [[buffer(2)]], device const float *stored_row_scales [[buffer(3)]],
-                          device const float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
-                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint4 table[256];
-    threadgroup half4 f1_tg4[16];
-    threadgroup half2 f2_tg[16];
-    threadgroup float partial[16][16];
-    fast_gemv(payload, tile_row_rates, lut_buf, stored_row_scales, x, y, group, sg, lane, table, f1_tg4, f2_tg, partial);
 }
 
 kernel void gemv_f16_fast(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
@@ -1263,7 +1415,7 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
                                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     // cfg = {tiles, out_rows, out_cols, pad}; flags = {i8_grid_mode, may_have_overflow}
     threadgroup float2 tg_lut[1024];
-    threadgroup float mx_tg[16][16];
+    threadgroup uint mx_tg[16][16];
     threadgroup uint ovf_tg[16][16];
     uint tid = 32u * sg + lane, r = lane & 15u;
     uint outRow = group * 16u + r;
@@ -1283,7 +1435,7 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
     uint half_sg = 2u * sg + (lane >> 4), prev_lane = (lane & 16u) | ((r - 1u) & 15u);
     uint valid_tiles = (cfg.z + 15u) / 16u;
     float rs = (outRow < cfg.y) ? stored_row_scales[outRow] : 0.0f;
-    float mx = 0.0f;
+    uint mx_bits = 0u;
     uint ovf = 0u;
     for (uint tc = half_sg; tc < valid_tiles; tc += 16u) {
         device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
@@ -1301,33 +1453,80 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
                         float qx = rint(pairs[p].x * 64.0f);
                         if (qx < -127.0f || qx > 127.0f) ovf = 1u;
                     }
-                    mx = max(mx, abs(pairs[p].x * rs));
+                    mx_bits = max(mx_bits, as_type<uint>(pairs[p].x) & 0x7FFFFFFFu);
                 }
                 if (col0 + 1u < cfg.z) {
                     if (eligible) {
                         float qy = rint(pairs[p].y * 64.0f);
                         if (qy < -127.0f || qy > 127.0f) ovf = 1u;
                     }
-                    mx = max(mx, abs(pairs[p].y * rs));
+                    mx_bits = max(mx_bits, as_type<uint>(pairs[p].y) & 0x7FFFFFFFu);
                 }
             }
         }
     }
-    mx_tg[half_sg][r] = mx;
+    mx_tg[half_sg][r] = mx_bits;
     ovf_tg[half_sg][r] = ovf;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < 16u && outRow < cfg.y) {
-        float m = 0.0f;
+        uint m_raw_u = 0u;
         uint o = 0u;
         for (uint i = 0; i < 16u; ++i) {
-            m = max(m, mx_tg[i][r]);
+            m_raw_u = max(m_raw_u, mx_tg[i][r]);
             o |= ovf_tg[i][r];
         }
+        uint rs_u = as_type<uint>(rs) & 0x7FFFFFFFu;
         if (eligible && o == 0u) {
             out_params[outRow] = I8RowParam{rs * 0.015625f, rs, 64.0f, 1u};
+        } else if (m_raw_u == 0u || rs_u == 0u) {
+            out_params[outRow] = I8RowParam{0.0f, rs, 0.0f, 0u};
         } else {
-            float sc = m / 127.0f, inv = sc > 0.0f ? 127.0f / m : 0.0f;
-            out_params[outRow] = I8RowParam{sc, rs, inv, 0u};
+            float m_raw = as_type<float>(m_raw_u);
+            int exp_sum = int((rs_u >> 23u) & 0xFFu) + int((m_raw_u >> 23u) & 0xFFu) - 254;
+            bool tiny_candidate = (rs_u < 0x05800000u) || (m_raw_u < 0x05800000u) || (exp_sum < -115);
+            if (tiny_candidate && (exp_sum < -115 || rs_u < 0x05800000u || m_raw_u < 0x05800000u)) {
+                float rs_b = rs, m_raw_b = m_raw;
+                int shift = 0;
+                uint mode = 0u;
+                if (rs_u < 0x21800000u) {
+                    rs_b = ldexp_pow2_f32(rs, 64);
+                    shift += 64;
+                    mode = 2u;
+                }
+                if (m_raw_u < 0x21800000u) {
+                    m_raw_b = ldexp_pow2_f32(m_raw, 64);
+                    shift += 64;
+                    mode = 3u;
+                }
+                if (shift == 0) {
+                    rs_b = ldexp_pow2_f32(rs, 64);
+                    shift = 64;
+                    mode = 2u;
+                }
+                if (exp_sum < -115) {
+                    float m_b = m_raw_b * rs_b;
+                    float sc = ldexp_pow2_f32(m_b / 127.0f, -shift);
+                    out_params[outRow] = I8RowParam{sc, rs_b, m_b, mode};
+                } else {
+                    float rs_s = rs_b, m_s = m_raw_b;
+                    int net_shift = shift;
+                    if (m_raw_u >= 0x5D800000u) {
+                        m_s = ldexp_pow2_f32(m_raw_b, -64);
+                        net_shift -= 64;
+                    }
+                    if (rs_u >= 0x5D800000u) {
+                        rs_s = ldexp_pow2_f32(rs_b, -64);
+                        net_shift -= 64;
+                    }
+                    float m = ldexp_pow2_f32(m_s * rs_s, net_shift);
+                    float sc = m / 127.0f, inv = 127.0f / m;
+                    out_params[outRow] = I8RowParam{sc, rs, inv, 0u};
+                }
+            } else {
+                float m = m_raw * rs;
+                float sc = m / 127.0f, inv = 127.0f / m;
+                out_params[outRow] = I8RowParam{sc, rs, inv, 0u};
+            }
         }
     }
 }
@@ -1363,8 +1562,20 @@ kernel void decode_i8_with_params(device const uint *payload [[buffer(0)]], devi
             uint cbase = 16u * t;
             #pragma unroll
             for (uint p = 0; p < 8u; ++p) {
-                float qx = prm.is_grid ? rint(pairs[p].x * 64.0f) : rint((pairs[p].x * prm.rscale) * prm.inv);
-                float qy = prm.is_grid ? rint(pairs[p].y * 64.0f) : rint((pairs[p].y * prm.rscale) * prm.inv);
+                float qx, qy;
+                if (prm.is_grid == 1u) {
+                    qx = rint(pairs[p].x * 64.0f);
+                    qy = rint(pairs[p].y * 64.0f);
+                } else if (prm.is_grid == 2u) {
+                    qx = quant_i8_exact_ratio(pairs[p].x * prm.rscale, prm.inv);
+                    qy = quant_i8_exact_ratio(pairs[p].y * prm.rscale, prm.inv);
+                } else if (prm.is_grid == 3u) {
+                    qx = quant_i8_exact_ratio(ldexp_pow2_f32(pairs[p].x, 64) * prm.rscale, prm.inv);
+                    qy = quant_i8_exact_ratio(ldexp_pow2_f32(pairs[p].y, 64) * prm.rscale, prm.inv);
+                } else {
+                    qx = rint((pairs[p].x * prm.rscale) * prm.inv);
+                    qy = rint((pairs[p].y * prm.rscale) * prm.inv);
+                }
                 tg_q[r][cbase + 2u * p]      = char(clamp(qx, -127.0f, 127.0f));
                 tg_q[r][cbase + 2u * p + 1u] = char(clamp(qy, -127.0f, 127.0f));
             }
@@ -1535,6 +1746,51 @@ kernel void f32_copy_2d(device const float *src [[buffer(0)]], device float *dst
         dst[ulong(gid.y) * strides.y + gid.x] = src[ulong(gid.y) * strides.x + gid.x];
     }
 }
-)FTQ";
+)FTQ"
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+R"FTQ(
+// Probe exact decoded INT8 grid values against [-127, 127] when max_lut + max_fine > 127.
+kernel void check_i8_actual_overflow(device const uint *payload [[buffer(0)]],
+                                     device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                     device const ushort *lut_i8 [[buffer(2)]],
+                                     device atomic_uint *out_ovf [[buffer(3)]],
+                                     constant uint4 &cfg [[buffer(4)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {ovf_rows, ovf_cols, lut_shift, lut_mask}
+    threadgroup ushort tg_lut[1024];
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= cfg.w; i += 256u) tg_lut[i] = lut_i8[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    TileRowRate row = tile_row_rates[group];
+    uint nc = row.nc, fb = row.fine_bits;
+    uint stride_words = (nc >> 1) + 8u * fb;
+    uint half_sg = 2u * sg + (lane >> 4), r = lane & 15u, half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+    RingRowPlan rp = make_ring_row_plan(r, nc);
+    uint valid_tiles = (cfg.y + 15u) >> 4;
+    bool row_valid = (group * 16u + r) < cfg.x;
+    bool local_ovf = false;
+    for (uint tc = half_sg; tc < valid_tiles; tc += 16u) {
+        device const uint *tile = payload + row.word_offset + ulong(tc) * stride_words;
+        int q[16];
+        decode_tile_i8_pairs(tile, r, half_base, prev_lane, nc, fb, row.fine_delta,
+                             rp, tg_lut, cfg.z, cfg.w, q);
+        if (row_valid) {
+            uint col_base = tc * 16u;
+            #pragma unroll
+            for (uint c = 0u; c < 16u; ++c) {
+                if (col_base + c < cfg.y && (q[c] < -127 || q[c] > 127)) local_ovf = true;
+            }
+        }
+    }
+    if (simd_any(local_ovf) && lane == 0u) {
+        atomic_fetch_or_explicit(out_ovf, 1u, memory_order_relaxed);
+    }
+}
+)FTQ"
+#endif
+;
 
 } // namespace ftq_metal_internal

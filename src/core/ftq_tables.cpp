@@ -621,6 +621,13 @@ FTQ_API ftq_status ftq_blob_parse_header(const uint8_t hdr64[64], uint64_t blob_
     return FTQ_OK;
 }
 
+FTQ_API ftq_status ftq_blob_parse_header_bounded(const void *hdr64, uint64_t max_bytes,
+                                                 ftq_blob_layout *out) {
+    if (!hdr64 || !out) return FTQ_ERROR_INVALID_ARG;
+    if (max_bytes < 64u) return FTQ_ERROR_BUFFER_TOO_SMALL;
+    return ftq_internal::parse_blob_header_bounded(static_cast<const uint8_t *>(hdr64), max_bytes, out);
+}
+
 FTQ_API ftq_status ftq_blob_read(const uint8_t *blob, uint64_t blob_bytes, ftq_tensor *out) {
     if (!blob || !out || blob_bytes < 64u) return FTQ_ERROR_CORRUPT;
     if (((uintptr_t)blob & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;

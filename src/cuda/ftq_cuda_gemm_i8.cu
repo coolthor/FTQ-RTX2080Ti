@@ -509,15 +509,15 @@ static __device__ __forceinline__ void write_w8a8_bn64_chunks(
         const uint64_t m_odd  = m_even + 1u;
         if (m_even < uint64_t(batch)) {
             float sx = x_scales ? x_scales[size_t(m_even) * x_scale_stride_elems] : 1.0f;
-            if (x_scale_post) sx *= x_scale_post[size_t(m_even) * x_scale_post_stride_elems];
-            if (row0 < ny) y[ptrdiff_t(m_even) * ld_y + row0] = float(c[ch][0]) * ws0 * sx;
-            if (row1 < ny) y[ptrdiff_t(m_even) * ld_y + row1] = float(c[ch][2]) * ws1 * sx;
+            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_even) * x_scale_post_stride_elems]);
+            if (row0 < ny) y[ptrdiff_t(m_even) * ld_y + row0] = scale_w8a8_acc(float(c[ch][0]), ws0, sx);
+            if (row1 < ny) y[ptrdiff_t(m_even) * ld_y + row1] = scale_w8a8_acc(float(c[ch][2]), ws1, sx);
         }
         if (m_odd < uint64_t(batch)) {
             float sx = x_scales ? x_scales[size_t(m_odd) * x_scale_stride_elems] : 1.0f;
-            if (x_scale_post) sx *= x_scale_post[size_t(m_odd) * x_scale_post_stride_elems];
-            if (row0 < ny) y[ptrdiff_t(m_odd) * ld_y + row0] = float(c[ch][1]) * ws0 * sx;
-            if (row1 < ny) y[ptrdiff_t(m_odd) * ld_y + row1] = float(c[ch][3]) * ws1 * sx;
+            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_odd) * x_scale_post_stride_elems]);
+            if (row0 < ny) y[ptrdiff_t(m_odd) * ld_y + row0] = scale_w8a8_acc(float(c[ch][1]), ws0, sx);
+            if (row1 < ny) y[ptrdiff_t(m_odd) * ld_y + row1] = scale_w8a8_acc(float(c[ch][3]), ws1, sx);
         }
     }
 }
@@ -559,10 +559,10 @@ __global__ void __launch_bounds__(128, 6) gemm_w8a8_mma_bn64_bm64(
     const unsigned tiles = w.pc / 16u;
     const unsigned row0_0 = tr0 * 16u + gid, row1_0 = row0_0 + 8u;
     const unsigned row0_1 = tr1 * 16u + gid, row1_1 = row0_1 + 8u;
-    const float ws0_0 = (active_n0 && row0_0 < ny) ? (w.scales[row0_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws1_0 = (active_n0 && row1_0 < ny) ? (w.scales[row1_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws0_1 = (active_n1 && row0_1 < ny) ? (w.scales[row0_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws1_1 = (active_n1 && row1_1 < ny) ? (w.scales[row1_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws0_0 = (active_n0 && row0_0 < ny) ? w.scales[row0_0] : 0.0f;
+    const float ws1_0 = (active_n0 && row1_0 < ny) ? w.scales[row1_0] : 0.0f;
+    const float ws0_1 = (active_n1 && row0_1 < ny) ? w.scales[row0_1] : 0.0f;
+    const float ws1_1 = (active_n1 && row1_1 < ny) ? w.scales[row1_1] : 0.0f;
     const unsigned b_row0 = tid >> 2, b_q4 = tid & 3u;
     const unsigned b_sw = (gid & 6u) << 1;
 

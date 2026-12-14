@@ -118,6 +118,7 @@ int ftq_test_metal_suite(void) {
                 CHECK(std::fabs(cs[r] - gs[r]) <= 1e-5f * (1.0f + std::fabs(cs[r])), "Metal mixed var-rate scales match CPU");
             ftq_metal_tensor_destroy(mt);
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             /* fine_delta=4.0f exact-grid overflow row absmax fallback parity (CPU vs Metal) */
             auto enc_grid_overflow = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
             enc_grid_overflow.fmt.fine_delta = 4.0f;
@@ -138,6 +139,7 @@ int ftq_test_metal_suite(void) {
                 }
             }
             ftq_metal_tensor_destroy(mt);
+#endif
 
             auto enc_p = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool);
             auto tvp = enc_p.view();

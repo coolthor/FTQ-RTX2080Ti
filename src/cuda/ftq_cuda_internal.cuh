@@ -417,6 +417,46 @@ static __device__ __forceinline__ float f64_to_f32_ieee(double d) {
     asm("cvt.rn.f32.f64 %0, %1;" : "=f"(f) : "d"(d));
     return f;
 }
+static __device__ __forceinline__ float mul_ieee(float a, float b) {
+    float v;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(v) : "f"(a), "f"(b));
+    return v;
+}
+static __device__ __forceinline__ float add_ieee(float a, float b) {
+    float v;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(v) : "f"(a), "f"(b));
+    return v;
+}
+static __device__ __forceinline__ unsigned abs_f32_bits(float v) {
+    return __float_as_uint(v) & 0x7fffffffu;
+}
+/* Non-FTZ bitwise max for non-negative finite IEEE-754 floats (preserves subnormals down to 2^-149). */
+static __device__ __forceinline__ unsigned max_f32_abs_bits(unsigned cur_bits, float v) {
+    unsigned ub = __float_as_uint(v) & 0x7fffffffu;
+    return (cur_bits > ub) ? cur_bits : ub;
+}
+static __device__ __forceinline__ unsigned max_u32_bits(unsigned a, unsigned b) {
+    return (a > b) ? a : b;
+}
+/* Online symmetric INT8 quantization: avoids 127.0f / amax overflow and --use_fast_math FTZ for tiny amax. */
+static __device__ __forceinline__ float sym_i8_scale_from_amax(float amax) {
+    if ((__float_as_uint(amax) & 0x7fffffffu) < 0x05800000u) {
+        return f64_to_f32_ieee(__ddiv_rn(f32_to_f64_ieee(amax), 127.0));
+    }
+    return __fdiv_rn(amax, 127.0f);
+}
+static __device__ __forceinline__ int8_t quantize_sym_i8(float v, float amax) {
+    const unsigned uamax = __float_as_uint(amax) & 0x7fffffffu;
+    if (uamax == 0u) return 0;
+    int q;
+    if (uamax < 0x05800000u) {
+        q = __double2int_rn(__dmul_rn(f32_to_f64_ieee(v), __ddiv_rn(127.0, f32_to_f64_ieee(amax))));
+    } else {
+        float inv = __fdiv_rn(127.0f, amax);
+        q = __float2int_rn(mul_ieee(v, inv));
+    }
+    return int8_t(max(-127, min(127, q)));
+}
 template<class Y>
 static __device__ __forceinline__ void write_epilogue_value(Y *p, double val_d) {
     if constexpr (std::is_same<Y, double>::value) {
@@ -1451,25 +1491,35 @@ static __device__ __forceinline__ uint16_t decode_mma_i8_pair_fast_u16(
         if (fb == 0u) return p;
         unsigned ca = 0u, cb = 0u;
         unpack_fine_pair_from_row_t<FB_STATIC, false>(fr, fb, i, ca, cb);
-        // W8A8 eligibility guarantees (coarse + fine) stays within [-127, 127], so byte-wise
-        // two's complement addition is exact without sign-extension or clamping.
-        uint32_t da = uint32_t(fine_base + int(ca) * fine_step);
-        uint32_t db = uint32_t(fine_base + int(cb) * fine_step);
-        uint32_t lo = (uint32_t(p) + da) & 0xFFu;
-        uint32_t hi = ((uint32_t(p) & 0xFF00u) + (db << 8)) & 0xFF00u;
-        return uint16_t(lo | hi);
+        int a = int(int8_t(p & 0xFFu)) + fine_base + int(ca) * fine_step;
+        int b = int(int8_t(p >> 8)) + fine_base + int(cb) * fine_step;
+        a = max(-127, min(127, a));
+        b = max(-127, min(127, b));
+        return pack_i8x2(a, b);
     }
 }
 
-// Element-wise packed int8 addition without cross-byte carry (valid when every sum stays in [-127, 127]).
-static __device__ __forceinline__ uint32_t add_i8x4_nowrap(uint32_t a, uint32_t b) {
-    return ((a & 0x7F7F7F7Fu) + (b & 0x7F7F7F7Fu)) ^ ((a ^ b) & 0x80808080u);
+static __device__ __forceinline__ uint32_t pack_i16x2(int a, int b) {
+    return uint32_t(uint16_t(int16_t(a))) | (uint32_t(uint16_t(int16_t(b))) << 16);
 }
 
-template<int FB> struct FineI8Storage { uint16_t unused; };
-template<> struct FineI8Storage<1> { uint16_t f1[4]; };
-template<> struct FineI8Storage<2> { uint16_t f2[16]; };
-template<> struct FineI8Storage<-1> { uint16_t f1[4]; uint16_t f2[16]; };
+// Element-wise packed int8x4 + two packed int16x2 additions saturated to [-127, 127].
+static __device__ __forceinline__ uint32_t add_i8x4_i16x2_sat127(
+    uint32_t c_i8x4, uint32_t f_lo_i16x2, uint32_t f_hi_i16x2) {
+    int a0 = max(-127, min(127, int(int8_t(c_i8x4 & 0xFFu)) + int(int16_t(f_lo_i16x2 & 0xFFFFu))));
+    int a1 = max(-127, min(127, int(int8_t((c_i8x4 >> 8) & 0xFFu)) + int(int16_t(f_lo_i16x2 >> 16))));
+    int a2 = max(-127, min(127, int(int8_t((c_i8x4 >> 16) & 0xFFu)) + int(int16_t(f_hi_i16x2 & 0xFFFFu))));
+    int a3 = max(-127, min(127, int(int8_t(c_i8x4 >> 24)) + int(int16_t(f_hi_i16x2 >> 16))));
+    return uint32_t(uint8_t(int8_t(a0))) |
+           (uint32_t(uint8_t(int8_t(a1))) << 8) |
+           (uint32_t(uint8_t(int8_t(a2))) << 16) |
+           (uint32_t(uint8_t(int8_t(a3))) << 24);
+}
+
+template<int FB> struct FineI8Storage { uint32_t unused; };
+template<> struct FineI8Storage<1> { uint32_t f1[4]; };
+template<> struct FineI8Storage<2> { uint32_t f2[16]; };
+template<> struct FineI8Storage<-1> { uint32_t f1[4]; uint32_t f2[16]; };
 
 template<int FB>
 static __device__ __forceinline__ void init_fine_i8_lut(
@@ -1477,16 +1527,16 @@ static __device__ __forceinline__ void init_fine_i8_lut(
     if constexpr (FB == 1 || FB < 0) {
         if (fb == 1u) {
             for (unsigned i = threadIdx.x; i < 4u; i += blockDim.x) {
-                fi.f1[i] = pack_i8x2(fine_base + int(i & 1u) * fine_step,
-                                     fine_base + int(i >> 1) * fine_step);
+                fi.f1[i] = pack_i16x2(fine_base + int(i & 1u) * fine_step,
+                                      fine_base + int(i >> 1) * fine_step);
             }
         }
     }
     if constexpr (FB == 2 || FB < 0) {
         if (fb == 2u) {
             for (unsigned i = threadIdx.x; i < 16u; i += blockDim.x) {
-                fi.f2[i] = pack_i8x2(fine_base + int(i & 3u) * fine_step,
-                                     fine_base + int(i >> 2) * fine_step);
+                fi.f2[i] = pack_i16x2(fine_base + int(i & 3u) * fine_step,
+                                      fine_base + int(i >> 2) * fine_step);
             }
         }
     }
@@ -1544,19 +1594,15 @@ static __device__ __forceinline__ void decode_w8_tile_pairs_fast(
         uint32_t c0 = lookup_c(s0_lo) | (lookup_c(s0_hi) << 16);
         uint32_t c1 = lookup_c(s1_lo) | (lookup_c(s1_hi) << 16);
         if constexpr (FB_STATIC == 1) {
-            uint32_t f0 = uint32_t(fi.f1[(fr0.one >> (4u * t)) & 3u]) |
-                          (uint32_t(fi.f1[(fr0.one >> (4u * t + 2u)) & 3u]) << 16);
-            uint32_t f1 = uint32_t(fi.f1[(fr1.one >> (4u * t)) & 3u]) |
-                          (uint32_t(fi.f1[(fr1.one >> (4u * t + 2u)) & 3u]) << 16);
-            out0 = add_i8x4_nowrap(c0, f0);
-            out1 = add_i8x4_nowrap(c1, f1);
+            out0 = add_i8x4_i16x2_sat127(c0, fi.f1[(fr0.one >> (4u * t)) & 3u],
+                                         fi.f1[(fr0.one >> (4u * t + 2u)) & 3u]);
+            out1 = add_i8x4_i16x2_sat127(c1, fi.f1[(fr1.one >> (4u * t)) & 3u],
+                                         fi.f1[(fr1.one >> (4u * t + 2u)) & 3u]);
         } else {
-            uint32_t f0 = uint32_t(fi.f2[(fr0.two >> (8u * t)) & 15u]) |
-                          (uint32_t(fi.f2[(fr0.two >> (8u * t + 4u)) & 15u]) << 16);
-            uint32_t f1 = uint32_t(fi.f2[(fr1.two >> (8u * t)) & 15u]) |
-                          (uint32_t(fi.f2[(fr1.two >> (8u * t + 4u)) & 15u]) << 16);
-            out0 = add_i8x4_nowrap(c0, f0);
-            out1 = add_i8x4_nowrap(c1, f1);
+            out0 = add_i8x4_i16x2_sat127(c0, fi.f2[(fr0.two >> (8u * t)) & 15u],
+                                         fi.f2[(fr0.two >> (8u * t + 4u)) & 15u]);
+            out1 = add_i8x4_i16x2_sat127(c1, fi.f2[(fr1.two >> (8u * t)) & 15u],
+                                         fi.f2[(fr1.two >> (8u * t + 4u)) & 15u]);
         }
     } else {
         uint16_t p0_lo = decode_mma_i8_pair_fast_u16<FB_STATIC>(lut_signed, s0_lo, fr0, fb, 2u * t,      lut_shift, lut_mask, fine_base, fine_step);
@@ -1663,21 +1709,17 @@ static __device__ __forceinline__ void decode_w8_tile_pair_2x(
                 const unsigned sh = (gid & 1u) * 16u;
                 const unsigned fr0_one = (fw0 >> sh) & 0xffffu;
                 const unsigned fr1_one = (fw1 >> sh) & 0xffffu;
-                const uint32_t f0 = uint32_t(fi.f1[(fr0_one >> (4u * t)) & 3u]) |
-                                    (uint32_t(fi.f1[(fr0_one >> (4u * t + 2u)) & 3u]) << 16);
-                const uint32_t f1 = uint32_t(fi.f1[(fr1_one >> (4u * t)) & 3u]) |
-                                    (uint32_t(fi.f1[(fr1_one >> (4u * t + 2u)) & 3u]) << 16);
-                out0 = add_i8x4_nowrap(c0, f0);
-                out1 = add_i8x4_nowrap(c1, f1);
+                out0 = add_i8x4_i16x2_sat127(c0, fi.f1[(fr0_one >> (4u * t)) & 3u],
+                                             fi.f1[(fr0_one >> (4u * t + 2u)) & 3u]);
+                out1 = add_i8x4_i16x2_sat127(c1, fi.f1[(fr1_one >> (4u * t)) & 3u],
+                                             fi.f1[(fr1_one >> (4u * t + 2u)) & 3u]);
             } else {
                 const uint32_t fr0_two = fetch_2x(f_base + gid);
                 const uint32_t fr1_two = fetch_2x(f_base + 8u + gid);
-                const uint32_t f0 = uint32_t(fi.f2[(fr0_two >> (8u * t)) & 15u]) |
-                                    (uint32_t(fi.f2[(fr0_two >> (8u * t + 4u)) & 15u]) << 16);
-                const uint32_t f1 = uint32_t(fi.f2[(fr1_two >> (8u * t)) & 15u]) |
-                                    (uint32_t(fi.f2[(fr1_two >> (8u * t + 4u)) & 15u]) << 16);
-                out0 = add_i8x4_nowrap(c0, f0);
-                out1 = add_i8x4_nowrap(c1, f1);
+                out0 = add_i8x4_i16x2_sat127(c0, fi.f2[(fr0_two >> (8u * t)) & 15u],
+                                             fi.f2[(fr0_two >> (8u * t + 4u)) & 15u]);
+                out1 = add_i8x4_i16x2_sat127(c1, fi.f2[(fr1_two >> (8u * t)) & 15u],
+                                             fi.f2[(fr1_two >> (8u * t + 4u)) & 15u]);
             }
         };
         finish_tile(v0, N_C, a0, a1);
@@ -1690,15 +1732,24 @@ static __device__ __forceinline__ void decode_w8_tile_pair_2x(
     }
 }
 
-static __device__ __forceinline__ float mul_ieee(float a, float b) {
-    float v;
-    asm("mul.rn.f32 %0, %1, %2;" : "=f"(v) : "f"(a), "f"(b));
-    return v;
-}
-static __device__ __forceinline__ float add_ieee(float a, float b) {
-    float v;
-    asm("add.rn.f32 %0, %1, %2;" : "=f"(v) : "f"(a), "f"(b));
-    return v;
+/* Non-FTZ, overflow/subnormal-safe W8A8 output scaling: handles extreme or mixed scales in binary64. */
+static __device__ __forceinline__ float scale_w8a8_acc(float acc_i32, float ws_raw, float sx) {
+    const unsigned uw = __float_as_uint(ws_raw) & 0x7fffffffu;
+    const unsigned ux = __float_as_uint(sx) & 0x7fffffffu;
+    if ((uw != 0u && uw < 0x05800000u) || (ux != 0u && ux < 0x05800000u) ||
+        uw > 0x79800000u || ux > 0x79800000u) {
+        double p_scale = __dmul_rn(f32_to_f64_ieee(ws_raw), f32_to_f64_ieee(sx));
+        double v_d = __dmul_rn(f32_to_f64_ieee(acc_i32), 0.015625);
+        return f64_to_f32_ieee(__dmul_rn(v_d, p_scale));
+    }
+    const float v = mul_ieee(acc_i32, ftq_internal::FTQ_INT8_DYADIC_SCALE);
+    const float aw = fabsf(ws_raw), ax = fabsf(sx);
+    if ((aw > 1.0f && ax < 1.0f) || (aw < 1.0f && ax > 1.0f)) {
+        return mul_ieee(v, mul_ieee(ws_raw, sx));
+    }
+    return (aw < 1.0f && ax < 1.0f)
+        ? ((aw > ax) ? mul_ieee(mul_ieee(v, ws_raw), sx) : mul_ieee(mul_ieee(v, sx), ws_raw))
+        : ((aw > ax) ? mul_ieee(mul_ieee(v, sx), ws_raw) : mul_ieee(mul_ieee(v, ws_raw), sx));
 }
 static __device__ __forceinline__ float apply_fine_delta(float coarse, float delta, float code, bool fused) {
     if (!fused) return add_ieee(coarse, mul_ieee(delta, code));
@@ -1911,6 +1962,7 @@ struct ftq_cuda_tensor {
     bool may_have_i8_grid_overflow = false;
     bool has_actual_i8_overflow = false;
     bool fp16_mma_safe = true;
+    float max_abs_w = 0.0f;
     bool has_i8_cache = false;
     ftq_cuda_internal::TileRowRate fixed{};
     ftq_cuda_internal::Buffer<ftq_cuda_internal::TileRowRate> rates;
@@ -1942,6 +1994,7 @@ struct ftq_cuda_moe_table {
     bool has_rot_in = false;
     bool has_rot_out = false;
     bool all_fp16_mma_safe = false;
+    bool all_f16_acc_safe = false;
     bool any_fp16_mma_safe = false;
     bool all_w8a8_eligible = false;
     bool any_w8a8_eligible = false;
@@ -2020,8 +2073,11 @@ ftq_status try_acquire_splitk_slot(::ftq_cuda_ctx *ctx, unsigned tr_count, unsig
                                    unsigned partials_per_tr_sk, SplitKScratch *out,
                                    bool *out_acquired, cudaStream_t stream);
 bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowRate *rates,
-                         unsigned nr, const TileRowRate &fixed);
+                         unsigned nr, const TileRowRate &fixed,
+                         float *out_max_abs_w = nullptr);
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
 ftq_status probe_actual_i8_overflow(const ::ftq_cuda_tensor &w, bool *out_ovf);
+#endif
 ftq_status get_builtin_lut_entry(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
                                  uint16_t lut_version, const BuiltinLutCacheEntry **out_entry);
 

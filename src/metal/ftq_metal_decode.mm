@@ -10,10 +10,17 @@ using namespace ftq_metal_internal;
 namespace {
 struct InflightClaimToken {
     std::shared_ptr<I8RowParamsCache> cache;
+    Buffer buf = nil;
+    InflightClaimToken() = default;
+    InflightClaimToken(const InflightClaimToken &) = delete;
+    InflightClaimToken &operator=(const InflightClaimToken &) = delete;
     ~InflightClaimToken() {
-        if (cache && !cache->ready.load(std::memory_order_acquire)) {
+        if (cache) {
             std::lock_guard<std::mutex> lk(cache->mu);
-            if (!cache->ready.load(std::memory_order_relaxed)) cache->inflight = false;
+            if (!cache->ready.load(std::memory_order_relaxed) && cache->buf == buf) {
+                cache->inflight = false;
+                cache->buf = nil;
+            }
         }
     }
 };
@@ -72,9 +79,18 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
     }
     const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
     const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+    const uint32_t probed_rows = w->outSigns ? w->pr : w->fmt.rows;
+    const uint32_t probed_cols = w->inSigns ? w->pc : w->fmt.cols;
+    const bool unscanned_padded_ovf =
+        padded && w->may_have_i8_grid_overflow && (out_rows > probed_rows || out_cols > probed_cols);
+#else
+    const bool unscanned_padded_ovf = false;
+#endif
 
-    /* Fast path: when every tile row is guaranteed overflow-safe INT8 grid, populate on CPU (~2 us, zero GPU wait). */
-    if (w->i8_grid_mode == i8_grid_all_eligible && !w->may_have_i8_grid_overflow) {
+    /* Fast path: when every tile row is guaranteed overflow-safe INT8 grid (or verified overflow-free),
+     * populate on CPU (~2 us, zero GPU wait). */
+    if (w->i8_grid_mode == i8_grid_all_eligible && !w->has_actual_i8_overflow && !unscanned_padded_ovf) {
         std::lock_guard<std::mutex> guard(cache->mu);
         if (cache->ready.load(std::memory_order_relaxed))
             return cache->buf;
@@ -96,7 +112,7 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
 
     /* Otherwise encode precompute pass directly into caller's MTLCommandBuffer (zero commit/wait blocking). */
     Buffer target = nil;
-    bool claim_cache = false;
+    std::shared_ptr<InflightClaimToken> claim;
     {
         std::lock_guard<std::mutex> guard(cache->mu);
         if (cache->ready.load(std::memory_order_relaxed))
@@ -107,9 +123,19 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
                 *out_err = FTQ_ERROR_OUT_OF_MEMORY;
                 return nil;
             }
+            try {
+                claim = std::shared_ptr<InflightClaimToken>(new (std::nothrow) InflightClaimToken());
+            } catch (...) {
+                claim.reset();
+            }
+            if (!claim) {
+                *out_err = FTQ_ERROR_OUT_OF_MEMORY;
+                return nil;
+            }
+            claim->cache = cache;
+            claim->buf = pbuf;
             cache->buf = pbuf;
             cache->inflight = true;
-            claim_cache = true;
             target = pbuf;
         }
     }
@@ -124,16 +150,14 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
     bool enc_owned = true, enc_conc = false;
     Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
     if (!e) {
-        if (claim_cache) {
-            std::lock_guard<std::mutex> guard(cache->mu);
-            cache->inflight = false;
-            cache->buf = nil;
-        }
         *out_err = FTQ_ERROR_BACKEND;
         return nil;
     }
+    const bool check_ovf = (w->i8_grid_mode == i8_grid_mixed)
+                               ? w->may_have_i8_grid_overflow
+                               : (w->has_actual_i8_overflow || unscanned_padded_ovf);
     uint32_t cfg[4] = {w->pc / 16u, out_rows, out_cols, 0u};
-    uint32_t flags[2] = {uint32_t(w->i8_grid_mode), w->may_have_i8_grid_overflow ? 1u : 0u};
+    uint32_t flags[2] = {uint32_t(w->i8_grid_mode), check_ovf ? 1u : 0u};
     [e setComputePipelineState:w->precompute_i8_row_params];
     [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
@@ -146,11 +170,16 @@ static Buffer prepare_i8_row_params_async(ftq_metal_ctx *c, const ftq_metal_tens
     dispatch_end(e, enc_owned, w->pr / 16u, 1u, 256u);
     if (out_ran_gpu_precompute) *out_ran_gpu_precompute = true;
 
-    if (claim_cache) {
-        auto claim = std::make_shared<InflightClaimToken>(InflightClaimToken{cache});
+    if (claim) {
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            if (cb.status == MTLCommandBufferStatusCompleted) {
-                claim->cache->ready.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(claim->cache->mu);
+            if (claim->cache->buf == claim->buf) {
+                if (cb.status == MTLCommandBufferStatusCompleted) {
+                    claim->cache->ready.store(true, std::memory_order_release);
+                } else {
+                    claim->cache->buf = nil;
+                }
+                claim->cache->inflight = false;
             }
         }];
     }
@@ -369,7 +398,7 @@ static ftq_status encode_fwht128_batch_impl(ftq_metal_ctx *c, void *mtl_cmd_buf,
         if (batch == 1u) {
             dispatch_end(e, enc_owned, (blocks_per_line + 7u) / 8u, 1u, 256u);
         } else {
-            dispatch_end(e, enc_owned, blocks_per_line, (batch + 7u) / 8u, 256u);
+            dispatch_end(e, enc_owned, blocks_per_line, size_t((uint64_t(batch) + 7u) / 8u), 256u);
         }
         return FTQ_OK;
     }

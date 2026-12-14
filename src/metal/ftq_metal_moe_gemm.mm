@@ -33,7 +33,6 @@ static ftq_status encode_moe_gemm_f32_impl(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    // FTQ_GEMM_ALLOW_W8A8 is accepted as an advisory cross-backend hint and ignored on Metal (no W8A8 path).
     if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
@@ -139,26 +138,24 @@ static ftq_status encode_moe_gemm_f32_impl(
         if (y_aliases_routing) return FTQ_ERROR_INVALID_ARG;
         const bool need_y_buf = !raw_out && (tbl->has_rot_out || overlap);
 
-        const bool use_grouped_mma =
-            ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (n_pairs > tbl->max_slots || n_tokens >= 16u);
+        const ftq_metal_bridge::MoeGroupedPlan plan =
+            ftq_metal_bridge::resolve_moe_grouped_plan(c, tbl, flags, n_tokens, n_pairs);
+        const bool use_w8a8 = plan.use_w8a8;
+        const bool use_grouped_mma = plan.grouped;
         const bool fuse_moe_rot_in = (!use_grouped_mma && tbl->has_rot_in && !overlap);
-        Pipeline grouped_pipe = nil;
-        bool use_tensor_grouped = false;
-        if (use_grouped_mma) {
-            grouped_pipe =
-                tbl->uniform_rate
-                    ? (tbl->moe_grouped_tensor_uniform ? tbl->moe_grouped_tensor_uniform : tbl->moe_grouped_mma_uniform)
-                    : (c->moeGroupedF16Tensor ? c->moeGroupedF16Tensor : c->moeGroupedF16Mma);
-            use_tensor_grouped = (grouped_pipe == tbl->moe_grouped_tensor_uniform || grouped_pipe == c->moeGroupedF16Tensor);
+        Pipeline grouped_pipe = plan.grouped_pipe;
+        const bool use_tensor_grouped = plan.use_tensor_grouped;
+        const bool has_shared_routing =
+            use_grouped_mma && (shared_prep != nullptr && shared_prep->grouped && shared_prep->work != nil);
+        uint32_t tile_m = has_shared_routing ? shared_prep->tile_m : plan.tile_m;
+        if (!has_shared_routing && shared_prep != nullptr && shared_prep->force_tile_m > 0u) {
+            tile_m = std::min(tile_m, shared_prep->force_tile_m);
         }
-        const uint32_t tile_m =
-            (use_tensor_grouped && c->device.maxThreadgroupMemoryLength >= 18432u && n_pairs > 22u * tbl->max_slots)
-                ? 64u
-                : 32u;
-        const uint32_t max_m_tiles =
-            use_grouped_mma
-                ? std::min<uint32_t>(n_pairs, (n_pairs / tile_m) + std::min<uint32_t>(n_pairs, tbl->max_slots))
-                : 0u;
+        const uint32_t max_m_tiles = has_shared_routing
+            ? shared_prep->max_m_tiles
+            : (use_grouped_mma
+                   ? std::min<uint32_t>(n_pairs, (n_pairs / tile_m) + std::min<uint32_t>(n_pairs, tbl->max_slots))
+                   : 0u);
 
         MetalMoeArgs ma{};
         ma.n_pairs = n_pairs;
@@ -197,16 +194,25 @@ static ftq_status encode_moe_gemm_f32_impl(
             const size_t work_bytes     = align256(off_xscales + size_t(n_pairs) * sizeof(float));
 
             size_t xf_elems = 0u, xf_bytes = 0u;
+            const size_t x_elem_sz = use_w8a8 ? sizeof(int8_t) : sizeof(uint16_t);
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pc_max), &xf_elems) ||
-                !ftq_internal::safe_mul_size(xf_elems, sizeof(uint16_t), &xf_bytes))
+                !ftq_internal::safe_mul_size(xf_elems, x_elem_sz, &xf_bytes))
                 return FTQ_ERROR_BAD_SHAPE;
 
-            const bool has_shared =
-                (shared_prep != nullptr && shared_prep->grouped && shared_prep->work != nil &&
-                 shared_prep->x_sorted_f16 != nil);
-            Buffer work = has_shared ? shared_prep->work : checkout_scratch(c, cmd, work_bytes);
-            Buffer x_sorted_f16 = has_shared ? shared_prep->x_sorted_f16 : checkout_scratch(c, cmd, xf_bytes);
-            if (!work || !x_sorted_f16) return FTQ_ERROR_OUT_OF_MEMORY;
+            Buffer shared_x =
+                has_shared_routing ? (use_w8a8 ? shared_prep->x_sorted_i8 : shared_prep->x_sorted_f16) : nil;
+            const bool can_reuse_x = has_shared_routing && shared_prep->allow_x_reuse && (shared_x != nil);
+            const bool use_work_xscales = !has_shared_routing || can_reuse_x;
+            Buffer work = has_shared_routing ? shared_prep->work : checkout_scratch(c, cmd, work_bytes);
+            Buffer x_sorted = can_reuse_x ? shared_x : checkout_scratch(c, cmd, xf_bytes);
+            Buffer x_scales_buf =
+                use_work_xscales ? work : checkout_scratch(c, cmd, size_t(n_pairs) * sizeof(float));
+            const size_t bind_off_totals = has_shared_routing ? shared_prep->off_totals : off_totals;
+            const size_t bind_off_sorted = has_shared_routing ? shared_prep->off_sorted : off_sorted;
+            const size_t bind_off_mtiles = has_shared_routing ? shared_prep->off_mtiles : off_mtiles;
+            const size_t bind_off_xscales =
+                use_work_xscales ? (has_shared_routing ? shared_prep->off_xscales : off_xscales) : 0u;
+            if (!work || !x_sorted || !x_scales_buf) return FTQ_ERROR_OUT_OF_MEMORY;
 
             Buffer y_rot = nil;
             if (need_y_buf) {
@@ -222,7 +228,7 @@ static ftq_status encode_moe_gemm_f32_impl(
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
 
-            if (!has_shared) {
+            if (!has_shared_routing) {
                 if (tbl->max_slots <= 256u && n_pairs <= 65536u) {
                     // Single-TG fused routing (zero + histogram + scan + tile emit + scatter), 1024 threads when allowed.
                     [e setComputePipelineState:c->moeRouteMapTiles];
@@ -278,23 +284,35 @@ static ftq_status encode_moe_gemm_f32_impl(
                       threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                     stage_barrier(e, enc_conc, work);
                 }
-
-                const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedF16Norot;
-                [e setComputePipelineState:(prep_norot ? c->moePrepSortedF16Norot : c->moePrepSortedF16)];
-                [e setBuffer:work offset:off_sorted atIndex:0];
-                [e setBuffer:work offset:off_totals atIndex:1];
+            }
+            if (!can_reuse_x) {
+                Pipeline prep_pipe = nil;
+                if (use_w8a8) {
+                    const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedI8Norot;
+                    prep_pipe = prep_norot ? c->moePrepSortedI8Norot : c->moePrepSortedI8;
+                } else {
+                    const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedF16Norot;
+                    prep_pipe = prep_norot ? c->moePrepSortedF16Norot : c->moePrepSortedF16;
+                }
+                [e setComputePipelineState:prep_pipe];
+                [e setBuffer:work offset:bind_off_sorted atIndex:0];
+                [e setBuffer:work offset:bind_off_totals atIndex:1];
                 [e setBuffer:bids offset:off_ids atIndex:2];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
                 [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
                 [e setBuffer:tbl->blob_buf offset:0 atIndex:5];
                 [e setBuffer:bx offset:off_x atIndex:6];
-                [e setBuffer:x_sorted_f16 offset:0 atIndex:7];
-                [e setBuffer:work offset:off_xscales atIndex:8];
+                [e setBuffer:x_sorted offset:0 atIndex:7];
+                [e setBuffer:x_scales_buf offset:bind_off_xscales atIndex:8];
                 [e setBytes:&ma length:sizeof(ma) atIndex:9];
                 [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u)
                   threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
             }
-            stage_barrier(e, enc_conc, work, x_sorted_f16);
+            if (use_work_xscales) {
+                stage_barrier(e, enc_conc, work, x_sorted);
+            } else {
+                stage_barrier(e, enc_conc, x_sorted, x_scales_buf);
+            }
 
             if ((flags & FTQ_MOE_SKIP_MISSING) == 0u) {
                 [e setComputePipelineState:c->moeZeroMissingF32];
@@ -303,7 +321,7 @@ static ftq_status encode_moe_gemm_f32_impl(
                 [e setBuffer:tbl->slots_buf offset:0 atIndex:2];
                 [e setBuffer:by offset:off_y atIndex:3];
                 [e setBytes:&ma length:sizeof(ma) atIndex:4];
-                [e setBuffer:work offset:off_totals atIndex:5];
+                [e setBuffer:work offset:bind_off_totals atIndex:5];
                 [e dispatchThreadgroups:MTLSizeMake(std::min<uint32_t>(n_pairs, 256u), 1u, 1u)
                   threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 if (!need_y_buf) stage_barrier(e, enc_conc, by);
@@ -316,13 +334,13 @@ static ftq_status encode_moe_gemm_f32_impl(
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];
             [e setBuffer:tbl->scales_pool offset:0 atIndex:2];
-            [e setBuffer:tbl->lut_half2_pool offset:0 atIndex:3];
+            [e setBuffer:(use_w8a8 ? tbl->lut_i8_pool : tbl->lut_half2_pool) offset:0 atIndex:3];
             [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
-            [e setBuffer:work offset:off_mtiles atIndex:5];
-            [e setBuffer:work offset:off_totals atIndex:6];
-            [e setBuffer:work offset:off_sorted atIndex:7];
-            [e setBuffer:x_sorted_f16 offset:0 atIndex:8];
-            [e setBuffer:work offset:off_xscales atIndex:9];
+            [e setBuffer:work offset:bind_off_mtiles atIndex:5];
+            [e setBuffer:work offset:bind_off_totals atIndex:6];
+            [e setBuffer:work offset:bind_off_sorted atIndex:7];
+            [e setBuffer:x_sorted offset:0 atIndex:8];
+            [e setBuffer:x_scales_buf offset:bind_off_xscales atIndex:9];
             [e setBuffer:(y_rot ? y_rot : by) offset:(y_rot ? 0u : off_y) atIndex:10];
             [e setBytes:&ma length:sizeof(ma) atIndex:11];
             [e dispatchThreadgroups:MTLSizeMake((tbl->pr_max + 63u) / 64u, max_m_tiles, 1u)
@@ -332,8 +350,8 @@ static ftq_status encode_moe_gemm_f32_impl(
                 stage_barrier(e, enc_conc, y_rot, ((flags & FTQ_MOE_SKIP_MISSING) == 0u) ? by : nil);
                 const uint32_t post_blocks = tbl->has_rot_out ? (tbl->pr_max / 128u) : ((tbl->rows + 127u) / 128u);
                 [e setComputePipelineState:c->moeFwhtPostSortedF32];
-                [e setBuffer:work offset:off_sorted atIndex:0];
-                [e setBuffer:work offset:off_totals atIndex:1];
+                [e setBuffer:work offset:bind_off_sorted atIndex:0];
+                [e setBuffer:work offset:bind_off_totals atIndex:1];
                 [e setBuffer:bids offset:off_ids atIndex:2];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
                 [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
@@ -346,13 +364,16 @@ static ftq_status encode_moe_gemm_f32_impl(
             }
             if (out_prep) {
                 out_prep->work = work;
-                out_prep->x_sorted_f16 = x_sorted_f16;
-                out_prep->off_totals = off_totals;
-                out_prep->off_sorted = off_sorted;
-                out_prep->off_mtiles = off_mtiles;
-                out_prep->off_xscales = off_xscales;
+                out_prep->x_sorted_f16 = use_w8a8 ? nil : x_sorted;
+                out_prep->x_sorted_i8 = use_w8a8 ? x_sorted : nil;
+                out_prep->off_totals = bind_off_totals;
+                out_prep->off_sorted = bind_off_sorted;
+                out_prep->off_mtiles = bind_off_mtiles;
+                out_prep->off_xscales = bind_off_xscales;
                 out_prep->max_m_tiles = max_m_tiles;
+                out_prep->tile_m = tile_m;
                 out_prep->grouped = true;
+                out_prep->allow_x_reuse = true;
             }
             if (enc_owned) [e endEncoding];
             return FTQ_OK;

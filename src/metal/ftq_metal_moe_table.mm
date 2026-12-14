@@ -9,7 +9,8 @@ using namespace ftq_metal_internal;
 
 namespace {
 ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries, bool use_clut,
-                          Pipeline *out_gemv, Pipeline *out_gemv_norot, Pipeline *out_mma, Pipeline *out_tensor) {
+                          Pipeline *out_gemv, Pipeline *out_gemv_norot, Pipeline *out_mma, Pipeline *out_tensor,
+                          Pipeline *out_w8a8_tensor) {
     std::lock_guard<std::mutex> guard(c->lock);
     uint32_t shift = lutEntries == 1024u ? 21u : 22u, mask = lutEntries - 1u;
     bool var = false;
@@ -34,19 +35,25 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
                                           : nil;
         if (moe_tensor_uniform && (moe_tensor_uniform.threadExecutionWidth != 32 || moe_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
             moe_tensor_uniform = nil;
+        Pipeline moe_w8a8_tensor_uniform = (c->hasTensor && c->libraryTensor)
+                                               ? pipeline(c, c->libraryTensor, @"moe_grouped_w8a8_tensor_uniform", v)
+                                               : nil;
+        if (moe_w8a8_tensor_uniform && (moe_w8a8_tensor_uniform.threadExecutionWidth != 32 || moe_w8a8_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
+            moe_w8a8_tensor_uniform = nil;
         if (!moe_gemv_uniform || !moe_gemv_uniform_norot || !moe_mma_uniform) return FTQ_ERROR_BACKEND;
         if (moe_gemv_uniform.threadExecutionWidth != 32 || moe_gemv_uniform.maxTotalThreadsPerThreadgroup < 128 ||
             moe_gemv_uniform_norot.threadExecutionWidth != 32 || moe_gemv_uniform_norot.maxTotalThreadsPerThreadgroup < 128 ||
             moe_mma_uniform.threadExecutionWidth != 32 || moe_mma_uniform.maxTotalThreadsPerThreadgroup < 128)
             return FTQ_ERROR_UNSUPPORTED;
         pipelines = @[ moe_gemv_uniform, moe_mma_uniform, (moe_tensor_uniform ? (id)moe_tensor_uniform : (id)[NSNull null]),
-                       moe_gemv_uniform_norot ];
+                       moe_gemv_uniform_norot, (moe_w8a8_tensor_uniform ? (id)moe_w8a8_tensor_uniform : (id)[NSNull null]) ];
         c->moeCache[key] = pipelines;
     }
     *out_gemv = pipelines[0];
     *out_mma  = pipelines[1];
     *out_tensor = (pipelines[2] != [NSNull null]) ? pipelines[2] : nil;
     *out_gemv_norot = pipelines[3];
+    *out_w8a8_tensor = (pipelines[4] != [NSNull null]) ? pipelines[4] : nil;
     return FTQ_OK;
 }
 } // namespace
@@ -82,15 +89,27 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         std::vector<float> h_scales;
         std::vector<float> h_luts;
         std::vector<uint32_t> h_luts_h2;
+        std::vector<uint16_t> h_luts_i8;
         struct BuiltinLutKey {
             uint8_t kind;
             uint16_t id;
             uint16_t version;
             uint64_t off_elems;
+            uint64_t i8_off_elems;
         };
         std::vector<BuiltinLutKey> builtin_luts;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+        struct OvfProbeSlot {
+            uint32_t slot;
+            uint32_t ovf_rows;
+            uint32_t ovf_cols;
+        };
+        std::vector<OvfProbeSlot> ovf_slots;
+#endif
         uint64_t running_off = 0ull;
         bool uniform_rate = true;
+        bool all_fp16_mma_safe = true;
+        bool all_w8a8_eligible = true;
         uint16_t u_nc = 0u, u_fb = 0u;
         uint32_t u_lut_entries = 0u;
 
@@ -159,19 +178,50 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             h_rates.resize(row_rates_off_elems + size_t(nr));
             ftq_rate_spec spec{};
             if (!var) ftq_rate_info(tv.fmt.rate_q3, &spec);
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+            const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
+                tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, tv.lut);
+            bool slot_may_ovf = false;
+#endif
+            bool slot_w8a8_eligible = ftq_internal::is_lut_int8(tv.fmt.lut_kind);
             uint64_t packed_payload = 0ull;
             for (uint32_t i = 0u; i < nr; ++i) {
                 ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
                 float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
                 if (!std::isfinite(delta) || delta < 0.0f) return FTQ_ERROR_CORRUPT;
                 float eff_delta = delta > 0.0f ? delta : spec.default_delta;
+                if (slot_w8a8_eligible) {
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+                    auto cls = ftq_internal::classify_tile_row_i8_grid(
+                        tv.fmt.lut_kind, spec.fine_bits, eff_delta, max_lut_abs_i8);
+                    if (cls == ftq_internal::I8GridClass::off_grid) {
+                        slot_w8a8_eligible = false;
+                    } else if (cls == ftq_internal::I8GridClass::grid_may_overflow) {
+                        slot_may_ovf = true;
+                    }
+#else
+                    if (!ftq_internal::is_tile_row_i8_grid_eligible(
+                            tv.fmt.lut_kind, spec.fine_bits, eff_delta)) {
+                        slot_w8a8_eligible = false;
+                    }
+#endif
+                }
                 h_rates[row_rates_off_elems + i] = {packed_payload / 4ull, eff_delta, spec.nc, spec.fine_bits};
                 packed_payload += uint64_t(pc / 16u) * spec.tile_bytes;
             }
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+            if (slot_w8a8_eligible && slot_may_ovf) {
+                ovf_slots.push_back({e, lay.signs_out_bytes ? pr : lay.fmt.rows, lay.signs_in_bytes ? pc : lay.fmt.cols});
+            }
+#endif
 
             uint64_t lut_off_elems = 0ull;
+            uint64_t lut_i8_off_elems = 0ull;
             ftq_internal::PairLutF32 lut{};
             ftq_internal::resolve_lut_f32(&tv, lut);
+            if (!check_fp16_mma_safe(lut, &h_rates[row_rates_off_elems], nr)) {
+                all_fp16_mma_safe = false;
+            }
             uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
             uint32_t lut_h2_entries = 0u;
             ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &lut_h2_entries);
@@ -181,6 +231,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
                 for (const BuiltinLutKey &bk : builtin_luts) {
                     if (bk.kind == tv.fmt.lut_kind && bk.id == tv.fmt.lut_id && bk.version == tv.fmt.lut_version) {
                         lut_off_elems = bk.off_elems;
+                        lut_i8_off_elems = bk.i8_off_elems;
                         found_builtin = true;
                         break;
                     }
@@ -188,8 +239,19 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             }
             if (!found_builtin) {
                 lut_off_elems = uint64_t(h_luts.size() / 2u);
+                if (ftq_internal::is_lut_int8(tv.fmt.lut_kind)) {
+                    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
+                    uint32_t lut_i8_entries = 0u;
+                    if (!resolve_lut_i8_u16(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version,
+                                            tv.lut, lut_i8, &lut_i8_entries)) {
+                        return FTQ_ERROR_UNSUPPORTED;
+                    }
+                    lut_i8_off_elems = uint64_t(h_luts_i8.size());
+                    h_luts_i8.insert(h_luts_i8.end(), lut_i8, lut_i8 + lut_i8_entries);
+                }
                 if (!custom_lut) {
-                    builtin_luts.push_back({tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, lut_off_elems});
+                    builtin_luts.push_back(
+                        {tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, lut_off_elems, lut_i8_off_elems});
                 }
                 const size_t old_sz = h_luts.size();
                 h_luts.resize(old_sz + size_t(lut.entries) * 2u);
@@ -203,6 +265,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
                     h_luts_h2[old_h2 + i] = lut_h2[i];
                 }
             }
+            all_w8a8_eligible = all_w8a8_eligible && slot_w8a8_eligible;
 
             if (var) {
                 uniform_rate = false;
@@ -220,6 +283,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             sl.row_rates_off_elems = uint64_t(row_rates_off_elems);
             sl.lut_off_elems = lut_off_elems;
             sl.lut_half2_off_elems = lut_off_elems;
+            sl.lut_i8_off_elems = lut_i8_off_elems;
             sl.signs_in_off_bytes = lay.signs_in_bytes ? uint64_t(blob_off + size_t(lay.signs_in_offset)) : 0ull;
             sl.signs_out_off_bytes = lay.signs_out_bytes ? uint64_t(blob_off + size_t(lay.signs_out_offset)) : 0ull;
             sl.pr = pr;
@@ -235,15 +299,18 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         }
 
         tbl->uniform_rate = uniform_rate;
+        tbl->all_fp16_mma_safe = all_fp16_mma_safe;
         if (uniform_rate) {
             const bool use_clut = (u_nc < 32u) && (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
-            Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil;
-            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot, &mma_u, &tensor_u);
+            Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
+            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot, &mma_u,
+                                              &tensor_u, &w8a8_tensor_u);
             if (sp_st != FTQ_OK) return sp_st;
             tbl->moe_gemv_uniform = gemv_u;
             tbl->moe_gemv_uniform_norot = gemv_u_norot;
             tbl->moe_grouped_mma_uniform = mma_u;
             tbl->moe_grouped_tensor_uniform = tensor_u;
+            tbl->moe_grouped_w8a8_tensor_uniform = w8a8_tensor_u;
         }
 
         tbl->slots_buf = allocate(c, h_slots.size() * sizeof(MetalMoeSlot), h_slots.data());
@@ -251,10 +318,54 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         tbl->scales_pool = allocate(c, h_scales.size() * sizeof(float), h_scales.data());
         tbl->lut_pool = allocate(c, h_luts.size() * sizeof(float), h_luts.data());
         tbl->lut_half2_pool = allocate(c, h_luts_h2.size() * sizeof(uint32_t), h_luts_h2.data());
+        if (!h_luts_i8.empty()) {
+            tbl->lut_i8_pool = allocate(c, h_luts_i8.size() * sizeof(uint16_t), h_luts_i8.data());
+            if (!tbl->lut_i8_pool) return FTQ_ERROR_OUT_OF_MEMORY;
+        }
+        tbl->all_w8a8_eligible = all_w8a8_eligible && (tbl->lut_i8_pool != nil);
         if (!tbl->slots_buf || !tbl->row_rates_pool || !tbl->scales_pool ||
             !tbl->lut_pool || !tbl->lut_half2_pool) {
             return FTQ_ERROR_OUT_OF_MEMORY;
         }
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+        if (tbl->all_w8a8_eligible && !ovf_slots.empty()) {
+            Buffer ovf_buf = allocate(c, ovf_slots.size() * sizeof(uint32_t));
+            if (!ovf_buf) return FTQ_ERROR_OUT_OF_MEMORY;
+            std::memset(ovf_buf.contents, 0, ovf_slots.size() * sizeof(uint32_t));
+            Command cmd = [c->queue commandBuffer];
+            Encoder enc = [cmd computeCommandEncoder];
+            if (!cmd || !enc) return FTQ_ERROR_BACKEND;
+            [enc setComputePipelineState:c->checkI8ActualOverflow];
+            bool any_dispatched = false;
+            for (size_t k = 0u; k < ovf_slots.size(); ++k) {
+                const OvfProbeSlot &ps = ovf_slots[k];
+                const MetalMoeSlot &sl = h_slots[ps.slot];
+                const uint32_t ovf_tr = (ps.ovf_rows + 15u) / 16u;
+                if (ovf_tr == 0u || ps.ovf_cols == 0u) continue;
+                const uint32_t cfg[4] = {ps.ovf_rows, ps.ovf_cols, sl.lut_shift, sl.lut_mask};
+                [enc setBuffer:tbl->blob_buf offset:size_t(sl.payload_off_words) * 4u atIndex:0];
+                [enc setBuffer:tbl->row_rates_pool offset:size_t(sl.row_rates_off_elems) * sizeof(TileRowRate) atIndex:1];
+                [enc setBuffer:tbl->lut_i8_pool offset:size_t(sl.lut_i8_off_elems) * sizeof(uint16_t) atIndex:2];
+                [enc setBuffer:ovf_buf offset:k * sizeof(uint32_t) atIndex:3];
+                [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(ovf_tr, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                any_dispatched = true;
+            }
+            [enc endEncoding];
+            if (any_dispatched) {
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                if (cmd.status != MTLCommandBufferStatusCompleted) return FTQ_ERROR_BACKEND;
+                const auto *flags = static_cast<const uint32_t *>(ovf_buf.contents);
+                for (size_t k = 0u; k < ovf_slots.size(); ++k) {
+                    if (flags[k] != 0u) {
+                        tbl->all_w8a8_eligible = false;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
 
         *out_table = tbl.release();
         return FTQ_OK;
@@ -262,3 +373,6 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 }
 
 void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl) { delete tbl; }
+int ftq_metal_moe_table_is_w8a8_eligible(const ftq_metal_moe_table *tbl) {
+    return (tbl && tbl->all_w8a8_eligible) ? 1 : 0;
+}

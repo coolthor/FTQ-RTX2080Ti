@@ -282,6 +282,270 @@ kernel void f32_strided_pad_scale_f16_batch(device const float *src [[buffer(0)]
                               cfg.x, cfg.y, sg, lane, sg_max);
 }
 
+inline uchar quant_i8_byte(float v, bool tiny, float inv, uint mode) {
+    if (mode == 1u) return 0u;
+    if (mode == 2u) return uchar(char(isinf(v) ? (v > 0.0f ? 127 : -127) : 0));
+    if (inv <= 0.0f || !isfinite(v)) return 0u;
+    float vb = tiny ? ldexp_pow2_f32(v, 64) : v;
+    int q = clamp(int(rint(vb * inv)), -127, 127);
+    return uchar(char(q));
+}
+
+inline uint quant_i8_pack4(float4 v, bool tiny, float inv, uint mode) {
+    return uint(quant_i8_byte(v.x, tiny, inv, mode))
+         | (uint(quant_i8_byte(v.y, tiny, inv, mode)) << 8u)
+         | (uint(quant_i8_byte(v.z, tiny, inv, mode)) << 16u)
+         | (uint(quant_i8_byte(v.w, tiny, inv, mode)) << 24u);
+}
+
+inline void accum_i8_elem(float x, thread uint &umax, thread bool &local_nan, thread bool &local_inf) {
+    uint ax = as_type<uint>(x) & 0x7FFFFFFFu;
+    if (ax > 0x7F800000u) local_nan = true;
+    else if (ax == 0x7F800000u) local_inf = true;
+    else umax = max(umax, ax);
+}
+
+inline void accum_i8_vec4(float4 v, thread uint &umax, thread bool &local_nan, thread bool &local_inf) {
+    accum_i8_elem(v.x, umax, local_nan, local_inf);
+    accum_i8_elem(v.y, umax, local_nan, local_inf);
+    accum_i8_elem(v.z, umax, local_nan, local_inf);
+    accum_i8_elem(v.w, umax, local_nan, local_inf);
+}
+
+inline void i8_quant_params(uint rmax_u, uint rflags,
+                            thread float &out_scale, thread bool &out_tiny,
+                            thread float &out_inv, thread uint &out_mode) {
+    if ((rflags & 1u) != 0u) {
+        out_scale = NAN;
+        out_tiny = false;
+        out_inv = 0.0f;
+        out_mode = 1u;
+    } else if ((rflags & 2u) != 0u) {
+        out_scale = INFINITY;
+        out_tiny = false;
+        out_inv = 0.0f;
+        out_mode = 2u;
+    } else if (rmax_u > 0u && rmax_u < 0x7F800000u) {
+        float rmax = as_type<float>(rmax_u);
+        bool tiny = (rmax_u < 0x05800000u); /* < 2^-116 */
+        float rmax_boost = tiny ? ldexp_pow2_f32(rmax, 64) : rmax;
+        float sc_boost = rmax_boost / 127.0f;
+        out_tiny = tiny;
+        out_scale = tiny ? ldexp_pow2_f32(sc_boost, -64) : sc_boost;
+        out_inv = 127.0f / rmax_boost;
+        out_mode = 0u;
+    } else {
+        out_scale = 0.0f;
+        out_tiny = false;
+        out_inv = 0.0f;
+        out_mode = 0u;
+    }
+}
+
+inline void prep_scaled_i8_row_norot(device const float *srow, device int8_t *drow, device float *dst_scale,
+                                     uint valid_cols, uint pc, uint sg, uint lane,
+                                     threadgroup uint *sg_umax, threadgroup uint *sg_flags) {
+    uint tid = 32u * sg + lane;
+    uint umax = 0u;
+    bool local_nan = false;
+    bool local_inf = false;
+    float4 vals[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint c0 = 4u * (tid + 128u * j);
+        float4 v(0.0f);
+        if (c0 < pc) {
+            v = float4((c0 + 0u < valid_cols) ? srow[c0 + 0u] : 0.0f,
+                       (c0 + 1u < valid_cols) ? srow[c0 + 1u] : 0.0f,
+                       (c0 + 2u < valid_cols) ? srow[c0 + 2u] : 0.0f,
+                       (c0 + 3u < valid_cols) ? srow[c0 + 3u] : 0.0f);
+            accum_i8_vec4(v, umax, local_nan, local_inf);
+        }
+        vals[j] = v;
+    }
+    uint sm = simd_max(umax);
+    uint sf = (simd_any(local_nan) ? 1u : 0u) | (simd_any(local_inf) ? 2u : 0u);
+    if (lane == 0u) {
+        sg_umax[sg] = sm;
+        sg_flags[sg] = sf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rmax_u = max(max(sg_umax[0], sg_umax[1]), max(sg_umax[2], sg_umax[3]));
+    uint rflags = sg_flags[0] | sg_flags[1] | sg_flags[2] | sg_flags[3];
+    float scale, inv;
+    bool tiny;
+    uint mode;
+    i8_quant_params(rmax_u, rflags, scale, tiny, inv, mode);
+    if (tid == 0u) *dst_scale = scale;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint c0 = 4u * (tid + 128u * j);
+        if (c0 < pc) *(device uint *)(drow + c0) = quant_i8_pack4(vals[j], tiny, inv, mode);
+    }
+}
+
+inline void prep_scaled_i8_row(device const float *srow, device int8_t *drow, device float *dst_scale,
+                               device const uchar *signs, uint valid_cols, uint pc, bool rot_in,
+                               uint sg, uint lane, threadgroup float *row_buf,
+                               threadgroup uint *sg_umax, threadgroup uint *sg_flags) {
+    uint tid = 32u * sg + lane;
+    uint n_blocks = pc >> 7;
+    uint umax = 0u;
+    bool local_nan = false;
+    bool local_inf = false;
+
+    if (pc <= 4096u) {
+        if (rot_in) {
+            for (uint bx = sg; bx < n_blocks; bx += 4u) {
+                uint blk_off = bx * 128u;
+                uint index = blk_off + lane;
+                float4 v;
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint i = index + 32u * j;
+                    v[j] = (i < valid_cols) ? srow[i] : 0.0f;
+                }
+                v = fwht128_step_f32(apply_fwht128_signs(v, signs, blk_off, lane), lane);
+                accum_i8_vec4(v, umax, local_nan, local_inf);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    row_buf[index + 32u * j] = v[j];
+                }
+            }
+        } else {
+            for (uint i = tid; i < pc; i += 128u) {
+                float val = (i < valid_cols) ? srow[i] : 0.0f;
+                accum_i8_elem(val, umax, local_nan, local_inf);
+                row_buf[i] = val;
+            }
+        }
+        uint sm = simd_max(umax);
+        uint sf = (simd_any(local_nan) ? 1u : 0u) | (simd_any(local_inf) ? 2u : 0u);
+        if (lane == 0u) {
+            sg_umax[sg] = sm;
+            sg_flags[sg] = sf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint rmax_u = max(max(sg_umax[0], sg_umax[1]), max(sg_umax[2], sg_umax[3]));
+        uint rflags = sg_flags[0] | sg_flags[1] | sg_flags[2] | sg_flags[3];
+        float scale, inv;
+        bool tiny;
+        uint mode;
+        i8_quant_params(rmax_u, rflags, scale, tiny, inv, mode);
+        if (tid == 0u) *dst_scale = scale;
+        for (uint idx = tid; idx < (pc >> 2); idx += 128u) {
+            uint c0 = 4u * idx;
+            if (mode == 1u) {
+                *(device uint *)(drow + c0) = 0u;
+            } else {
+                float4 vf(row_buf[c0], row_buf[c0 + 1u], row_buf[c0 + 2u], row_buf[c0 + 3u]);
+                *(device uint *)(drow + c0) = quant_i8_pack4(vf, tiny, inv, mode);
+            }
+        }
+        return;
+    }
+
+    if (rot_in) {
+        for (uint bx = sg; bx < n_blocks; bx += 4u) {
+            uint blk_off = bx * 128u;
+            uint index = blk_off + lane;
+            float4 v;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint i = index + 32u * j;
+                v[j] = (i < valid_cols) ? srow[i] : 0.0f;
+            }
+            v = fwht128_step_f32(apply_fwht128_signs(v, signs, blk_off, lane), lane);
+            accum_i8_vec4(v, umax, local_nan, local_inf);
+        }
+    } else {
+        for (uint i = tid; i < pc; i += 128u) {
+            float val = (i < valid_cols) ? srow[i] : 0.0f;
+            accum_i8_elem(val, umax, local_nan, local_inf);
+        }
+    }
+    uint sm = simd_max(umax);
+    uint sf = (simd_any(local_nan) ? 1u : 0u) | (simd_any(local_inf) ? 2u : 0u);
+    if (lane == 0u) {
+        sg_umax[sg] = sm;
+        sg_flags[sg] = sf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rmax_u = max(max(sg_umax[0], sg_umax[1]), max(sg_umax[2], sg_umax[3]));
+    uint rflags = sg_flags[0] | sg_flags[1] | sg_flags[2] | sg_flags[3];
+    float scale, inv;
+    bool tiny;
+    uint mode;
+    i8_quant_params(rmax_u, rflags, scale, tiny, inv, mode);
+    if (tid == 0u) *dst_scale = scale;
+    if (mode == 1u) {
+        for (uint idx = tid; idx < (pc >> 2); idx += 128u) {
+            *(device uint *)(drow + 4u * idx) = 0u;
+        }
+        return;
+    }
+    if (rot_in) {
+        for (uint bx = sg; bx < n_blocks; bx += 4u) {
+            uint blk_off = bx * 128u;
+            uint index = blk_off + lane;
+            float4 v;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                uint i = index + 32u * j;
+                v[j] = (i < valid_cols) ? srow[i] : 0.0f;
+            }
+            v = fwht128_step_f32(apply_fwht128_signs(v, signs, blk_off, lane), lane);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                drow[index + 32u * j] = int8_t(quant_i8_byte(v[j], tiny, inv, mode));
+            }
+        }
+    } else {
+        for (uint idx = tid; idx < (pc >> 2); idx += 128u) {
+            uint c0 = 4u * idx;
+            float4 vf((c0 + 0u < valid_cols) ? srow[c0 + 0u] : 0.0f,
+                      (c0 + 1u < valid_cols) ? srow[c0 + 1u] : 0.0f,
+                      (c0 + 2u < valid_cols) ? srow[c0 + 2u] : 0.0f,
+                      (c0 + 3u < valid_cols) ? srow[c0 + 3u] : 0.0f);
+            *(device uint *)(drow + c0) = quant_i8_pack4(vf, tiny, inv, mode);
+        }
+    }
+}
+
+kernel void f32_strided_pad_fwht_scale_i8_batch(device const float *src [[buffer(0)]],
+                                                device int8_t *dst_i8 [[buffer(1)]],
+                                                device float *dst_scales [[buffer(2)]],
+                                                device const uchar *signs [[buffer(3)]],
+                                                constant uint4 &cfg [[buffer(4)]],
+                                                constant ulong &ld_src [[buffer(5)]],
+                                                uint group [[threadgroup_position_in_grid]],
+                                                uint sg [[simdgroup_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]]) {
+    uint b = group;
+    if (b >= cfg.z) return;
+    threadgroup float row_buf[4096];
+    threadgroup uint sg_umax[4];
+    threadgroup uint sg_flags[4];
+    prep_scaled_i8_row(src + ulong(b) * ld_src, dst_i8 + ulong(b) * cfg.y, &dst_scales[b],
+                       signs, cfg.x, cfg.y, cfg.w != 0u, sg, lane, row_buf, sg_umax, sg_flags);
+}
+
+kernel void f32_strided_pad_scale_i8_batch(device const float *src [[buffer(0)]],
+                                           device int8_t *dst_i8 [[buffer(1)]],
+                                           device float *dst_scales [[buffer(2)]],
+                                           constant uint4 &cfg [[buffer(4)]],
+                                           constant ulong &ld_src [[buffer(5)]],
+                                           uint group [[threadgroup_position_in_grid]],
+                                           uint sg [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    uint b = group;
+    if (b >= cfg.z) return;
+    threadgroup uint sg_umax[4];
+    threadgroup uint sg_flags[4];
+    prep_scaled_i8_row_norot(src + ulong(b) * ld_src, dst_i8 + ulong(b) * cfg.y, &dst_scales[b],
+                             cfg.x, cfg.y, sg, lane, sg_umax, sg_flags);
+}
+
 // Simdgroup MMA dense GEMM kernel: 128 threads (4 SGs), TM=32 x TN=64 x TK=32.
 kernel void gemm_f16_mma(device const uint *payload [[buffer(0)]],
                          device const TileRowRate *tile_row_rates [[buffer(1)]],
@@ -923,6 +1187,66 @@ kernel void moe_prep_sorted_f16_norot(device const uint *sorted_pair [[buffer(0)
     threadgroup float sg_max[4];
     prep_scaled_f16_row_norot(srow, x_sorted_f16 + ulong(pos) * ma.pc_max, &x_scales[pos], ma.valid_cols,
                               slots[slot].pc, sg, lane, sg_max);
+}
+
+kernel void moe_prep_sorted_i8(device const uint *sorted_pair [[buffer(0)]],
+                               device const uint *totals [[buffer(1)]],
+                               device const int32_t *ids [[buffer(2)]],
+                               device const int32_t *expert_to_slot [[buffer(3)]],
+                               device const MetalMoeSlot *slots [[buffer(4)]],
+                               device const uchar *signs_base [[buffer(5)]],
+                               device const float *x [[buffer(6)]],
+                               device int8_t *x_sorted_i8 [[buffer(7)]],
+                               device float *x_scales [[buffer(8)]],
+                               constant MetalMoeArgs &ma [[buffer(9)]],
+                               uint pos [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint n_valid = totals[1];
+    if (pos >= n_valid) return;
+    uint p = sorted_pair[pos];
+    uint t = p / ma.top_k;
+    uint s = p % ma.top_k;
+    uint sx = s % ma.n_x_slots;
+    int32_t raw_id = *(device const int32_t *)((device const uchar *)ids + ulong(t) * ma.ids_tok_s + ulong(s) * ma.ids_slot_s);
+    int slot = moe_resolve_slot(raw_id, expert_to_slot, ma, slots);
+    MetalMoeSlot sl = slots[slot];
+    bool rot_in = (sl.flags & 1u) != 0u;
+    device const uchar *sin = signs_base + sl.signs_in_off_bytes;
+    device const float *srow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
+    device int8_t *drow = x_sorted_i8 + ulong(pos) * ma.pc_max;
+    threadgroup float row_buf[4096];
+    threadgroup uint sg_umax[4];
+    threadgroup uint sg_flags[4];
+    prep_scaled_i8_row(srow, drow, &x_scales[pos], sin, ma.valid_cols, sl.pc, rot_in,
+                       sg, lane, row_buf, sg_umax, sg_flags);
+}
+
+kernel void moe_prep_sorted_i8_norot(device const uint *sorted_pair [[buffer(0)]],
+                                     device const uint *totals [[buffer(1)]],
+                                     device const int32_t *ids [[buffer(2)]],
+                                     device const int32_t *expert_to_slot [[buffer(3)]],
+                                     device const MetalMoeSlot *slots [[buffer(4)]],
+                                     device const float *x [[buffer(6)]],
+                                     device int8_t *x_sorted_i8 [[buffer(7)]],
+                                     device float *x_scales [[buffer(8)]],
+                                     constant MetalMoeArgs &ma [[buffer(9)]],
+                                     uint pos [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    uint n_valid = totals[1];
+    if (pos >= n_valid) return;
+    uint p = sorted_pair[pos];
+    uint t = p / ma.top_k;
+    uint s = p % ma.top_k;
+    uint sx = s % ma.n_x_slots;
+    int32_t raw_id = *(device const int32_t *)((device const uchar *)ids + ulong(t) * ma.ids_tok_s + ulong(s) * ma.ids_slot_s);
+    int slot = moe_resolve_slot(raw_id, expert_to_slot, ma, slots);
+    device const float *srow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
+    threadgroup uint sg_umax[4];
+    threadgroup uint sg_flags[4];
+    prep_scaled_i8_row_norot(srow, x_sorted_i8 + ulong(pos) * ma.pc_max, &x_scales[pos], ma.valid_cols,
+                             slots[slot].pc, sg, lane, sg_umax, sg_flags);
 }
 
 kernel void moe_zero_missing_f32(device const int32_t *ids [[buffer(0)]],
@@ -1573,6 +1897,320 @@ kernel void moe_grouped_f16_tensor_uniform(device const uint *payload_words [[bu
     moe_grouped_f16_tensor_impl(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots,
                                 m_tiles, totals, sorted_pair, x_sorted_f16, x_scales, y, ma, smem,
                                 group, sg, lane, true, static_nc, static_fine_bits, lut_shift, lut_mask);
+}
+
+inline void decode_stage_i8(device const uint *tile_base, uint stride_words, bool valid_tr,
+                            float fine_delta, uint nc, uint fb, thread const RingRowPlan &rp,
+                            threadgroup const ushort *lut_tg, uint lshift, uint lmask,
+                            uint sg, uint r, uint half_id, uint half_base, uint prev_lane,
+                            uint k0, uint k_tiles, threadgroup int8_t *w_buf) {
+    #pragma unroll
+    for (uint sub = 0u; sub < 2u; ++sub) {
+        uint k = k0 + half_id + 2u * sub;
+        threadgroup uint *w_tg =
+            (threadgroup uint *)(w_buf + (16u * sg + r) * 64u + (half_id + 2u * sub) * 16u);
+        if (valid_tr && k < k_tiles) {
+            decode_tile_to_i8_sm(tile_base + ulong(k) * stride_words, r, half_base, prev_lane,
+                                 nc, fb, fine_delta, rp, lut_tg, lshift, lmask, w_tg);
+        } else {
+            *((threadgroup uint4 *)w_tg) = uint4(0u);
+        }
+    }
+}
+
+template <int TM, int TK_DESC>
+inline void w8a8_tensor_matmul_run(device const uint *tile_base, uint stride_words, bool valid_tr,
+                                   float fine_delta, uint nc, uint fb, thread const RingRowPlan &rp,
+                                   threadgroup const ushort *lut_tg, uint lshift, uint lmask,
+                                   threadgroup int8_t *W_sm0, threadgroup int8_t *W_sm1,
+                                   device int8_t *x_ptr, uint pc, uint pc_stride, uint m_len, uint k_tiles,
+                                   uint sg, uint r, uint half_id, uint half_base, uint prev_lane,
+                                   threadgroup int32_t *C_sm) {
+    matmul2d<
+        matmul2d_descriptor(
+            TM, 64, TK_DESC, false, true, true,
+            matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(m_len)), array<int, 2>({1, int(pc_stride)}));
+    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(64, 64), array<int, 2>({1, 64}));
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), int32_t>();
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_tiles > 0u) {
+        decode_stage_i8(tile_base, stride_words, valid_tr, fine_delta, nc, fb, rp, lut_tg,
+                        lshift, lmask, sg, r, half_id, half_base, prev_lane, 0u, k_tiles, W_sm0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 4u, buf ^= 1u) {
+        threadgroup int8_t *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
+        threadgroup int8_t *w_next = (buf == 0u) ? W_sm1 : W_sm0;
+        uint next_k0 = k0 + 4u;
+        if (next_k0 < k_tiles) {
+            decode_stage_i8(tile_base, stride_words, valid_tr, fine_delta, nc, fb, rp, lut_tg,
+                            lshift, lmask, sg, r, half_id, half_base, prev_lane, next_k0, k_tiles, w_next);
+        }
+
+        int k_rem = (TK_DESC > 0) ? TK_DESC : int(min(64u, pc - k0 * 16u));
+        auto tW = tensor(w_cur, dextents<int32_t, 2>(k_rem, 64), array<int, 2>({1, 64}));
+        auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(k_rem, int(m_len)), array<int, 2>({1, int(pc_stride)}));
+        mm.run(tX, tW, cT);
+
+        if (next_k0 < k_tiles) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC = tensor(C_sm, dextents<int32_t, 2>(64, int(m_len)), array<int, 2>({1, 64}));
+    cT.store(tC);
+}
+
+// Metal 4 INT8 matmul2d dense GEMM: 128 threads (4 SGs), TM=64 x TN=64 x TK=64 (int8_t x int8_t -> int32_t).
+kernel void gemm_w8a8_tensor(device const uint *payload [[buffer(0)]],
+                             device const TileRowRate *tile_row_rates [[buffer(1)]],
+                             device const uint4 *lut_i8 [[buffer(2)]],
+                             device const float *stored_row_scales [[buffer(3)]],
+                             device const int8_t *x_i8 [[buffer(4)]],
+                             device const float *x_scales [[buffer(5)]],
+                             device float *y [[buffer(6)]],
+                             constant uint4 &cfg [[buffer(7)]],
+                             constant uint2 &dims_pad [[buffer(8)]],
+                             constant ulong &ld_y [[buffer(9)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    // cfg = {k_tiles, pr_valid_rows_for_write, batch, unused}, dims_pad = {pc, pr}
+    threadgroup uchar smem[16384];
+    threadgroup uint4 *lut_tg4 = (threadgroup uint4 *)smem;
+    threadgroup const ushort *lut_tg = (threadgroup const ushort *)smem;
+    threadgroup int8_t *W_sm0 = (threadgroup int8_t *)(smem + 2048u);
+    threadgroup int8_t *W_sm1 = (threadgroup int8_t *)(smem + 6144u);
+
+    uint m_base = group.y * 64u;
+    if (m_base >= cfg.z) return;
+
+    uint tid = 32u * sg + lane;
+    for (uint i = tid; i <= lut_mask / 8u; i += 128u) {
+        lut_tg4[i] = lut_i8[i];
+    }
+
+    uint valid_m = min(64u, cfg.z - m_base);
+    uint n_base = group.x * 64u;
+    uint active_nr = (dims_pad.y + 15u) / 16u;
+    uint tr = group.x * 4u + sg;
+    bool valid_tr = (tr < active_nr);
+
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = tile_row_rates[tr];
+        nc = variable_rate ? row.nc : static_nc;
+        fb = variable_rate ? row.fine_bits : static_fine_bits;
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    uint pc = dims_pad.x;
+    uint k_tiles = cfg.x;
+    device const uint *tile_base = payload + (valid_tr ? row.word_offset : 0ull);
+    device int8_t *x_ptr = (device int8_t *)(x_i8 + ulong(m_base) * pc);
+    threadgroup int32_t *C_sm = (threadgroup int32_t *)smem;
+
+    if ((k_tiles & 3u) == 0u) {
+        w8a8_tensor_matmul_run<64, 64>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp,
+                                       lut_tg, lut_shift, lut_mask, W_sm0, W_sm1, x_ptr, pc, pc,
+                                       valid_m, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    } else {
+        w8a8_tensor_matmul_run<64, static_cast<int>(dynamic_extent)>(
+            tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp,
+            lut_tg, lut_shift, lut_mask, W_sm0, W_sm1, x_ptr, pc, pc,
+            valid_m, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total_out = valid_m * 64u;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint m = idx >> 6u;
+        uint n = idx & 63u;
+        uint ng = n_base + n;
+        if (ng < cfg.y) {
+            y[ulong(m_base + m) * ld_y + ng] =
+                scale_w8a8_dot(C_sm[idx], stored_row_scales[ng], x_scales[m_base + m]);
+        }
+    }
+}
+
+template <int TM>
+inline void moe_grouped_w8a8_tensor_tile(device const uint *tile_base, uint stride_words, bool valid_tr, float fine_delta,
+                                         uint nc, uint fb, thread const RingRowPlan &rp,
+                                         threadgroup const ushort *lut_tg, uint lshift, uint lmask,
+                                         threadgroup int8_t *W_sm0, threadgroup int8_t *W_sm1,
+                                         device int8_t *x_ptr, uint pc, uint pc_max, uint m_len, uint k_tiles,
+                                         uint sg, uint r, uint half_id, uint half_base, uint prev_lane,
+                                         threadgroup int32_t *C_sm) {
+    if ((k_tiles & 3u) == 0u) {
+        w8a8_tensor_matmul_run<TM, 64>(tile_base, stride_words, valid_tr, fine_delta, nc, fb, rp,
+                                       lut_tg, lshift, lmask, W_sm0, W_sm1, x_ptr, pc, pc_max,
+                                       m_len, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    } else {
+        w8a8_tensor_matmul_run<TM, static_cast<int>(dynamic_extent)>(
+            tile_base, stride_words, valid_tr, fine_delta, nc, fb, rp,
+            lut_tg, lshift, lmask, W_sm0, W_sm1, x_ptr, pc, pc_max,
+            m_len, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    }
+}
+
+inline void moe_grouped_w8a8_tensor_impl(device const uint *payload_words,
+                                          device const TileRowRate *row_rates_pool,
+                                          device const float *scales_pool,
+                                          device const ushort *lut_i8_pool,
+                                          device const MetalMoeSlot *slots,
+                                          device const MetalMoeTile *m_tiles,
+                                          device const uint *totals,
+                                          device const uint *sorted_pair,
+                                          device const int8_t *x_sorted_i8,
+                                          device const float *x_scales,
+                                          device float *y,
+                                          constant MetalMoeArgs &ma,
+                                          threadgroup uchar *smem,
+                                          uint2 group, uint sg, uint lane,
+                                          bool uniform, ushort u_nc, ushort u_fb, uint u_lshift, uint u_lmask) {
+    if (group.y >= totals[0]) return;
+    MetalMoeTile mt = m_tiles[group.y];
+    MetalMoeSlot sl = slots[mt.slot];
+    uint active_rows = ((sl.flags & 2u) != 0u) ? sl.pr : ma.valid_rows;
+    uint n_base = group.x * 64u;
+    if (n_base >= active_rows || mt.m_len == 0u) return;
+
+    threadgroup uint4 *lut_tg4 = (threadgroup uint4 *)smem;
+    threadgroup const ushort *lut_tg = (threadgroup const ushort *)smem;
+    threadgroup int8_t *W_sm0 = (threadgroup int8_t *)(smem + 2048u);
+    threadgroup int8_t *W_sm1 = (threadgroup int8_t *)(smem + 6144u);
+
+    uint lmask = uniform ? u_lmask : sl.lut_mask;
+    uint lshift = uniform ? u_lshift : sl.lut_shift;
+    uint tid = 32u * sg + lane;
+    device const uint4 *slot_lut4 = (device const uint4 *)(lut_i8_pool + sl.lut_i8_off_elems);
+    for (uint i = tid; i <= lmask / 8u; i += 128u) {
+        lut_tg4[i] = slot_lut4[i];
+    }
+
+    uint active_nr = (active_rows + 15u) / 16u;
+    uint tr = group.x * 4u + sg;
+    bool valid_tr = (tr < active_nr);
+    uint r = lane & 15u;
+    uint half_id = lane >> 4;
+    uint half_base = lane & 16u;
+    uint prev_lane = half_base | ((r - 1u) & 15u);
+
+    TileRowRate row{};
+    uint nc = 0u, fb = 0u, stride_words = 0u;
+    RingRowPlan rp{};
+    if (valid_tr) {
+        row = row_rates_pool[sl.row_rates_off_elems + tr];
+        nc = uniform ? u_nc : (sl.is_var ? row.nc : sl.nc);
+        fb = uniform ? u_fb : (sl.is_var ? row.fine_bits : sl.fine_bits);
+        stride_words = nc / 2u + 8u * fb;
+        if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    }
+
+    uint k_tiles = sl.pc / 16u;
+    device const uint *slot_payload = payload_words + sl.payload_off_words;
+    device const uint *tile_base = slot_payload + (valid_tr ? row.word_offset : 0ull);
+    device int8_t *x_ptr = (device int8_t *)(x_sorted_i8 + ulong(mt.pos_start) * ma.pc_max);
+    threadgroup int32_t *C_sm = (threadgroup int32_t *)smem;
+
+    if (mt.m_len > 32u) {
+        moe_grouped_w8a8_tensor_tile<64>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+                                         W_sm0, W_sm1, x_ptr, sl.pc, ma.pc_max, mt.m_len, k_tiles,
+                                         sg, r, half_id, half_base, prev_lane, C_sm);
+    } else if (mt.m_len > 16u) {
+        moe_grouped_w8a8_tensor_tile<32>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+                                         W_sm0, W_sm1, x_ptr, sl.pc, ma.pc_max, mt.m_len, k_tiles,
+                                         sg, r, half_id, half_base, prev_lane, C_sm);
+    } else {
+        moe_grouped_w8a8_tensor_tile<16>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+                                         W_sm0, W_sm1, x_ptr, sl.pc, ma.pc_max, mt.m_len, k_tiles,
+                                         sg, r, half_id, half_base, prev_lane, C_sm);
+    }
+
+    const uint meta_off = (mt.m_len > 32u) ? 16384u : 8192u;
+    threadgroup ulong *tg_yoff = (threadgroup ulong *)(smem + meta_off);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + meta_off + 512u);
+    if (tid < mt.m_len) {
+        uint pos = mt.pos_start + tid;
+        if (ma.y_is_rot_buf) {
+            tg_yoff[tid] = ulong(pos) * ma.pr_max * sizeof(float);
+        } else {
+            uint p = sorted_pair[pos];
+            uint t = p / ma.top_k;
+            uint s = p - t * ma.top_k;
+            tg_yoff[tid] = ulong(t) * ma.y_tok_s + ulong(s) * ma.y_slot_s;
+        }
+        tg_xsc[tid] = x_scales[pos];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total_out = mt.m_len * 64u;
+    for (uint idx = tid; idx < total_out; idx += 128u) {
+        uint m = idx >> 6u;
+        uint n = idx & 63u;
+        uint ng = n_base + n;
+        if (ng < active_rows) {
+            float val = scale_w8a8_dot(C_sm[idx], scales_pool[sl.scales_off_elems + ng], tg_xsc[m]);
+            device float *drow = (device float *)((device uchar *)y + tg_yoff[m]);
+            drow[ng] = val;
+        }
+    }
+}
+
+kernel void moe_grouped_w8a8_tensor(device const uint *payload_words [[buffer(0)]],
+                                    device const TileRowRate *row_rates_pool [[buffer(1)]],
+                                    device const float *scales_pool [[buffer(2)]],
+                                    device const ushort *lut_i8_pool [[buffer(3)]],
+                                    device const MetalMoeSlot *slots [[buffer(4)]],
+                                    device const MetalMoeTile *m_tiles [[buffer(5)]],
+                                    device const uint *totals [[buffer(6)]],
+                                    device const uint *sorted_pair [[buffer(7)]],
+                                    device const int8_t *x_sorted_i8 [[buffer(8)]],
+                                    device const float *x_scales [[buffer(9)]],
+                                    device float *y [[buffer(10)]],
+                                    constant MetalMoeArgs &ma [[buffer(11)]],
+                                    threadgroup uchar *smem [[threadgroup(0)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    moe_grouped_w8a8_tensor_impl(payload_words, row_rates_pool, scales_pool, lut_i8_pool, slots,
+                                 m_tiles, totals, sorted_pair, x_sorted_i8, x_scales, y, ma, smem,
+                                 group, sg, lane, false, 0u, 0u, 0u, 0u);
+}
+
+kernel void moe_grouped_w8a8_tensor_uniform(device const uint *payload_words [[buffer(0)]],
+                                            device const TileRowRate *row_rates_pool [[buffer(1)]],
+                                            device const float *scales_pool [[buffer(2)]],
+                                            device const ushort *lut_i8_pool [[buffer(3)]],
+                                            device const MetalMoeSlot *slots [[buffer(4)]],
+                                            device const MetalMoeTile *m_tiles [[buffer(5)]],
+                                            device const uint *totals [[buffer(6)]],
+                                            device const uint *sorted_pair [[buffer(7)]],
+                                            device const int8_t *x_sorted_i8 [[buffer(8)]],
+                                            device const float *x_scales [[buffer(9)]],
+                                            device float *y [[buffer(10)]],
+                                            constant MetalMoeArgs &ma [[buffer(11)]],
+                                            threadgroup uchar *smem [[threadgroup(0)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint sg [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    moe_grouped_w8a8_tensor_impl(payload_words, row_rates_pool, scales_pool, lut_i8_pool, slots,
+                                 m_tiles, totals, sorted_pair, x_sorted_i8, x_scales, y, ma, smem,
+                                 group, sg, lane, true, static_nc, static_fine_bits, lut_shift, lut_mask);
 }
 )FTQ";
 

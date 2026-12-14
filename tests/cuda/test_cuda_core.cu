@@ -9,8 +9,17 @@ using namespace ftq_cuda_test;
 
 static int run_cuda_basic_and_zero_copy() {
 
+    CCHECK(ftq_cuda_ctx_is_graph_capture_safe(nullptr) == 0, "graph_capture_safe(nullptr) == 0");
+
     ftq_cuda_ctx *ctx = nullptr;
     CCHECK(ftq_cuda_create(0, &ctx) == FTQ_OK && ctx != nullptr, "cuda_create(0)");
+    int mempool_attr = 0;
+    cudaError_t attr_err = cudaDeviceGetAttribute(&mempool_attr, cudaDevAttrMemoryPoolsSupported, 0);
+    int cap_safe = ftq_cuda_ctx_is_graph_capture_safe(ctx);
+    CCHECK(cap_safe == 0 || cap_safe == 1, "graph_capture_safe(ctx) returns 0 or 1");
+    if (attr_err == cudaSuccess) {
+        CCHECK(cap_safe == (mempool_attr ? 1 : 0), "graph_capture_safe(ctx) matches cudaDevAttrMemoryPoolsSupported");
+    }
 
     cudaStream_t stream = nullptr;
     CCHECK(cudaStreamCreate(&stream) == cudaSuccess, "cudaStreamCreate");
@@ -280,6 +289,7 @@ static int run_cuda_basic_and_zero_copy() {
                 ftq_cuda_tensor_destroy(ctf);
             }
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             ftq_format fmt{};
             ftq_format_init(&fmt, R, C, 28u); /* nc=40, fb=1 */
             fmt.flags = FTQ_FLAG_CUSTOM_LUT;
@@ -327,6 +337,7 @@ static int run_cuda_basic_and_zero_copy() {
             cudaFree(dx);
             cudaFree(dy);
             ftq_cuda_tensor_destroy(ct_ovf);
+#endif
         }
 
         /* 2) Edge activations in W8A8: zero row, NaN propagation, and high-magnitude ROT_IN (>65504 pre-FWHT) */
@@ -513,6 +524,7 @@ int ftq_test_cuda_core(void) {
             enc_grid_overflow.fmt.fine_delta = 4.0f;
             auto overflow_view = enc_grid_overflow.view();
             CHECK(ftq_cuda_tensor_create(cctx, &overflow_view, &ct) == FTQ_OK, "cuda grid overflow tensor");
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             std::vector<int8_t> ccq(17 * 19), gcq(17 * 19);
             std::vector<float> ccs(17), gcs(17), cref(17 * 19);
             CHECK(ftq_decode_f32(&overflow_view, 0, 0, cref.data(), 19 * (ptrdiff_t)sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "cpu grid overflow ref");
@@ -527,6 +539,7 @@ int ftq_test_cuda_core(void) {
                           "CUDA fine_delta=4.0f row absmax fallback preserves full dynamic range");
                 }
             }
+#endif
             /* Stale host-thread CUDA error isolation: invalid device create must not poison subsequent valid ops */
             ftq_cuda_ctx *bad_ctx = nullptr;
             CHECK(ftq_cuda_create(9999, &bad_ctx) != FTQ_OK, "invalid cuda device rejected");
@@ -569,6 +582,9 @@ int ftq_test_cuda_core(void) {
         mix_opts.refine_iters = 1u;
         auto enc_mix = ftq::encode_f32(Wmix.data(), 16u, 32u, 24u, 0u, FTQ_QUALITY_FAST, &pool,
                                        &mix_opts, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+        ftq_cuda_ctx *mix_cctx = nullptr;
+        CHECK(ftq_cuda_create(0, &mix_cctx) == FTQ_OK, "mix cuda_create");
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         enc_mix.fmt.fine_delta = 1.5f;
         auto tv_mix = enc_mix.view();
         const ptrdiff_t stride_bytes = 40;
@@ -576,9 +592,7 @@ int ftq_test_cuda_core(void) {
         std::vector<float> s_mix(16u, -1.0f);
         CHECK(ftq_dequant_i8(&tv_mix, 0, 0, q_mix.data(), stride_bytes, s_mix.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "mix cpu dq_i8");
 
-        ftq_cuda_ctx *mix_cctx = nullptr;
         ftq_cuda_tensor *mix_ct = nullptr;
-        CHECK(ftq_cuda_create(0, &mix_cctx) == FTQ_OK, "mix cuda_create");
         CHECK(ftq_cuda_tensor_create(mix_cctx, &tv_mix, &mix_ct) == FTQ_OK, "mix cuda_tensor_create");
         std::vector<int8_t> gq_mix(16u * 32u, (int8_t)0x5A);
         std::vector<float> gs_mix(16u, -1.0f);
@@ -590,6 +604,7 @@ int ftq_test_cuda_core(void) {
                   "CUDA single eligible tile-row mixed-overflow codes match CPU bit-for-bit");
         }
         ftq_cuda_tensor_destroy(mix_ct);
+#endif
 
         enc_mix.fmt.fine_delta = 0.1f;
         auto tv_off = enc_mix.view();
@@ -603,6 +618,80 @@ int ftq_test_cuda_core(void) {
             CHECK(gq_off[(size_t)2u * 32u + c] == 0, "CUDA off-grid zero row 2 codes == 0");
         ftq_cuda_tensor_destroy(off_ct);
         ftq_cuda_destroy(mix_cctx);
+    }
+
+    /* 7e. Off-grid tiny scale (2^-125) dequant_i8 parity (cached + row-owned, odd 17x32 shape) */
+    {
+        const uint32_t Rt = 17u, Ct = 32u;
+        ftq_format fmt_t{};
+        ftq_format_init(&fmt_t, Rt, Ct, 16u); /* nc=32, fb=0 */
+        fmt_t.flags = FTQ_FLAG_CUSTOM_LUT;
+        fmt_t.lut_kind = FTQ_LUT_FP16_1024;
+        fmt_t.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt_t.lut_version = FTQ_LUT_VER_CUSTOM;
+        fmt_t.scale_kind = FTQ_SCALE_FP32;
+
+        ftq_buffer_sizes bsz{};
+        CHECK(ftq_encode_sizes(&fmt_t, nullptr, &bsz) == FTQ_OK, "tiny dq_i8 sizes");
+        std::vector<uint8_t> pay(bsz.payload_bytes, 0u);
+        std::vector<uint8_t> clut(bsz.lut_bytes, 0u);
+        const uint16_t h1 = f32_to_f16(1.0f);
+        const uint16_t h05 = f32_to_f16(0.5f);
+        std::memcpy(clut.data(), &h1, 2u);
+        std::memcpy(clut.data() + 2u, &h05, 2u);
+        std::vector<float> sc(bsz.scales_bytes / sizeof(float), std::ldexp(1.0f, -125));
+
+        ftq_tensor tv_t{};
+        tv_t.fmt = fmt_t;
+        tv_t.payload = pay.data();
+        tv_t.payload_bytes = pay.size();
+        tv_t.scales = sc.data();
+        tv_t.scales_bytes = sc.size() * sizeof(float);
+        tv_t.lut = clut.data();
+
+        std::vector<int8_t> cq((size_t)Rt * Ct), gq((size_t)Rt * Ct);
+        std::vector<float> cs(Rt), gs(Rt);
+        CHECK(ftq_dequant_i8(&tv_t, 0, 0, cq.data(), (ptrdiff_t)Ct, cs.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "tiny dq_i8 cpu ref");
+        CHECK(cq[0] == 127 && cq[1] == 64, "tiny dq_i8 cpu ref [127, 64]");
+
+        ftq_cuda_ctx *tctx = nullptr;
+        CHECK(ftq_cuda_create(0, &tctx) == FTQ_OK, "tiny dq_i8 cuda_create");
+        ftq_cuda_tensor *ct_cached = nullptr;
+        CHECK(ftq_cuda_tensor_create(tctx, &tv_t, &ct_cached) == FTQ_OK, "tiny dq_i8 tensor_create");
+        CHECK(ftq_cuda_dequant_i8(tctx, ct_cached, gq.data(), gs.data()) == FTQ_OK, "tiny dq_i8 cached");
+        CHECK(gq[0] == 127 && gq[1] == 64, "tiny dq_i8 cached produces [127, 64]");
+        CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "tiny dq_i8 cached matches CPU bit-for-bit");
+        CHECK(std::memcmp(cs.data(), gs.data(), cs.size() * sizeof(float)) == 0, "tiny dq_i8 cached scales match CPU");
+        ftq_cuda_tensor_destroy(ct_cached);
+
+        /* Also exercise row-owned path via from_device_ptrs */
+        uint8_t *d_pay = nullptr, *d_lut = nullptr;
+        float *d_sc = nullptr;
+        CHECK(cudaMalloc(&d_pay, pay.size()) == cudaSuccess, "tiny dq_i8 d_pay");
+        CHECK(cudaMalloc(&d_lut, clut.size()) == cudaSuccess, "tiny dq_i8 d_lut");
+        CHECK(cudaMalloc(&d_sc, sc.size() * sizeof(float)) == cudaSuccess, "tiny dq_i8 d_sc");
+        CHECK(cudaMemcpy(d_pay, pay.data(), pay.size(), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d pay");
+        CHECK(cudaMemcpy(d_lut, clut.data(), clut.size(), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d lut");
+        CHECK(cudaMemcpy(d_sc, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d sc");
+
+        ftq_cuda_device_spans sp{};
+        sp.d_payload = d_pay; sp.payload_bytes = pay.size();
+        sp.d_scales = d_sc;   sp.scales_bytes = sc.size() * sizeof(float);
+        sp.d_lut = d_lut;     sp.lut_bytes = clut.size();
+        ftq_cuda_tensor *ct_ptrs = nullptr;
+        CHECK(ftq_cuda_tensor_from_device_ptrs(tctx, &fmt_t, &sp, &ct_ptrs) == FTQ_OK, "tiny dq_i8 from_device_ptrs");
+        std::fill(gq.begin(), gq.end(), int8_t(0));
+        std::fill(gs.begin(), gs.end(), 0.0f);
+        CHECK(ftq_cuda_dequant_i8(tctx, ct_ptrs, gq.data(), gs.data()) == FTQ_OK, "tiny dq_i8 row-owned");
+        CHECK(gq[0] == 127 && gq[1] == 64, "tiny dq_i8 row-owned produces [127, 64]");
+        CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "tiny dq_i8 row-owned matches CPU bit-for-bit");
+        CHECK(std::memcmp(cs.data(), gs.data(), cs.size() * sizeof(float)) == 0, "tiny dq_i8 row-owned scales match CPU");
+        ftq_cuda_tensor_destroy(ct_ptrs);
+        cudaFree(d_sc);
+        cudaFree(d_lut);
+        cudaFree(d_pay);
+        ftq_cuda_destroy(tctx);
     }
 
     return run_cuda_basic_and_zero_copy();

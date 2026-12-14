@@ -37,6 +37,10 @@ FTQ_CUDA_API ftq_status  ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx);
 FTQ_CUDA_API void        ftq_cuda_destroy(ftq_cuda_ctx *ctx);
 FTQ_CUDA_API const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx);
 
+/* Returns 1 if `ctx` supports CUDA stream-ordered memory-pool allocations required for
+ * zero-host-sync graph capture, or 0 otherwise (including when `ctx` is NULL). */
+FTQ_CUDA_API int         ftq_cuda_ctx_is_graph_capture_safe(const ftq_cuda_ctx *ctx);
+
 /* Device-pointer section spans for zero-copy CUDA tensor wrapping (caller retains ownership).
  * payload, signs_in, signs_out (and FP32 scales) are borrowed directly without copying.
  * Tiny FP16 scales / LUT / var-rate metadata are converted once into lightweight device sidecars. */
@@ -118,8 +122,9 @@ FTQ_CUDA_API ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_
                                                    uint32_t decode_flags, void *cuda_stream);
 
 /* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
- * Eligible INT8-grid rows without [-127, 127] overflow keep stored_row_scale / 64; off-grid
- * tile-rows and overflowing rows fall back to per-row absmax requantization. */
+ * Eligible INT8-grid rows keep stored_row_scale / 64: with default FTQ_VERIFY_I8_OVERFLOW=OFF,
+ * codes are clamped to [-127, 127] without scanning; with FTQ_VERIFY_I8_OVERFLOW=ON, payloads
+ * are scanned and overflowing rows (plus off-grid tile-rows) fall back to per-row absmax requantization. */
 FTQ_CUDA_API ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                             int8_t *dst_q8, float *dst_row_scales);
 

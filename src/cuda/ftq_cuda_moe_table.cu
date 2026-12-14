@@ -24,9 +24,10 @@ __global__ void convert_moe_fp16_scales_kernel(
     if (__any_sync(full, bad) && (threadIdx.x & 31u) == 0u) atomicOr(d_corrupt, 1);
 }
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
 __global__ void __launch_bounds__(256) check_moe_i8_actual_overflow_kernel(
     uint32_t n_checks, const uint32_t *d_slots, const Weights *d_experts,
-    const unsigned *d_ovf_rows, const unsigned *d_ovf_cols, int *d_any_ovf, uint8_t *d_slot_w8a8_ok) {
+    const unsigned *d_ovf_rows, const unsigned *d_ovf_cols, uint8_t *d_slot_w8a8_ok) {
     uint32_t idx = blockIdx.x;
     if (idx >= n_checks) return;
     uint32_t slot = d_slots[idx];
@@ -83,10 +84,10 @@ __global__ void __launch_bounds__(256) check_moe_i8_actual_overflow_kernel(
     if (__any_sync(full, local_ovf) && lane == 0u) atomicOr(&sm_ovf, 1);
     __syncthreads();
     if (threadIdx.x == 0u && sm_ovf != 0) {
-        if (d_any_ovf) atomicOr(d_any_ovf, 1);
         if (d_slot_w8a8_ok) d_slot_w8a8_ok[slot] = 0u;
     }
 }
+#endif
 
 template<int NC, int FB, bool FullTile>
 __global__ void __launch_bounds__(256) moe_gemv_f32_kernel(
@@ -783,12 +784,15 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         std::vector<unsigned> h_pr(n_slots);
         std::vector<const uint8_t *> h_sin(n_slots, nullptr), h_sout(n_slots, nullptr);
         std::vector<uint8_t> h_valid(n_slots, 1u), h_w8_ok(n_slots, 0u), h_f16_ok(n_slots, 0u);
+        std::vector<float> h_max_abs_w(n_slots, 0.0f);
         std::vector<const uint16_t *> fp16_sc_ptrs;
         std::vector<unsigned> fp16_sc_pr;
         std::vector<size_t> fp16_sc_dst_offs;
         std::vector<uint32_t> fp16_sc_slots;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         std::vector<uint32_t> ovf_slots;
         std::vector<unsigned> ovf_rows_v, ovf_cols_v;
+#endif
         size_t total_fp16_scales = 0u;
         uint64_t running_off_u64 = 0ull;
 
@@ -919,9 +923,14 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
                 ftq_internal::resolve_lut_f32_from_raw(lay.fmt.lut_kind, nullptr, pr_lut);
             }
 
-            h_f16_ok[e] = (ctx->prop.major >= 8 && check_fp16_mma_safe(pr_lut, h_var.get(), nr, w.fixed)) ? 1u : 0u;
+            float slot_max_abs_w = 0.0f;
+            const bool f16_ok = (ctx->prop.major >= 8 &&
+                                 check_fp16_mma_safe(pr_lut, h_var.get(), nr, w.fixed, &slot_max_abs_w));
+            h_f16_ok[e] = f16_ok ? 1u : 0u;
+            h_max_abs_w[e] = slot_max_abs_w;
             bool i8_elig = (ctx->prop.major >= 8 && grid_mode == i8_grid_all_eligible && w.lut_i8 != nullptr);
             h_w8_ok[e] = i8_elig ? 1u : 0u;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             if (i8_elig) {
                 const uint32_t max_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
                     lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version, h_custom_ptr);
@@ -945,6 +954,7 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
                     ovf_cols_v.push_back(h_sin[e] ? pc : lay.fmt.cols);
                 }
             }
+#endif
 
             if (lay.fmt.scale_kind == FTQ_SCALE_FP32) {
                 w.scales = reinterpret_cast<const float *>(d_blob + lay.scales_offset);
@@ -987,31 +997,38 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         FTQ_RETURN_IF_ERROR(tbl->d_slot_fp16_mma_ok.upload(h_f16_ok.data(), n_slots));
         FTQ_RETURN_IF_ERROR(tbl->d_slot_w8a8_ok.upload(h_w8_ok.data(), n_slots));
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         if (!ovf_slots.empty()) {
             Buffer<uint32_t> d_ovf_slots;
             Buffer<unsigned> d_ovf_r, d_ovf_c;
-            Buffer<int> d_any_ovf;
             FTQ_RETURN_IF_ERROR(d_ovf_slots.upload(ovf_slots.data(), ovf_slots.size()));
             FTQ_RETURN_IF_ERROR(d_ovf_r.upload(ovf_rows_v.data(), ovf_rows_v.size()));
             FTQ_RETURN_IF_ERROR(d_ovf_c.upload(ovf_cols_v.data(), ovf_cols_v.size()));
-            FTQ_RETURN_IF_ERROR(d_any_ovf.alloc(1));
-            FTQ_CUDA_RETURN_IF_ERROR(cudaMemset(d_any_ovf.p, 0, sizeof(int)));
             check_moe_i8_actual_overflow_kernel<<<uint32_t(ovf_slots.size()), 256u>>>(
                 uint32_t(ovf_slots.size()), d_ovf_slots.p, tbl->d_experts.p,
-                d_ovf_r.p, d_ovf_c.p, d_any_ovf.p, tbl->d_slot_w8a8_ok.p);
+                d_ovf_r.p, d_ovf_c.p, tbl->d_slot_w8a8_ok.p);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
             FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_w8_ok.data(), tbl->d_slot_w8a8_ok.p, n_slots, cudaMemcpyDeviceToHost));
         }
+#endif
 
-        bool all_f16 = true, any_f16 = false, all_w8 = true, any_w8 = false;
+        const unsigned accum_k = std::min(256u, tbl->pc_max);
+        constexpr double x_f16_cap = 8.0;
+        bool all_f16 = true, any_f16 = false, all_f16_acc = true, all_w8 = true, any_w8 = false;
         for (uint32_t e = 0u; e < n_slots; ++e) {
-            all_f16 = all_f16 && (h_f16_ok[e] != 0u);
-            any_f16 = any_f16 || (h_f16_ok[e] != 0u);
+            const bool f16_slot = (h_f16_ok[e] != 0u);
+            all_f16 = all_f16 && f16_slot;
+            any_f16 = any_f16 || f16_slot;
+            if (f16_slot) {
+                all_f16_acc = all_f16_acc &&
+                    (double(accum_k) * double(h_max_abs_w[e]) * x_f16_cap <= 65000.0);
+            }
             all_w8  = all_w8  && (h_w8_ok[e]  != 0u);
             any_w8  = any_w8  || (h_w8_ok[e]  != 0u);
         }
         tbl->all_fp16_mma_safe = all_f16;
         tbl->any_fp16_mma_safe = any_f16;
+        tbl->all_f16_acc_safe = !tbl->has_rot_in && any_f16 && all_f16_acc;
         tbl->all_w8a8_eligible = all_w8;
         tbl->any_w8a8_eligible = any_w8;
 

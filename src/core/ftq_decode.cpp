@@ -527,7 +527,7 @@ void decode_f16_direct_tile_row_task(void *vctx, uint32_t begin, uint32_t end, u
 struct GemvCtx {
     const ftq_tensor *t;
     const ftq_internal::KernelTable *kt;
-    ftq_internal::PairLutF32 lut;
+    const ftq_internal::PairLutF32 *lut;
     uint32_t pr, pc, tiles_per_row;
     const float *x_rot;
     float *y_rot;
@@ -547,7 +547,7 @@ void gemv_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t /*wor
         for (uint32_t r = 0; r < 16u; r++) scales[r] = ftq_internal::load_row_scale(c->t, row0 + r);
         float y16[16] = {0};
         c->kt->gemv_tile_row_f32(c->t->payload + ri.byte_offset, c->tiles_per_row,
-                                 ri.nc, ri.fine_bits, ri.fine_delta, c->lut, scales,
+                                 ri.nc, ri.fine_bits, ri.fine_delta, *c->lut, scales,
                                  c->x_rot, y16, vrows);
         for (uint32_t r = 0; r < vrows; r++) c->y_rot[row0 + r] = y16[r];
     }
@@ -886,23 +886,38 @@ static void dequant_i8_tile_row_task(void *vctx, uint32_t begin, uint32_t end, u
                                 q1 += (int64_t)(2 * (int)u[2u * i + 1u] - Lf_m1) * (int64_t)half_step;
                             }
                             if (2u * i < valid_cols) {
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
                                 if (q0 < -127 || q0 > 127) {
                                     row_absmax_mask |= (uint16_t)(1u << r);
                                     q0 = (q0 < -127) ? -127 : 127;
                                 }
+#else
+                                if (q0 < -127) q0 = -127;
+                                else if (q0 > 127) q0 = 127;
+#endif
                                 out_r[2u * i] = (int8_t)q0;
                             }
                             if (2u * i + 1u < valid_cols) {
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
                                 if (q1 < -127 || q1 > 127) {
                                     row_absmax_mask |= (uint16_t)(1u << r);
                                     q1 = (q1 < -127) ? -127 : 127;
                                 }
+#else
+                                if (q1 < -127) q1 = -127;
+                                else if (q1 > 127) q1 = 127;
+#endif
                                 out_r[2u * i + 1u] = (int8_t)q1;
                             }
                         }
                     }
                 }
             }
+#if !defined(FTQ_VERIFY_I8_OVERFLOW)
+            /* Without runtime overflow verification, SIMD kernels may still flag out-of-range
+             * codes, but scratch is not allocated for eligible tile-rows; keep clamped grid codes. */
+            row_absmax_mask = 0u;
+#endif
         }
         if (row_absmax_mask != 0u) {
             /* Per-row absmax requantization fallback (off-grid tile rows, or rows whose
@@ -930,15 +945,8 @@ static void dequant_i8_tile_row_task(void *vctx, uint32_t begin, uint32_t end, u
                         float a = std::fabs(row[col]);
                         if (a > mx) mx = a;
                     }
-                    float sc = mx > 0.0f ? (mx / 127.0f) : 0.0f;
-                    float inv_sc = sc > 0.0f ? (127.0f / mx) : 0.0f;
-                    c->dst_row_scales[out_row0 + r] = sc;
-                    for (uint32_t col = 0; col < cols; col++) {
-                        int q = (int)std::lrintf(row[col] * inv_sc);
-                        if (q < -127) q = -127;
-                        if (q > 127) q = 127;
-                        out_r[col] = (int8_t)q;
-                    }
+                    ftq_internal::quantize_row_absmax_i8_from_absmax_scalar(
+                        row, out_r, cols, mx, &c->dst_row_scales[out_row0 + r]);
                 }
             }
         }
@@ -974,11 +982,14 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
     if (nrows == 0u) return FTQ_OK;
 
     const uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
         t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
+#endif
     bool need_row_absmax_scratch = false;
     for (uint32_t tr = tile_row_begin; tr < tile_row_end; tr++) {
         TileRowInfo ri = get_tile_row_info(t, tr, tiles_per_row);
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         /* Preallocate scratch workspace only when a tile-row is not grid_safe (off_grid or potential [-127, 127] overflow). */
         if (ftq_internal::classify_tile_row_i8_grid(
                 t->fmt.lut_kind, ri.fine_bits, ri.fine_delta, max_lut_abs_i8) !=
@@ -986,6 +997,13 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
             need_row_absmax_scratch = true;
             break;
         }
+#else
+        if (!ftq_internal::is_tile_row_i8_grid_eligible(
+                t->fmt.lut_kind, ri.fine_bits, ri.fine_delta)) {
+            need_row_absmax_scratch = true;
+            break;
+        }
+#endif
     }
 
     const uint32_t nw = (exec && exec->pfor && exec->n_workers > 1u) ? exec->n_workers : 1u;
@@ -1031,9 +1049,12 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
     return FTQ_OK;
 }
 
-FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, const ftq_exec *exec) {
-    ftq_status st = ftq_tensor_validate(t);
-    if (st != FTQ_OK) return st;
+} // extern "C"
+
+namespace {
+
+ftq_status gemv_f32_validated(const ftq_tensor *t, const ftq_internal::PairLutF32 &lut,
+                              const float *x, float *y, const ftq_exec *exec) {
     if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
 
@@ -1043,11 +1064,9 @@ FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, c
 
     bool rot_in  = (t->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u;
     bool rot_out = (t->fmt.flags & FTQ_FLAG_ROT_OUT_128) != 0u;
-    uintptr_t x0 = reinterpret_cast<uintptr_t>(x);
-    uintptr_t x1 = x0 + (size_t)t->fmt.cols * sizeof(float);
-    uintptr_t y0 = reinterpret_cast<uintptr_t>(y);
-    uintptr_t y1 = y0 + (size_t)t->fmt.rows * sizeof(float);
-    bool aliases = (x0 < y1 && y0 < x1);
+    bool aliases = ftq_internal::ranges_overlap(
+        x, (uint64_t)t->fmt.cols * sizeof(float),
+        y, (uint64_t)t->fmt.rows * sizeof(float));
     bool pad_x   = rot_in || (pc > t->fmt.cols) || aliases;
     bool pad_y   = rot_out || (pr > t->fmt.rows);
 
@@ -1084,7 +1103,7 @@ FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, c
     GemvCtx ctx{};
     ctx.t = t;
     ctx.kt = &kt;
-    ftq_internal::resolve_lut_f32(t, ctx.lut);
+    ctx.lut = &lut;
     ctx.pr = pr;
     ctx.pc = pc;
     ctx.tiles_per_row = pc / FTQ_TILE_DIM;
@@ -1104,6 +1123,20 @@ FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, c
     return FTQ_OK;
 }
 
+} // namespace
+
+extern "C" {
+
+FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, const ftq_exec *exec) {
+    ftq_status st = ftq_tensor_validate(t);
+    if (st != FTQ_OK) return st;
+    if (!x || !y) return FTQ_ERROR_INVALID_ARG;
+    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
+    ftq_internal::PairLutF32 lut{};
+    ftq_internal::resolve_lut_f32(t, lut);
+    return gemv_f32_validated(t, lut, x, y, exec);
+}
+
 FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *t, uint32_t batch,
                                 const float *x, ptrdiff_t x_row_stride_bytes,
                                 float *y, ptrdiff_t y_row_stride_bytes,
@@ -1112,15 +1145,51 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *t, uint32_t batch,
     if (st != FTQ_OK) return st;
     if (batch == 0u) return FTQ_OK;
     if (!x || !y) return FTQ_ERROR_INVALID_ARG;
+    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
     st = ftq_internal::validate_row_stride_bytes(x_row_stride_bytes, sizeof(float), t->fmt.cols, batch);
     if (st != FTQ_OK) return st;
     st = ftq_internal::validate_row_stride_bytes(y_row_stride_bytes, sizeof(float), t->fmt.rows, batch);
     if (st != FTQ_OK) return st;
+
+    const uint64_t span_x_b = (uint64_t)(batch - 1u) * (uint64_t)x_row_stride_bytes + (uint64_t)t->fmt.cols * sizeof(float);
+    const uint64_t span_y_b = (uint64_t)(batch - 1u) * (uint64_t)y_row_stride_bytes + (uint64_t)t->fmt.rows * sizeof(float);
+    const bool xy_overlap = ftq_internal::byte_ranges_overlap(
+        (uint64_t)(uintptr_t)x, span_x_b, (uint64_t)(uintptr_t)y, span_y_b);
+
+    float *tmp_y = nullptr;
+    if (xy_overlap) {
+        size_t tmp_elems = 0u, tmp_bytes = 0u;
+        if (!ftq_internal::safe_mul_size((size_t)batch, (size_t)t->fmt.rows, &tmp_elems) ||
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+        tmp_y = static_cast<float *>(std::malloc(tmp_bytes));
+        if (!tmp_y) return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+
+    ftq_internal::PairLutF32 lut{};
+    ftq_internal::resolve_lut_f32(t, lut);
+
     for (uint32_t b = 0; b < batch; b++) {
         const float *xb = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(x) + (ptrdiff_t)b * x_row_stride_bytes);
-        float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
-        st = ftq_gemv_f32(t, xb, yb, exec);
-        if (st != FTQ_OK) return st;
+        float *yb = xy_overlap
+            ? (tmp_y + (size_t)b * t->fmt.rows)
+            : reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
+        st = gemv_f32_validated(t, lut, xb, yb, exec);
+        if (st != FTQ_OK) {
+            std::free(tmp_y);
+            return st;
+        }
+    }
+
+    if (xy_overlap) {
+        const size_t row_bytes = (size_t)t->fmt.rows * sizeof(float);
+        for (uint32_t b = 0; b < batch; b++) {
+            const float *src_b = tmp_y + (size_t)b * t->fmt.rows;
+            float *dst_b = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
+            std::memcpy(dst_b, src_b, row_bytes);
+        }
+        std::free(tmp_y);
     }
     return FTQ_OK;
 }

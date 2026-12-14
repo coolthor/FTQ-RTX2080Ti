@@ -507,6 +507,22 @@ typedef struct ftq_moe_gemm_desc {
     uint64_t y_token_stride_bytes;   /* 0 -> top_k * y_slot_stride */
 } ftq_moe_gemm_desc;                 /* 72 bytes, no padding */
 
+static inline void ftq_moe_gemm_desc_init(ftq_moe_gemm_desc *desc) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_moe_gemm_desc);
+    desc->flags = FTQ_GEMM_DEFAULT;
+    desc->n_tokens = 0u;
+    desc->top_k = 0u;
+    desc->n_x_slots = 0u;
+    desc->n_logical_experts = 0u;
+    desc->ids_slot_stride_bytes = 0u;
+    desc->ids_token_stride_bytes = 0u;
+    desc->x_slot_stride_bytes = 0u;
+    desc->x_token_stride_bytes = 0u;
+    desc->y_slot_stride_bytes = 0u;
+    desc->y_token_stride_bytes = 0u;
+}
+
 /* Optional fused post-GEMM epilogue (bias/residual add + dual/packed GLU). */
 #define FTQ_HAS_EPILOGUE             1u
 
@@ -562,6 +578,16 @@ static inline void ftq_epilogue_desc_init(ftq_epilogue_desc *desc) {
     desc->gate_bias_row_stride_bytes = 0u;
     desc->gate_bias_token_stride_bytes = 0u;
 }
+
+#if defined(__cplusplus)
+static_assert(sizeof(ftq_act_i8_desc) == 32u, "ftq_act_i8_desc must be 32 bytes");
+static_assert(sizeof(ftq_moe_gemm_desc) == 72u, "ftq_moe_gemm_desc must be 72 bytes");
+static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ftq_act_i8_desc) == 32u, "ftq_act_i8_desc must be 32 bytes");
+_Static_assert(sizeof(ftq_moe_gemm_desc) == 72u, "ftq_moe_gemm_desc must be 72 bytes");
+_Static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
+#endif
 
 /* Pure-F32 batched dense GEMM with optional fused bias/residual and dual/packed GLU epilogue (CPU reference). */
 FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
@@ -619,6 +645,13 @@ FTQ_API ftq_status ftq_tensor_from_sections(const ftq_format *fmt,
  * Enables zero-copy GPU wrapping of device-resident .ftq blobs (e.g. llama.cpp / custom runtimes). */
 FTQ_API ftq_status ftq_blob_parse_header(const uint8_t hdr64[64], uint64_t blob_bytes,
                                          ftq_blob_layout *out_layout);
+
+/* Parse a 64-byte .ftq header against an available buffer capacity max_bytes.
+ * Succeeds if the declared serialized blob length <= max_bytes, setting out->blob_bytes to the
+ * exact serialized blob byte length; returns FTQ_ERROR_BUFFER_TOO_SMALL (when max_bytes < 64) or
+ * FTQ_ERROR_CORRUPT (or format/ABI error) when the header is invalid or exceeds max_bytes. */
+FTQ_API ftq_status ftq_blob_parse_header_bounded(const void *hdr64, uint64_t max_bytes,
+                                                 ftq_blob_layout *out);
 
 FTQ_API ftq_status ftq_blob_size(const ftq_tensor *tensor, uint64_t *out_bytes);
 FTQ_API ftq_status ftq_blob_write(const ftq_tensor *tensor, uint8_t *dst, uint64_t dst_cap,

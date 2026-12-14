@@ -91,12 +91,12 @@ __device__ __forceinline__ float pf_bias(uint32_t kind, const float *b, ptrdiff_
     return 0.0f;
 }
 
-/* acc * ws * xs + bias with explicit rounding: matches "GEMM store, then epilogue add" exactly. */
+/* acc * (1/64) * ws * xs + bias with explicit non-FTZ rounding: matches "GEMM store, then epilogue add". */
 __device__ __forceinline__ float pf_glu_out(const PfGluDev &glu, float acc_g, float ws_g, float acc_u, float ws_u,
                                             float xs, int32_t raw_id, unsigned row) {
-    const float g = __fadd_rn(__fmul_rn(__fmul_rn(acc_g, ws_g), xs),
+    const float g = __fadd_rn(scale_w8a8_acc(acc_g, ws_g, xs),
                               pf_bias(glu.gate_bias_kind, glu.gate_bias, glu.gate_bias_row_s, raw_id, row));
-    const float u = __fadd_rn(__fmul_rn(__fmul_rn(acc_u, ws_u), xs),
+    const float u = __fadd_rn(scale_w8a8_acc(acc_u, ws_u, xs),
                               pf_bias(glu.bias_kind, glu.bias, glu.bias_row_s, raw_id, row));
     return pf_apply_glu(glu.glu_op, g, u, glu.alpha, glu.limit);
 }
@@ -119,41 +119,28 @@ __device__ __forceinline__ void pf_pair_meta(uint32_t p, uint32_t top_k, const P
 
 /* ---------- Register-only W8A8 fine-bit decode ---------- */
 
-__device__ __forceinline__ uint32_t pf_bcast_i8(int v) {
-    return uint32_t(uint8_t(int8_t(v))) * 0x01010101u;
-}
-
-/* Packed int8x4 fine adjustment for the 4 columns 4t..4t+3 of one 16-column row (byte k <-> column 4t+k).
- * FB == 1: byte select between fine_base and fine_base + fine_step (spread nibble -> 0x00/0xFF masks).
- * FB == 2: fine_base + code * fine_step; when 3 * step <= 255 (step <= 85) spread * step cannot carry across bytes,
- *          and larger steps use exact byte-wise bit masks so final sums in [-127, 127] add modularly. */
+/* Wide-signed addition of coarse int8x4 and FB=1/2 fine residuals, clamped to [-127, 127]. */
 template<int FB>
-__device__ __forceinline__ uint32_t pf_fine_i8x4(FineRowWords fr, unsigned t, uint32_t lo_x4, uint32_t hi_x4,
-                                                 uint32_t step) {
-    if constexpr (FB == 1) {
-        const uint32_t n = (fr.one >> (4u * t)) & 15u;
-        const uint32_t mask = ((n * 0x00204081u) & 0x01010101u) * 0xFFu;
-        return (hi_x4 & mask) | (lo_x4 & ~mask);
-    } else {
-        static_assert(FB == 2, "register fine-bit arithmetic covers FB 1 and 2");
-        (void)hi_x4;
-        const uint32_t b = (fr.two >> (8u * t)) & 0xFFu;
-        const uint32_t x = (b | (b << 12)) & 0x000F000Fu;
-        const uint32_t spread = (x | (x << 6)) & 0x03030303u;
-        if (step <= 85u) return add_i8x4_nowrap(lo_x4, spread * step);
-        const uint32_t m0 = (spread & 0x01010101u) * 0xFFu;
-        const uint32_t m1 = ((spread >> 1) & 0x01010101u) * 0xFFu;
-        const uint32_t d = add_i8x4_nowrap(m0 & (uint32_t(step & 0xFFu) * 0x01010101u),
-                                           m1 & (uint32_t((step * 2u) & 0xFFu) * 0x01010101u));
-        return add_i8x4_nowrap(lo_x4, d);
-    }
+__device__ __forceinline__ uint32_t pf_add_fine_sat127(
+    uint32_t c_i8x4, FineRowWords fr, unsigned t, int fine_base, int fine_step) {
+    static_assert(FB == 1 || FB == 2, "register fine-bit arithmetic covers FB 1 and 2");
+    const unsigned bits = (FB == 1) ? ((fr.one >> (4u * t)) & 15u) : ((fr.two >> (8u * t)) & 0xFFu);
+    const unsigned mask = (FB == 1) ? 1u : 3u;
+    const unsigned shift = unsigned(FB);
+    int a0 = max(-127, min(127, int(int8_t(c_i8x4 & 0xFFu))         + fine_base + int((bits >> (0u * shift)) & mask) * fine_step));
+    int a1 = max(-127, min(127, int(int8_t((c_i8x4 >> 8) & 0xFFu))  + fine_base + int((bits >> (1u * shift)) & mask) * fine_step));
+    int a2 = max(-127, min(127, int(int8_t((c_i8x4 >> 16) & 0xFFu)) + fine_base + int((bits >> (2u * shift)) & mask) * fine_step));
+    int a3 = max(-127, min(127, int(int8_t(c_i8x4 >> 24))           + fine_base + int((bits >> (3u * shift)) & mask) * fine_step));
+    return uint32_t(uint8_t(int8_t(a0))) |
+           (uint32_t(uint8_t(int8_t(a1))) << 8) |
+           (uint32_t(uint8_t(int8_t(a2))) << 16) |
+           (uint32_t(uint8_t(int8_t(a3))) << 24);
 }
 
 struct PfRowW8 {
     const uint32_t *words;
     unsigned nc, n_coarse, fb, tw;
     int fine_base, fine_step;
-    uint32_t lo_x4, hi_x4;
 };
 
 template<int NC, int FB>
@@ -180,8 +167,6 @@ __device__ __forceinline__ PfRowW8 pf_make_row_w8(const Weights &w, unsigned tr)
     const int lf_m1 = r.fb ? int((1u << r.fb) - 1u) : 0;
     r.fine_base = -lf_m1 * hs;
     r.fine_step = 2 * hs;
-    r.lo_x4 = pf_bcast_i8(r.fine_base);
-    r.hi_x4 = pf_bcast_i8(r.fine_base + r.fine_step);
     r.words = reinterpret_cast<const uint32_t *>(w.payload + off);
     return r;
 }
@@ -208,9 +193,8 @@ __device__ __forceinline__ void pf_w8_rows(uint32_t w_lane, const PfRowW8 &rd, F
             o0 = c0;
             o1 = c1;
         } else {
-            const uint32_t step = uint32_t(rd.fine_step);
-            o0 = add_i8x4_nowrap(c0, pf_fine_i8x4<FB>(fr0, t, rd.lo_x4, rd.hi_x4, step));
-            o1 = add_i8x4_nowrap(c1, pf_fine_i8x4<FB>(fr1, t, rd.lo_x4, rd.hi_x4, step));
+            o0 = pf_add_fine_sat127<FB>(c0, fr0, t, rd.fine_base, rd.fine_step);
+            o1 = pf_add_fine_sat127<FB>(c1, fr1, t, rd.fine_base, rd.fine_step);
         }
     } else {
         /* FB 3..6 and dynamic FB: already register-only in the shared helper. */
@@ -489,8 +473,8 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
             const unsigned row0 = tr * 16u + gid;
             const unsigned row1 = row0 + 8u;
             if constexpr (!PackedGlu) {
-                const float ws0 = (row0 < ny) ? (w.scales[row0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-                const float ws1 = (row1 < ny) ? (w.scales[row1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+                const float ws0 = (row0 < ny) ? w.scales[row0] : 0.0f;
+                const float ws1 = (row1 < ny) ? w.scales[row1] : 0.0f;
                 #pragma unroll
                 for (int ch = 0; ch < N_CHUNKS; ++ch) {
                     if (unsigned(ch) >= active_chunks) break;
@@ -499,22 +483,22 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
                     if (m_even < td.count) {
                         const float xs = sm_x_scales[m_even];
                         float *yp = sm_y_ptrs[m_even];
-                        if (row0 < ny) yp[row0] = float(cg[ch][0]) * ws0 * xs;
-                        if (row1 < ny) yp[row1] = float(cg[ch][2]) * ws1 * xs;
+                        if (row0 < ny) yp[row0] = scale_w8a8_acc(float(cg[ch][0]), ws0, xs);
+                        if (row1 < ny) yp[row1] = scale_w8a8_acc(float(cg[ch][2]), ws1, xs);
                     }
                     if (m_odd < td.count) {
                         const float xs = sm_x_scales[m_odd];
                         float *yp = sm_y_ptrs[m_odd];
-                        if (row0 < ny) yp[row0] = float(cg[ch][1]) * ws0 * xs;
-                        if (row1 < ny) yp[row1] = float(cg[ch][3]) * ws1 * xs;
+                        if (row0 < ny) yp[row0] = scale_w8a8_acc(float(cg[ch][1]), ws0, xs);
+                        if (row1 < ny) yp[row1] = scale_w8a8_acc(float(cg[ch][3]), ws1, xs);
                     }
                 }
             } else {
                 /* out_rows % 16 == 0, so every row of an active tile row is in range. */
-                const float wg0 = w.scales[tr_g * 16u + gid] * ftq_internal::FTQ_INT8_DYADIC_SCALE;
-                const float wg1 = w.scales[tr_g * 16u + gid + 8u] * ftq_internal::FTQ_INT8_DYADIC_SCALE;
-                const float wu0 = w.scales[tr_u * 16u + gid] * ftq_internal::FTQ_INT8_DYADIC_SCALE;
-                const float wu1 = w.scales[tr_u * 16u + gid + 8u] * ftq_internal::FTQ_INT8_DYADIC_SCALE;
+                const float wg0 = w.scales[tr_g * 16u + gid];
+                const float wg1 = w.scales[tr_g * 16u + gid + 8u];
+                const float wu0 = w.scales[tr_u * 16u + gid];
+                const float wu1 = w.scales[tr_u * 16u + gid + 8u];
                 #pragma unroll
                 for (int ch = 0; ch < N_CHUNKS; ++ch) {
                     if (unsigned(ch) >= active_chunks) break;

@@ -463,8 +463,12 @@ void quantize_row_absmax_i8_neon(const float *src, int8_t *dst, uint32_t cols, f
         float a = std::fabs(src[c]);
         if (a > mx) mx = a;
     }
-    const float sc = mx > 0.0f ? (mx / 127.0f) : 0.0f;
-    const float inv_sc = sc > 0.0f ? (127.0f / mx) : 0.0f;
+    if (!(mx > 0.0f) || mx < 1e-35f || !std::isfinite(127.0f / mx)) {
+        quantize_row_absmax_i8_from_absmax_scalar(src, dst, cols, mx, out_scale);
+        return;
+    }
+    const float sc = mx / 127.0f;
+    const float inv_sc = 127.0f / mx;
     *out_scale = sc;
 
     const float32x4_t vinv = vdupq_n_f32(inv_sc);
@@ -481,9 +485,9 @@ void quantize_row_absmax_i8_neon(const float *src, int8_t *dst, uint32_t cols, f
         vst1q_s8(dst + c, vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
     }
     for (; c < cols; ++c) {
-        int q = (int)std::lrintf(src[c] * inv_sc);
-        if (q < -127) q = -127;
-        if (q > 127) q = 127;
+        long q = std::lrintf(src[c] * inv_sc);
+        if (q < -127L) q = -127L;
+        else if (q > 127L) q = 127L;
         dst[c] = (int8_t)q;
     }
 }

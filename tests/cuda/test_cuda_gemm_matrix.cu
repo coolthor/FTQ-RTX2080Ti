@@ -133,6 +133,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         CCHECK(std::memcmp(cpu_q8_def.data(), gpu_q8_def.data(), cpu_q8_def.size()) == 0, "pad-ovf DEFAULT q8 parity");
         CCHECK(std::memcmp(cpu_sc_def.data(), gpu_sc_def.data(), R * sizeof(float)) == 0, "pad-ovf DEFAULT scale stays exact stored/64");
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         /* Under PADDED, padding cols are included so absmax fallback triggers equally on CPU and CUDA */
         std::vector<int8_t> cpu_q8_pad((size_t)R * PC), gpu_q8_pad((size_t)R * PC);
         std::vector<float> cpu_sc_pad(R), gpu_sc_pad(R);
@@ -143,6 +144,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "pad-ovf sync pad");
         CCHECK(std::memcmp(cpu_q8_pad.data(), gpu_q8_pad.data(), cpu_q8_pad.size()) == 0, "pad-ovf PADDED q8 parity");
         CCHECK(std::memcmp(cpu_sc_pad.data(), gpu_sc_pad.data(), R * sizeof(float)) == 0, "pad-ovf PADDED scale parity");
+#endif
 
         cudaFree(d_sc);
         cudaFree(d_q8);

@@ -11,7 +11,7 @@
   - Unified split-trellis schedule: `16×16` tiles, `V = 2` weights/step, `L = 16`-bit **tail-biting ring**, `nc = 32` (1 coarse `uint32_t` word per 16-weight row) for every integer rate `2..8 bpw` + `0..6` plane-major coalesced fine bits (`4 * rate_q3` bytes/tile, zero padding).
   - Supports both **static-rate** tensors and **per-tile-row variable-rate** mixed precision (`FTQ_FLAG_VAR_RATE`).
 - **Four Symmetric Codebooks (`INT8` Exact Grid + `FP16` High-Precision)**:
-  - `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): positive integer magnitudes $q \in [0, 127]$ scaled by $2^{-6}$, mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical coarse codebooks; `dequant_i8` produces exact `stored_row_scale / 64` weights on eligible tile rows without `[-127, 127]` overflow, falling back per row to `absmax / 127` when off-grid or overflowing.
+  - `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): positive integer magnitudes $q \in [0, 127]$ scaled by $2^{-6}$, mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical coarse codebooks; `dequant_i8` produces exact `stored_row_scale / 64` weights on eligible tile rows (falling back per row to `absmax / 127` when off-grid, or on `[-127, 127]` payload overflow when built with `-DFTQ_VERIFY_I8_OVERFLOW=ON`).
   - `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw` / `rate_q3 >= 44`, 4 KB) & `FTQ_LUT_FP16_512` (2 KB): closed-form Gaussian quantile `half2` codebooks for high-precision `5.5–8.0 bpw` or FP16/BF16 Prefill. Note for raw C callers: variable-rate tensors pick default LUT from `fmt.rate_q3`, and supplying an INT8 custom LUT at `rate_q3 >= 44` requires setting `fmt.lut_kind` explicitly after `ftq_format_init`.
   - Optional per-tensor **empirical quantile custom LUTs** (`fit_custom_lut = 1`) for unrotated heavy-tail matrices without runtime Hadamard overhead.
 - **Exact & Fast Encoders + PyTorch / Triton GPU Encoder**:
@@ -62,6 +62,10 @@ cmake --preset windows-msvc-cuda
 cmake --build --preset windows-msvc-cuda -j 4
 .\build\windows-msvc-cuda\Release\test_ftq.exe
 ```
+
+### CMake Build Options (`FTQ_VERIFY_I8_OVERFLOW`)
+- `FTQ_VERIFY_I8_OVERFLOW` (default **`OFF`**): When `OFF` (recommended for standard FTQ-encoded weights), GPU tensor and MoE-table load skips load-time payload scans and D2H syncs, unlocking zero-scan load and Metal M5 / CUDA W8A8 for all structurally INT8-grid-eligible rates with `fine_bits >= 1` (`3.000–5.375 bpw`).
+- Enable **`-DFTQ_VERIFY_I8_OVERFLOW=ON`** when loading untrusted or custom-quantized INT8-LUT tensors whose `fine_bits >= 1` header permits theoretical overflow (`max_lut_abs_i8 + max_fine > 127`) so load-time GPU checks and `dequant_i8` scan payloads to verify reconstructed INT8 codes stay in `[-127, 127]` and fall back safely if any row exceeds `[-127, 127]`.
 
 ### CLI Tool (`ftq-cli`)
 ```bash

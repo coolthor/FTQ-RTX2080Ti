@@ -41,6 +41,11 @@ FTQ_API ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *ctx, const u
 
 FTQ_API void       ftq_metal_tensor_destroy(ftq_metal_tensor *tensor);
 
+/* Returns 1 if `w` uses an INT8 LUT with all tile rows strictly INT8-grid-eligible
+ * (and verified overflow-free when built with FTQ_VERIFY_I8_OVERFLOW=ON),
+ * eligible for Metal 4 INT8 matmul2d (W8A8), or 0 otherwise. */
+FTQ_API int        ftq_metal_tensor_is_w8a8_eligible(const ftq_metal_tensor *w);
+
 /* Execute m=1 fused GEMV: y[rows] = W * x[cols] (true FP32 accumulation on GPU).
  * Includes FWHT-128 rotation on x/y automatically when tensor flags specify rotation. */
 FTQ_API ftq_status ftq_metal_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
@@ -72,9 +77,11 @@ FTQ_API ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal
                                              void *mtl_cmd_buf,
                                              void *mtl_buf_x, size_t off_x,
                                              void *mtl_buf_y, size_t off_y);
-/* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation; accepts
- * FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8 while computing in overflow-safe F32; rejects
- * FTQ_MOE_SKIP_MISSING, FTQ_GEMM_STRICT_INT8, and unknown bits with FTQ_ERROR_UNSUPPORTED).
+/* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation by default).
+ * FTQ_GEMM_ALLOW_W8A8 runs Metal 4 INT8 matmul2d (int8_t x int8_t -> int32_t) on M5 / Apple10+ Metal 4
+ * devices when weights are W8A8-eligible and padded_cols <= 133120, and gracefully falls back to
+ * FP16 (if FTQ_GEMM_ALLOW_FP16 is set and FP16-safe) or F32 on M1-M4 or ineligible weights.
+ * Rejects FTQ_MOE_SKIP_MISSING, FTQ_GEMM_STRICT_INT8, and unknown bits with FTQ_ERROR_UNSUPPORTED.
  * Byte row strides == 0 default to tight cols*4 / rows*4; non-zero must be 4B-aligned. */
 FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf, uint32_t batch,
@@ -129,8 +136,10 @@ FTQ_API ftq_status ftq_metal_decode_f32(ftq_metal_ctx *ctx, const ftq_metal_tens
                                         float *dst, uint32_t decode_flags);
 
 /* Execute Metal dequantize to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
- * Eligible INT8-grid rows without [-127, 127] overflow keep stored_row_scale / 64; off-grid
- * tile-rows and overflowing rows fall back to per-row absmax requantization. */
+ * Eligible INT8-grid rows keep stored_row_scale / 64 (overflowing rows fall back to per-row
+ * absmax requantization when built with FTQ_VERIFY_I8_OVERFLOW=ON; with OFF, eligible grid
+ * tile-rows clamp coarse+fine codes to [-127, 127] without scanning); off-grid tile-rows
+ * always fall back to per-row absmax requantization. */
 FTQ_API ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         int8_t *dst_q8, float *dst_row_scales);
 
@@ -153,9 +162,16 @@ FTQ_API ftq_status ftq_metal_moe_table_from_blob_buffer(
 
 FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
 
+/* Returns 1 if every valid slot in `tbl` is W8A8-eligible (INT8 LUT with all tile rows strictly
+ * INT8-grid-eligible, and verified overflow-free when built with FTQ_VERIFY_I8_OVERFLOW=ON),
+ * or 0 otherwise. */
+FTQ_API int ftq_metal_moe_table_is_w8a8_eligible(const ftq_metal_moe_table *tbl);
+
 /* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O in caller MTLBuffers.
  * Contract mirrors ftq_cuda_moe_gemm_f32_device and ftq_moe_gemm_desc (72B POD, byte strides, 0 = tight).
- * Accepts FTQ_MOE_SKIP_MISSING, FTQ_GEMM_ALLOW_FP16, and FTQ_GEMM_ALLOW_W8A8 (computing in overflow-safe F32);
+ * Accepts FTQ_MOE_SKIP_MISSING, FTQ_GEMM_ALLOW_FP16, and FTQ_GEMM_ALLOW_W8A8 (runs Metal 4 INT8 matmul2d
+ * on M5 / Apple10+ Metal 4 devices when all slots are W8A8-eligible and pc_max <= 133120, falling back to
+ * FP16 if FTQ_GEMM_ALLOW_FP16 is set and FP16-safe, else F32 on M1-M4 or ineligible tables);
  * rejects FTQ_GEMM_STRICT_INT8 and unknown bits with FTQ_ERROR_UNSUPPORTED.
  * mtl_buf_expert_to_slot must be NULL (with off_expert_to_slot == 0) iff desc->n_logical_experts == 0. */
 FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32(

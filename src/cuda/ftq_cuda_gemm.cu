@@ -427,8 +427,8 @@ __global__ void __launch_bounds__(256) gemm_w8a8_mma(
                         write_epilogue_value(y + ptrdiff_t(m_glob) * ld_y + row, v_d);
                     } else {
                         float sx = x_scales[size_t(m_glob) * x_scale_stride_elems];
-                        if (x_scale_post) sx *= x_scale_post[size_t(m_glob) * x_scale_post_stride_elems];
-                        float v_f = float(sum) * ftq_internal::FTQ_INT8_DYADIC_SCALE * w.scales[row] * sx;
+                        if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_glob) * x_scale_post_stride_elems]);
+                        float v_f = scale_w8a8_acc(float(sum), w.scales[row], sx);
                         write_value(y + ptrdiff_t(m_glob) * ld_y + row, v_f);
                     }
                 }
@@ -452,15 +452,15 @@ static __device__ __forceinline__ void write_w8a8_mma_chunks(
         const uint64_t m_odd  = m_even + 1u;
         if (m_even < uint64_t(batch)) {
             float sx = x_scales[size_t(m_even) * x_scale_stride_elems];
-            if (x_scale_post) sx *= x_scale_post[size_t(m_even) * x_scale_post_stride_elems];
-            if (row0 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row0, float(c[ch][0]) * ws0 * sx);
-            if (row1 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row1, float(c[ch][2]) * ws1 * sx);
+            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_even) * x_scale_post_stride_elems]);
+            if (row0 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row0, scale_w8a8_acc(float(c[ch][0]), ws0, sx));
+            if (row1 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row1, scale_w8a8_acc(float(c[ch][2]), ws1, sx));
         }
         if (m_odd < uint64_t(batch)) {
             float sx = x_scales[size_t(m_odd) * x_scale_stride_elems];
-            if (x_scale_post) sx *= x_scale_post[size_t(m_odd) * x_scale_post_stride_elems];
-            if (row0 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row0, float(c[ch][1]) * ws0 * sx);
-            if (row1 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row1, float(c[ch][3]) * ws1 * sx);
+            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_odd) * x_scale_post_stride_elems]);
+            if (row0 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row0, scale_w8a8_acc(float(c[ch][1]), ws0, sx));
+            if (row1 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row1, scale_w8a8_acc(float(c[ch][3]), ws1, sx));
         }
     }
 }
@@ -797,8 +797,8 @@ __global__ void __launch_bounds__(256, 2) gemm_w8a8_mma_bn128(
     const unsigned tiles = w.pc / 16u;
     const unsigned row0 = tr * 16u + gid;
     const unsigned row1 = row0 + 8u;
-    const float ws0 = (active_n && row0 < ny) ? (w.scales[row0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws1 = (active_n && row1 < ny) ? (w.scales[row1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws0 = (active_n && row0 < ny) ? w.scales[row0] : 0.0f;
+    const float ws1 = (active_n && row1 < ny) ? w.scales[row1] : 0.0f;
 
     if constexpr (N_CHUNKS == 8) {
         const unsigned b_row = tid >> 2, b_q4 = tid & 3u;
@@ -924,10 +924,10 @@ __global__ void __launch_bounds__(256) gemm_w8a8_mma_bm128(
     const unsigned tiles = w.pc / 16u;
     const unsigned row0_0 = tr0 * 16u + gid, row1_0 = row0_0 + 8u;
     const unsigned row0_1 = tr1 * 16u + gid, row1_1 = row0_1 + 8u;
-    const float ws0_0 = (active_n0 && row0_0 < ny) ? (w.scales[row0_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws1_0 = (active_n0 && row1_0 < ny) ? (w.scales[row1_0] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws0_1 = (active_n1 && row0_1 < ny) ? (w.scales[row0_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
-    const float ws1_1 = (active_n1 && row1_1 < ny) ? (w.scales[row1_1] * ftq_internal::FTQ_INT8_DYADIC_SCALE) : 0.0f;
+    const float ws0_0 = (active_n0 && row0_0 < ny) ? w.scales[row0_0] : 0.0f;
+    const float ws1_0 = (active_n0 && row1_0 < ny) ? w.scales[row1_0] : 0.0f;
+    const float ws0_1 = (active_n1 && row0_1 < ny) ? w.scales[row0_1] : 0.0f;
+    const float ws1_1 = (active_n1 && row1_1 < ny) ? w.scales[row1_1] : 0.0f;
     const unsigned b_row0 = tid >> 2, b_q4 = tid & 3u;
 
     auto load_stage = [&](unsigned stage, unsigned tc4, uint64_t m0) {
@@ -1772,7 +1772,11 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         float *out = out_aligned ? reinterpret_cast<float *>(cur16) : nullptr;
 
         auto enqueue_f16 = [&]() -> ftq_status {
-            const bool f16_acc_safe = (w->signs_in_ptr == nullptr);
+            const unsigned accum_k = std::min(256u, w->pc);
+            constexpr double x_f16_cap = 8.0;
+            /* Keep ~500 below 65504.0 for FP16 LUT/fine-delta rounding and mma ULP drift before FP32 widening. */
+            const bool f16_acc_safe = (w->signs_in_ptr == nullptr) && w->fp16_mma_safe &&
+                                      (double(accum_k) * double(w->max_abs_w) * x_f16_cap <= 65000.0);
             if (w->signs_in_ptr) {
                 FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f32(
                     d_x, ld_x, w->fmt.cols, batch, 5789.0f, f16_scales, f16_inv_scales, stream));

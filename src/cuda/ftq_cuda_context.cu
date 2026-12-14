@@ -7,14 +7,17 @@ using namespace ftq_cuda_internal;
 
 namespace {
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
 __global__ void __launch_bounds__(256) check_i8_actual_overflow_kernel(
-    Weights w, unsigned total_tr, unsigned rows, unsigned cols, int *d_ovf) {
+    Weights w, unsigned total_tr, unsigned rows, unsigned cols,
+    const uint8_t *tile_row_i8_grid_eligible, int *d_ovf) {
     __shared__ uint16_t lut_signed_sm[FTQ_LUT_MAX_ENTRIES * 4u];
     load_lut_i8_signed_smem<256>(lut_signed_sm, w);
     unsigned warp_id = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     unsigned r0 = lane >> 3, i = lane & 7u;
     unsigned tpr_valid = (cols + 15u) / 16u;
     for (unsigned tr = blockIdx.x; tr < total_tr; tr += gridDim.x) {
+        if (tile_row_i8_grid_eligible && tile_row_i8_grid_eligible[tr] == 0u) continue;
         TileRowRate rate = tile_row_rate(w, tr);
         unsigned n_coarse = rate.nc >> 1;
         int half_step = rate.fine_bits ? __float2int_rn(rate.fine_delta * 32.0f) : 0;
@@ -54,6 +57,7 @@ __global__ void __launch_bounds__(256) check_i8_actual_overflow_kernel(
         }
     }
 }
+#endif
 
 // Tensor Core (mma.sync.m16n8k32.s32.s8.s8.s32) fused W8A8 GEMM: unpack INT8 weights in registers and reuse N_CHUNKS 8-token slices.
 
@@ -257,31 +261,42 @@ ftq_status try_acquire_splitk_slot(
 }
 
 bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowRate *rates, unsigned nr,
-                         const TileRowRate &fixed) {
+                         const TileRowRate &fixed, float *out_max_abs_w) {
+    if (out_max_abs_w) *out_max_abs_w = std::numeric_limits<float>::infinity();
     float max_lut = 0.0f;
     for (unsigned i = 0; i < precise.entries; ++i) {
         if (!std::isfinite(precise.a[i]) || !std::isfinite(precise.b[i])) return false;
         max_lut = std::max(max_lut, std::max(std::fabs(precise.a[i]), std::fabs(precise.b[i])));
     }
+    float max_abs_w = 0.0f;
+    bool safe = true;
     auto row_safe = [&](const TileRowRate &r) -> bool {
-        if (r.fine_bits == 0u || r.fine_delta == 0.0f) return max_lut <= 65504.0f;
-        if (!std::isfinite(r.fine_delta) || r.fine_delta < 6.103515625e-5f) return false;
+        if (r.fine_bits == 0u || r.fine_delta == 0.0f) {
+            max_abs_w = std::max(max_abs_w, max_lut);
+            return max_lut <= 65504.0f;
+        }
+        if (!std::isfinite(r.fine_delta) || r.fine_delta < 6.103515625e-5f || r.fine_delta > 65504.0f) return false;
         float half_range = 0.5f * float((1u << r.fine_bits) - 1u);
         float max_w = max_lut + half_range * r.fine_delta;
-        return std::isfinite(max_w) && max_w <= 65504.0f;
+        if (!std::isfinite(max_w)) return false;
+        max_abs_w = std::max(max_abs_w, max_w);
+        return max_w <= 65504.0f;
     };
     if (rates) {
         for (unsigned r = 0; r < nr; ++r) {
-            if (!row_safe(rates[r])) return false;
+            if (!row_safe(rates[r])) safe = false;
         }
-        return true;
+    } else {
+        if (!row_safe(fixed)) safe = false;
     }
-    return row_safe(fixed);
+    if (out_max_abs_w) *out_max_abs_w = safe ? max_abs_w : std::numeric_limits<float>::infinity();
+    return safe;
 }
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
 ftq_status probe_actual_i8_overflow(const ftq_cuda_tensor &w, bool *out_ovf) {
     *out_ovf = false;
-    if (w.i8_grid_mode != i8_grid_all_eligible || !w.lut_i8_u16.p || !w.may_have_i8_grid_overflow) {
+    if (w.i8_grid_mode == i8_grid_none_eligible || !w.lut_i8_u16.p || !w.may_have_i8_grid_overflow) {
         return FTQ_OK;
     }
     Buffer<int> d_ovf;
@@ -291,13 +306,15 @@ ftq_status probe_actual_i8_overflow(const ftq_cuda_tensor &w, bool *out_ovf) {
     const unsigned ovf_cols = w.signs_in_ptr ? w.pc : w.fmt.cols;
     const unsigned total_tr = (ovf_rows + 15u) / 16u;
     const unsigned blocks = std::max(1u, std::min(total_tr, 1024u));
-    check_i8_actual_overflow_kernel<<<blocks, 256>>>(w.view(), total_tr, ovf_rows, ovf_cols, d_ovf.p);
+    const uint8_t *eligible_ptr = (w.i8_grid_mode == i8_grid_mixed) ? w.tile_row_i8_grid_eligible.p : nullptr;
+    check_i8_actual_overflow_kernel<<<blocks, 256>>>(w.view(), total_tr, ovf_rows, ovf_cols, eligible_ptr, d_ovf.p);
     FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
     int h_ovf = 0;
     FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(&h_ovf, d_ovf.p, sizeof(int), cudaMemcpyDeviceToHost));
     *out_ovf = (h_ovf != 0);
     return FTQ_OK;
 }
+#endif
 
 ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
     if (!ctx) return FTQ_ERROR_INVALID_ARG;
@@ -409,6 +426,9 @@ void ftq_cuda_destroy(ftq_cuda_ctx *ctx) {
 const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx) {
     return ctx ? ctx->prop.name : nullptr;
 }
+int ftq_cuda_ctx_is_graph_capture_safe(const ftq_cuda_ctx *ctx) {
+    return (ctx && (ctx->scratch_pool || ctx->mempool_supported)) ? 1 : 0;
+}
 ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cuda_tensor **out) {
     if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
@@ -425,9 +445,12 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->pc = ftq_internal::padded_cols_for(t->fmt);
     if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
     unsigned nr = w->pr / 16;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
         t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
+#endif
     w->may_have_i8_grid_overflow = false;
+    w->has_actual_i8_overflow = false;
     std::unique_ptr<TileRowRate[]> h_var_rows;
     if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
@@ -437,10 +460,15 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         for (unsigned r = 0; r < nr; ++r) {
             const auto &m = t->row_meta[r];
             FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, h_var_rows[r]));
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             auto cls = ftq_internal::classify_tile_row_i8_grid(
                 t->fmt.lut_kind, (uint8_t)h_var_rows[r].fine_bits, h_var_rows[r].fine_delta, max_lut_abs_i8);
             host_tile_row_i8_grid_eligible[r] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
             if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
+#else
+            host_tile_row_i8_grid_eligible[r] = ftq_internal::is_tile_row_i8_grid_eligible(
+                t->fmt.lut_kind, (uint8_t)h_var_rows[r].fine_bits, h_var_rows[r].fine_delta) ? 1u : 0u;
+#endif
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[r];
         }
         w->i8_grid_mode = (num_eligible_tile_rows == nr) ? i8_grid_all_eligible
@@ -452,10 +480,16 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         FTQ_RETURN_IF_ERROR(w->rates.upload(h_var_rows.get(), nr));
     } else {
         FTQ_RETURN_IF_ERROR(make_tile_row_rate(t->fmt.rate_q3, t->fmt.fine_delta, 0, w->fixed));
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
         auto cls = ftq_internal::classify_tile_row_i8_grid(
             t->fmt.lut_kind, (uint8_t)w->fixed.fine_bits, w->fixed.fine_delta, max_lut_abs_i8);
         w->i8_grid_mode = (cls != ftq_internal::I8GridClass::off_grid) ? i8_grid_all_eligible : i8_grid_none_eligible;
         w->may_have_i8_grid_overflow = (cls == ftq_internal::I8GridClass::grid_may_overflow);
+#else
+        w->i8_grid_mode = ftq_internal::is_tile_row_i8_grid_eligible(
+            t->fmt.lut_kind, (uint8_t)w->fixed.fine_bits, w->fixed.fine_delta)
+            ? i8_grid_all_eligible : i8_grid_none_eligible;
+#endif
         w->packed_payload_bytes = size_t(nr) * (w->pc / 16) * w->fixed.tile_bytes;
     }
     w->readable_payload_bytes = w->packed_payload_bytes;
@@ -486,7 +520,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     FTQ_RETURN_IF_ERROR(w->scales.upload(scales.get(), w->pr));
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32(t, precise);
-    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed);
+    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
     float2 pairs[FTQ_LUT_MAX_ENTRIES];
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
     FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
@@ -505,8 +539,13 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->scales_ptr = w->scales.p;
     w->signs_in_ptr = w->signs_in.p;
     w->signs_out_ptr = w->signs_out.p;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
-    if (w->i8_grid_mode != i8_grid_all_eligible || w->may_have_i8_grid_overflow) {
+#else
+    w->may_have_i8_grid_overflow = false;
+    w->has_actual_i8_overflow = false;
+#endif
+    if (w->i8_grid_mode != i8_grid_all_eligible || w->has_actual_i8_overflow) {
         const unsigned total_tr = w->pr / 16u;
         const unsigned tpr_log = (w->fmt.cols + 15u) / 16u;
         const bool fused = probe_cpu_decode_uses_fma();
@@ -661,7 +700,7 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     }
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise);
-    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed);
+    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
     float2 pairs[FTQ_LUT_MAX_ENTRIES];
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
     FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
@@ -674,6 +713,9 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
+    w->may_have_i8_grid_overflow = false;
+    w->has_actual_i8_overflow = false;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     if (w->i8_grid_mode != i8_grid_none_eligible) {
         const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
             fmt->lut_kind, fmt->lut_id, fmt->lut_version, h_lut_ptr);
@@ -692,6 +734,7 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
                 ftq_internal::I8GridClass::grid_may_overflow);
         }
     }
+#endif
 
     /* Borrow signs_in / signs_out directly on device (zero copy). */
     if (fmt->flags & FTQ_FLAG_ROT_IN_128) {
@@ -702,7 +745,9 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
         if (!sp->d_signs_out || sp->signs_out_bytes != uint64_t(w->pr / 8)) return FTQ_ERROR_CORRUPT;
         w->signs_out_ptr = sp->d_signs_out;
     }
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
     FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
+#endif
     FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
     *out = w.release();
     return FTQ_OK;

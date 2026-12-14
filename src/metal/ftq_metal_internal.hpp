@@ -66,7 +66,7 @@ struct alignas(16) I8RowParam {
     float dst_scale;
     float rscale;
     float inv;
-    uint32_t is_grid;
+    uint32_t is_grid; /* 0 = normal, 1 = grid (1/64), 2 = tiny-normal boost (0x1p64f) */
 };
 static_assert(sizeof(I8RowParam) == 16);
 
@@ -76,6 +76,7 @@ struct MetalMoeSlot {
     uint64_t row_rates_off_elems;
     uint64_t lut_off_elems;
     uint64_t lut_half2_off_elems;
+    uint64_t lut_i8_off_elems;
     uint64_t signs_in_off_bytes;
     uint64_t signs_out_off_bytes;
     uint32_t pr;
@@ -90,7 +91,7 @@ struct MetalMoeSlot {
     uint16_t pad0;
     uint32_t pad1;
 };
-static_assert(sizeof(MetalMoeSlot) == 88);
+static_assert(sizeof(MetalMoeSlot) == 96);
 
 struct MetalMoeTile {
     uint32_t slot;
@@ -202,6 +203,8 @@ struct ScratchPool {
     }
 };
 
+static constexpr uint32_t kMaxMetalW8A8K = 133120u; /* floor(INT32_MAX / (127 * 127)) */
+
 struct I8RowParamsCache {
     std::atomic<bool> ready{false};
     std::mutex mu;
@@ -220,11 +223,18 @@ struct ftq_metal_ctx {
     NSString *name;
     ftq_metal_internal::Pipeline fwht, fwht16, fwhtColsF32, fwhtColsFromTToF16, f16ToF32Pad, f16ToF32PadFwht, fwht128F32ToF16,
                                  f32Pad, f32PadFwht, fwht128F32Crop, f32StridedPadFwhtBatch, f32StridedPadFwhtScaleF16Batch,
+                                 f32StridedPadFwhtScaleI8Batch, f32StridedPadScaleI8Batch,
                                  fwht128BatchF32CropStrided, f32Copy2d,
                                  moeFwhtPrePairsF32, moeGemmF32Pairs, moeFwhtPostPairsF32,
                                  moeZeroU32, moeHistPairs, moeScanEmitTiles, moeScatterPairs,
-                                 moePrepSortedF16, moeZeroMissingF32, moeGroupedF16Mma, moeGroupedF16Tensor, moeFwhtPostSortedF32,
-                                 f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles;
+                                 moePrepSortedF16, moePrepSortedI8, moePrepSortedI8Norot,
+                                 moeZeroMissingF32, moeGroupedF16Mma, moeGroupedF16Tensor, moeGroupedW8A8Tensor,
+                                 moeFwhtPostSortedF32,
+                                 f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+                                 , checkI8ActualOverflow
+#endif
+                                 ;
     NSMutableDictionary<NSNumber *, NSArray *> *cache;
     NSMutableDictionary<NSNumber *, NSArray *> *moeCache;
     std::mutex lock;
@@ -239,12 +249,15 @@ struct ftq_metal_tensor {
     size_t payload_offset_bytes, inSignsOffset, outSignsOffset;
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
     bool may_have_i8_grid_overflow;
-    ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, inSigns, outSigns;
-    float maxLut;
+    bool has_actual_i8_overflow;
+    bool fp16_mma_safe;
+    bool w8a8_eligible;
+    ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, lutI8,
+                               inSigns, outSigns;
     uint32_t lutEntries;
-    ftq_metal_internal::Pipeline gemv_f32_default, gemv_f16_fast, gemv_f32_opt, gemv_f32_opt_rot_in, gemv_f32_precise,
+    ftq_metal_internal::Pipeline gemv_f16_fast, gemv_f32_opt, gemv_f32_opt_rot_in, gemv_f32_precise,
                                  gemv_f32_precise_f32_to_f16, gemv_f32_precise_f16_to_f32, gemv_f32_precise_f16_io,
-                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor,
+                                 gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_w8a8_tensor,
                                  decode_f32_stored, decode_f32_rot_in, decode_f32_stored_T, decode_f32_rot_in_T,
                                  decode_f16_stored, decode_f16_rot_in,
                                  precompute_i8_row_params, decode_i8_with_params;
@@ -254,9 +267,10 @@ struct ftq_metal_tensor {
 struct ftq_metal_moe_table {
     const ftq_metal_ctx *owner;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
-    bool has_rot_in, has_rot_out, uniform_rate;
-    ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool;
-    ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot, moe_grouped_mma_uniform, moe_grouped_tensor_uniform;
+    bool has_rot_in, has_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
+    ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
+    ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot, moe_grouped_mma_uniform,
+                                 moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
 };
 
 namespace ftq_metal_internal {
@@ -273,6 +287,10 @@ FTQ_METAL_HIDDEN unsigned gemv_split_threads(Pipeline p, uint32_t k_tiles, uint3
 FTQ_METAL_HIDDEN bool check_mtl_span(id<MTLBuffer> buf, id<MTLDevice> dev, size_t off, size_t len, size_t align);
 FTQ_METAL_HIDDEN bool compute_2d_span(uint32_t nrows, uint32_t ncols, size_t elem_bytes, ptrdiff_t stride_bytes,
                                       size_t *out_span);
+FTQ_METAL_HIDDEN bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &lut, const TileRowRate *rates, uint32_t nr);
+FTQ_METAL_HIDDEN bool resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_version,
+                                         const void *custom_lut, uint16_t out[FTQ_LUT_MAX_ENTRIES],
+                                         uint32_t *out_entries);
 
 inline void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTLResource> r1 = nil) {
     if (!concurrent) return;
@@ -305,19 +323,24 @@ inline void dispatch(Encoder e, size_t x, size_t y, unsigned threads) {
  * The epilogue does not use ftq_metal_internal directly; it only reaches the core backend through these. ---------- */
 namespace ftq_metal_bridge {
 
+static constexpr uint32_t kMaxW8A8K = ftq_metal_internal::kMaxMetalW8A8K;
+
 /* Read-only view of a dense ftq_metal_tensor. */
 struct TensorView {
-    id<MTLBuffer> payload, tile_row_rates, scales, lut_half2, in_signs, out_signs;
+    id<MTLBuffer> payload, tile_row_rates, scales, lut_half2, lut_i8, in_signs, out_signs;
     size_t payload_offset_bytes, in_signs_offset, out_signs_offset;
     ftq_format fmt;
     uint32_t pr, pc, lut_entries;
+    bool fp16_mma_safe;
+    bool w8a8_eligible;
 };
 
 /* Read-only view of an ftq_metal_moe_table. */
 struct MoeTableView {
-    id<MTLBuffer> blob, slots, row_rates_pool, scales_pool, lut_half2_pool;
+    id<MTLBuffer> blob, slots, row_rates_pool, scales_pool, lut_half2_pool, lut_i8_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out;
+    bool all_fp16_mma_safe, all_w8a8_eligible;
     bool uniform_rate;          /* all slots share (nc, fine_bits, LUT entries) and none is variable-rate */
     uint16_t u_nc, u_fine_bits; /* valid iff uniform_rate */
     uint32_t u_lut_entries;     /* valid iff uniform_rate */
@@ -328,12 +351,16 @@ enum class CtxPipe : uint32_t {
     f32_strided_pad_fwht_batch = 0,
     f32_strided_pad_fwht_scale_f16_batch,
     f32_strided_pad_scale_f16_batch,
+    f32_strided_pad_fwht_scale_i8_batch,
+    f32_strided_pad_scale_i8_batch,
     moe_zero_u32,
     moe_hist_pairs,
     moe_scan_emit_tiles,
     moe_scatter_pairs,
     moe_prep_sorted_f16,
     moe_prep_sorted_f16_norot,
+    moe_prep_sorted_i8,
+    moe_prep_sorted_i8_norot,
     moe_zero_missing_f32,
     /* Single-TG fused zero + hist + scan_emit + scatter (same buffers/totals as the 4-kernel path). Valid when
      * n_slots <= 256; dispatch 1 TG of 256..1024 threads (multiple of 32, 1024 measured best). */
@@ -359,21 +386,40 @@ FTQ_METAL_BRIDGE_API const char *shader_source(ShaderPart part);
 
 struct DenseRawPrep {
     id<MTLBuffer> x_f16 = nil;
+    id<MTLBuffer> x_i8 = nil;
     id<MTLBuffer> x_scales = nil;
+};
+
+struct MoeGroupedPlan {
+    bool grouped = false;
+    bool use_w8a8 = false;
+    bool use_tensor_grouped = false;
+    uint32_t tile_m = 0u;
+    id<MTLComputePipelineState> grouped_pipe = nil;
 };
 
 struct MoeRawPrep {
     id<MTLBuffer> work = nil;
     id<MTLBuffer> x_sorted_f16 = nil;
+    id<MTLBuffer> x_sorted_i8 = nil;
     size_t off_totals = 0u, off_sorted = 0u, off_mtiles = 0u, off_xscales = 0u;
     uint32_t max_m_tiles = 0u;
+    uint32_t tile_m = 0u;
+    uint32_t force_tile_m = 0u;
     bool grouped = false;
+    bool allow_x_reuse = true;
 };
+
+FTQ_METAL_BRIDGE_API MoeGroupedPlan resolve_moe_grouped_plan(const ftq_metal_ctx *c,
+                                                             const ftq_metal_moe_table *tbl,
+                                                             uint32_t flags,
+                                                             uint32_t n_tokens,
+                                                             uint32_t n_pairs);
 
 FTQ_METAL_BRIDGE_API ftq_status prepare_dense_mma_input(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                                         id<MTLCommandBuffer> cmd, uint32_t batch, id<MTLBuffer> bx,
                                                         size_t off_x, ptrdiff_t x_row_stride_bytes,
-                                                        DenseRawPrep *out_prep);
+                                                        bool w8a8, DenseRawPrep *out_prep);
 FTQ_METAL_BRIDGE_API ftq_status encode_dense_gemm_raw_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                                           id<MTLCommandBuffer> cmd, uint32_t batch, id<MTLBuffer> bx,
                                                           size_t off_x, ptrdiff_t x_row_stride_bytes,

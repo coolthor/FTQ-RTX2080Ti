@@ -325,20 +325,25 @@ int ftq_test_cpu_codec(void) {
             enc_g.fmt.fine_delta = 4.25f; /* half_step = 136 (>128); exercises int32 path + absmax requant */
             auto tv_g = enc_g.view();
             std::vector<int8_t> sq((size_t)GR * GC), mq((size_t)GR * GC);
-            std::vector<float> ssc(GR), msc(GR), dec32((size_t)GR * GC);
-            CHECK(ftq_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
-                                 FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
+            std::vector<float> ssc(GR), msc(GR);
             CHECK(ftq_dequant_i8(&tv_g, 0, 0, sq.data(), (ptrdiff_t)GC, ssc.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "grid st dq");
             CHECK(ftq_dequant_i8(&tv_g, 0, 0, mq.data(), (ptrdiff_t)GC, msc.data(), FTQ_DECODE_DEFAULT, &ex8) == FTQ_OK, "grid mt dq");
             CHECK(std::memcmp(sq.data(), mq.data(), sq.size()) == 0, "N3 half_step>128 mt==st");
             for (uint32_t r = 0; r < GR; ++r) {
                 CHECK(ssc[r] == msc[r], "N3 half_step>128 scale mt==st");
+            }
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+            std::vector<float> dec32((size_t)GR * GC);
+            CHECK(ftq_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
+                                 FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
+            for (uint32_t r = 0; r < GR; ++r) {
                 for (uint32_t c = 0; c < GC; ++c) {
                     float qf = (float)mq[(size_t)r * GC + c] * msc[r];
                     CHECK(std::fabs(qf - dec32[(size_t)r * GC + c]) <= 1e-2f * (1.0f + std::fabs(dec32[(size_t)r * GC + c])),
                           "N3 half_step>128 reconstructed value matches independent f32 decode");
                 }
             }
+#endif
         }
         /* Ring-plan sweep q3 = 8..31 covering all even nc=16..46 (incl. 18,20,22,26,28,30,34,38,42,46) */
         {
@@ -372,6 +377,159 @@ int ftq_test_cpu_codec(void) {
                   "ROT_OUT partial 8-aligned range succeeds");
         }
         printf("[PASS] 9. Multi-threaded CPU/NEON decode_f16 & dequant_i8 parity (frac nc, odd shapes, half_step>128) verified\n");
+    }
+
+    /* 10. Cross-row GEMM aliasing & bounded blob header parser + descriptor init */
+    {
+        /* 10a. ftq_gemm_f32 cross-row aliasing (K=16, N=16, batch=2, y = x + 16) */
+        const uint32_t N = 16u, K = 16u, batch = 2u;
+        std::vector<float> W((size_t)N * K);
+        for (float &v : W) v = rng.grand();
+        ftq::OwnedTensor enc = ftq::encode_f32(W.data(), N, K, 32u, 0u, FTQ_QUALITY_FAST, &pool);
+        auto tv = enc.view();
+
+        std::vector<float> x_ref((size_t)batch * K), y_ref((size_t)batch * N, 0.0f);
+        for (float &v : x_ref) v = rng.grand();
+        CHECK(ftq_gemm_f32(&tv, batch, x_ref.data(), (ptrdiff_t)(K * sizeof(float)),
+                           y_ref.data(), (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
+              "gemm non-overlapping ref");
+
+        std::vector<float> buf((size_t)(batch + 1u) * K, 0.0f);
+        std::memcpy(buf.data(), x_ref.data(), (size_t)batch * K * sizeof(float));
+        float *x_alias = buf.data();
+        float *y_alias = buf.data() + K;
+        CHECK(ftq_gemm_f32(&tv, batch, x_alias, (ptrdiff_t)(K * sizeof(float)),
+                           y_alias, (ptrdiff_t)(N * sizeof(float)), nullptr) == FTQ_OK,
+              "gemm cross-row aliased");
+        CHECK(std::memcmp(y_alias, y_ref.data(), (size_t)batch * N * sizeof(float)) == 0,
+              "gemm cross-row aliased output bit-identical to non-overlapping ref");
+
+        /* 10b. ftq_blob_parse_header_bounded & ftq_moe_gemm_desc_init */
+        uint64_t exact_size = 0u, bw = 0u;
+        CHECK(ftq_blob_size(&tv, &exact_size) == FTQ_OK, "blob_size for bounded header test");
+        std::vector<uint64_t> blob64((size_t)((exact_size + 7u) / 8u), 0);
+        uint8_t *blob = reinterpret_cast<uint8_t *>(blob64.data());
+        CHECK(ftq_blob_write(&tv, blob, exact_size, &bw) == FTQ_OK && bw == exact_size,
+              "blob_write for bounded header test");
+
+        ftq_blob_layout lay_exact{};
+        CHECK(ftq_blob_parse_header_bounded(blob, exact_size, &lay_exact) == FTQ_OK,
+              "parse_header_bounded succeeds on exact_size");
+        CHECK(lay_exact.blob_bytes == exact_size, "parse_header_bounded exact_size blob_bytes");
+
+        ftq_blob_layout lay_over{};
+        CHECK(ftq_blob_parse_header_bounded(blob, exact_size + 256u, &lay_over) == FTQ_OK,
+              "parse_header_bounded succeeds on exact_size + 256");
+        CHECK(lay_over.blob_bytes == exact_size, "parse_header_bounded exact_size + 256 sets exact blob_bytes");
+
+        ftq_blob_layout lay_small{};
+        CHECK(ftq_blob_parse_header_bounded(blob, exact_size - 1u, &lay_small) != FTQ_OK,
+              "parse_header_bounded fails on exact_size - 1");
+        CHECK(ftq_blob_parse_header_bounded(blob, 0u, &lay_small) == FTQ_ERROR_BUFFER_TOO_SMALL,
+              "parse_header_bounded fails on max_bytes=0");
+        CHECK(ftq_blob_parse_header_bounded(blob, 63u, &lay_small) == FTQ_ERROR_BUFFER_TOO_SMALL,
+              "parse_header_bounded fails on max_bytes=63");
+
+        ftq_moe_gemm_desc mdesc{};
+        std::memset(&mdesc, 0xA5, sizeof(mdesc));
+        ftq_moe_gemm_desc_init(&mdesc);
+        CHECK(mdesc.struct_size == sizeof(ftq_moe_gemm_desc) && mdesc.flags == FTQ_GEMM_DEFAULT &&
+              mdesc.n_tokens == 0u && mdesc.top_k == 0u && mdesc.n_x_slots == 0u &&
+              mdesc.n_logical_experts == 0u && mdesc.ids_slot_stride_bytes == 0u &&
+              mdesc.ids_token_stride_bytes == 0u && mdesc.x_slot_stride_bytes == 0u &&
+              mdesc.x_token_stride_bytes == 0u && mdesc.y_slot_stride_bytes == 0u &&
+              mdesc.y_token_stride_bytes == 0u,
+              "ftq_moe_gemm_desc_init zeroes all fields and sets struct_size");
+
+        printf("[PASS] 10. Cross-row GEMM aliasing & bounded blob header parser + descriptor init verified\n");
+    }
+
+    /* 11. Regression tests: tiny-scale dequant_i8 (2^-125) and 512-entry LUT GEMV/GEMM */
+    {
+        /* 11a. Tiny-scale absmax dequant_i8: 16x16 custom INT8 LUT [0..127], off-grid fine_delta=0.01f, scale=2^-125 */
+        std::vector<int8_t> custom_lut(2048, 0);
+        for (size_t i = 0; i < custom_lut.size(); ++i) {
+            custom_lut[i] = (int8_t)(i % 128u);
+        }
+        custom_lut[0] = 127;
+        custom_lut[1] = 64;
+
+        ftq_format fmt{};
+        ftq_format_init(&fmt, 16u, 16u, 24u); /* nc=32, fine_bits=2, tile_bytes=96 */
+        fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+        fmt.lut_kind = FTQ_LUT_INT8_1024;
+        fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+        fmt.scale_kind = FTQ_SCALE_FP32;
+        fmt.fine_delta = 0.01f; /* off-grid -> triggers absmax fallback */
+
+        std::vector<uint32_t> payload(24u, 0u);
+        payload[16] = 0x55555555u; /* row 0 fine_bits=2: u[c]=1 -> 1.979375 & 0.995 before scale */
+
+        std::vector<float> scales(16u, 0.0f);
+        scales[0] = std::ldexp(1.0f, -125);
+
+        ftq_tensor t{};
+        t.fmt = fmt;
+        t.payload = reinterpret_cast<const uint8_t *>(payload.data());
+        t.payload_bytes = payload.size() * sizeof(uint32_t);
+        t.scales = scales.data();
+        t.scales_bytes = scales.size() * sizeof(float);
+        t.lut = custom_lut.data();
+        CHECK(ftq_tensor_validate(&t) == FTQ_OK, "tiny-scale custom INT8 LUT tensor valid");
+
+        std::vector<float> dec32(16u * 16u, 0.0f);
+        CHECK(ftq_decode_f32(&t, 0, 0, dec32.data(), (ptrdiff_t)(16u * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "tiny-scale decode_f32");
+        CHECK(dec32[0] > 4.6e-38f && dec32[0] < 4.7e-38f, "tiny-scale decoded[0] ~ 4.65e-38");
+        CHECK(dec32[1] > 2.3e-38f && dec32[1] < 2.4e-38f, "tiny-scale decoded[1] ~ 2.34e-38");
+
+        std::vector<int8_t> q8(16u * 16u, 0);
+        std::vector<float> sc8(16u, -1.0f);
+        CHECK(ftq_dequant_i8(&t, 0, 0, q8.data(), (ptrdiff_t)16, sc8.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "tiny-scale dequant_i8 (16-col SIMD path)");
+        CHECK(q8[0] == 127 && q8[1] == 64, "tiny-scale dequant_i8 produces [127, 64] rather than [127, 127]");
+        CHECK(std::isfinite(sc8[0]) && sc8[0] > 0.0f && std::fpclassify(sc8[0]) == FP_SUBNORMAL,
+              "tiny-scale dequant_i8 row_scales[0] is finite positive subnormal");
+        CHECK(sc8[1] == 0.0f && q8[16] == 0 && q8[17] == 0, "zero-scale row produces zero codes and scale");
+
+        /* Also exercise scalar tail path (cols=10 < 16) on the same 16x16 tile payload */
+        ftq_tensor t_tail = t;
+        t_tail.fmt.cols = 10u;
+        std::vector<int8_t> q8_tail(16u * 10u, 0);
+        std::vector<float> sc8_tail(16u, -1.0f);
+        CHECK(ftq_dequant_i8(&t_tail, 0, 0, q8_tail.data(), (ptrdiff_t)10, sc8_tail.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+              "tiny-scale dequant_i8 (10-col scalar tail path)");
+        CHECK(q8_tail[0] == 127 && q8_tail[1] == 64, "tiny-scale scalar tail produces [127, 64]");
+        CHECK(sc8_tail[0] == sc8[0], "tiny-scale scalar tail scale matches SIMD scale");
+
+        /* 11b. 512-entry LUT GEMV/GEMM parity (exercises PairLutF32 with 512 active entries) */
+        const uint32_t R512 = 32u, C512 = 32u, B512 = 3u;
+        std::vector<float> W512((size_t)R512 * C512), X512((size_t)B512 * C512);
+        for (float &v : W512) v = rng.grand();
+        for (float &v : X512) v = rng.grand();
+        for (uint8_t lk : {FTQ_LUT_INT8_512, FTQ_LUT_FP16_512}) {
+            auto enc512 = ftq::encode_f32(W512.data(), R512, C512, 24u, 0u, FTQ_QUALITY_FAST, &pool, nullptr, lk, FTQ_SCALE_FP16);
+            auto tv512 = enc512.view();
+            std::vector<float> Wdec((size_t)R512 * C512);
+            CHECK(ftq_decode_f32(&tv512, 0, 0, Wdec.data(), (ptrdiff_t)(C512 * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                  "512-LUT decode_f32");
+            std::vector<float> Y_gemv(R512, 0.0f), Y_gemm((size_t)B512 * R512, 0.0f);
+            CHECK(ftq_gemv_f32(&tv512, X512.data(), Y_gemv.data(), nullptr) == FTQ_OK, "512-LUT gemv_f32");
+            CHECK(ftq_gemm_f32(&tv512, B512, X512.data(), (ptrdiff_t)(C512 * sizeof(float)),
+                               Y_gemm.data(), (ptrdiff_t)(R512 * sizeof(float)), nullptr) == FTQ_OK,
+                  "512-LUT gemm_f32");
+            for (uint32_t b = 0; b < B512; ++b) {
+                for (uint32_t r = 0; r < R512; ++r) {
+                    double dot = 0.0;
+                    for (uint32_t c = 0; c < C512; ++c) dot += (double)Wdec[(size_t)r * C512 + c] * X512[(size_t)b * C512 + c];
+                    float g = Y_gemm[(size_t)b * R512 + r];
+                    CHECK(std::fabs((double)g - dot) <= 1e-4 * (1.0 + std::fabs(dot)), "512-LUT GEMM matches decode dot");
+                    if (b == 0u) CHECK(g == Y_gemv[r], "512-LUT GEMM batch[0] matches GEMV");
+                }
+            }
+        }
+        printf("[PASS] 11. Regression tests: tiny-scale dequant_i8 (2^-125) and 512-LUT GEMV/GEMM verified\n");
     }
 
     return 0;

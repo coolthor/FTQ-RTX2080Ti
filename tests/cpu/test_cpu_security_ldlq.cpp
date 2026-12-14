@@ -293,6 +293,7 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(ftq_dequant_i8(&tv_big, 0, 0, qbig.data(), 19, sbig.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
                   "extreme fine_delta=1e30f safe fallback");
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
             /* CPU exact-grid fine_delta=4.0f overflow row absmax fallback preserves full dynamic range */
             enc_nr.fmt.fine_delta = 4.0f;
             auto overflow_view = enc_nr.view();
@@ -303,6 +304,7 @@ int ftq_test_cpu_security_ldlq(void) {
                 for (uint32_t c = 0; c < 19u; c++)
                     CHECK(std::fabs((float)qbig[r * 19u + c] * sbig[r] - fref[r * 19u + c]) <= sbig[r] * 0.55f + 1e-5f,
                           "CPU fine_delta=4.0f overflowing row falls back to absmax");
+#endif
 
             /* Mixed overflow vs non-overflow rows within a SINGLE eligible tile row (16x32, rate_q3=24, fine_delta=1.0f) */
             {
@@ -320,6 +322,8 @@ int ftq_test_cpu_security_ldlq(void) {
                 mix_opts.refine_iters = 1u;
                 auto enc_mix = ftq::encode_f32(Wmix.data(), 16u, 32u, 24u, 0u, FTQ_QUALITY_FAST, &pool,
                                                &mix_opts, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+                const ptrdiff_t stride_bytes = 40; /* non-tight stride with 8 sentinel bytes/row */
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
                 enc_mix.fmt.fine_delta = 1.5f; /* fine_delta * 64 = 96 (even integer -> tile-row 0 eligible) */
                 auto tv_mix = enc_mix.view();
                 std::vector<float> dec_mix(16u * 32u, 0.0f);
@@ -335,7 +339,6 @@ int ftq_test_cpu_security_ldlq(void) {
                 CHECK(r0_max_q <= 127.0f, "single eligible tile-row: row 0 strictly within [-127, 127]");
                 CHECK(r1_max_q > 127.0f, "single eligible tile-row: row 1 overflows [-127, 127]");
 
-                const ptrdiff_t stride_bytes = 40; /* non-tight stride with 8 sentinel bytes/row */
                 std::vector<int8_t> q_mix((size_t)16u * stride_bytes, (int8_t)0x5A);
                 std::vector<float> s_mix(16u, -1.0f);
                 CHECK(ftq_dequant_i8(&tv_mix, 0, 0, q_mix.data(), stride_bytes, s_mix.data(),
@@ -369,6 +372,7 @@ int ftq_test_cpu_security_ldlq(void) {
                 for (uint32_t r = 0; r < 16u; r++)
                     for (uint32_t c = 32u; c < (uint32_t)stride_bytes; c++)
                         CHECK(q_mix[(size_t)r * stride_bytes + c] == (int8_t)0x5A, "sentinel padding untouched");
+#endif
 
                 {
                     enc_mix.fmt.fine_delta = 0.1f;
