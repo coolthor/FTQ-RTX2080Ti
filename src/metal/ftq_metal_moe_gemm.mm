@@ -141,9 +141,23 @@ static ftq_status encode_moe_gemm_f32_impl(
         const bool use_grouped_mma =
             ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (n_pairs > tbl->max_slots || n_tokens >= 16u);
         const bool fuse_moe_rot_in = (!use_grouped_mma && tbl->has_rot_in && !overlap);
+        Pipeline grouped_pipe = nil;
+        bool use_tensor_grouped = false;
+        if (use_grouped_mma) {
+            grouped_pipe =
+                tbl->uniform_rate
+                    ? (tbl->moe_grouped_tensor_uniform ? tbl->moe_grouped_tensor_uniform : tbl->moe_grouped_mma_uniform)
+                    : (c->moeGroupedF16Tensor ? c->moeGroupedF16Tensor : c->moeGroupedF16Mma);
+            use_tensor_grouped = (grouped_pipe == tbl->moe_grouped_tensor_uniform || grouped_pipe == c->moeGroupedF16Tensor);
+        }
+        const uint32_t tile_m =
+            (use_tensor_grouped && c->device.maxThreadgroupMemoryLength >= 18432u && n_pairs > 22u * tbl->max_slots)
+                ? 64u
+                : 32u;
         const uint32_t max_m_tiles =
-            use_grouped_mma ? std::min<uint32_t>(n_pairs, (n_pairs / 32u) + std::min<uint32_t>(n_pairs, tbl->max_slots))
-                            : 0u;
+            use_grouped_mma
+                ? std::min<uint32_t>(n_pairs, (n_pairs / tile_m) + std::min<uint32_t>(n_pairs, tbl->max_slots))
+                : 0u;
 
         MetalMoeArgs ma{};
         ma.n_pairs = n_pairs;
@@ -165,6 +179,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         ma.pc_max = tbl->pc_max;
         ma.pr_max = tbl->pr_max;
         ma.max_m_tiles = max_m_tiles;
+        ma.tile_m = tile_m;
 
         id<MTLBuffer> e2s_bind = be2s ? be2s : bids;
         const size_t  e2s_off  = be2s ? off_expert_to_slot : off_ids;
@@ -293,11 +308,10 @@ static ftq_status encode_moe_gemm_f32_impl(
                 if (!need_y_buf) stage_barrier(e, enc_conc, by);
             }
 
-            Pipeline grouped_pipe =
-                tbl->uniform_rate
-                    ? (tbl->moe_grouped_tensor_uniform ? tbl->moe_grouped_tensor_uniform : tbl->moe_grouped_mma_uniform)
-                    : (c->moeGroupedF16Tensor ? c->moeGroupedF16Tensor : c->moeGroupedF16Mma);
             [e setComputePipelineState:grouped_pipe];
+            if (use_tensor_grouped) {
+                [e setThreadgroupMemoryLength:(tile_m == 64u ? 18432u : 12288u) atIndex:0];
+            }
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];
             [e setBuffer:tbl->scales_pool offset:0 atIndex:2];

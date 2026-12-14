@@ -184,7 +184,7 @@ struct MoeArgsMirror {
     uint32_t pc_max;
     uint32_t pr_max;
     uint32_t max_m_tiles;
-    uint32_t pad2;
+    uint32_t tile_m;
 };
 static_assert(sizeof(MoeArgsMirror) == 104, "MoeArgsMirror must match MetalMoeArgs");
 
@@ -1708,15 +1708,18 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
     dec.lut_tg = lut_tg;
     dec.valid_tr = valid_tr;
     threadgroup float *C_sm = (threadgroup float *)smem;
-    if (mt.m_len > 16u) {
+    if (mt.m_len > 32u) {
+        ep_moe_tensor_run<64>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+    } else if (mt.m_len > 16u) {
         ep_moe_tensor_run<32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
     } else {
         ep_moe_tensor_run<16>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
     }
-    threadgroup uint *tg_tok = (threadgroup uint *)(smem + 8192u);
-    threadgroup uint *tg_slot = (threadgroup uint *)(smem + 8192u + 128u);
-    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 256u);
-    threadgroup int *tg_raw = (threadgroup int *)(smem + 8192u + 384u);
+    const uint meta_off = (mt.m_len > 32u) ? 16384u : 8192u;
+    threadgroup uint *tg_tok = (threadgroup uint *)(smem + meta_off);
+    threadgroup uint *tg_slot = (threadgroup uint *)(smem + meta_off + 256u);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + meta_off + 512u);
+    threadgroup int *tg_raw = (threadgroup int *)(smem + meta_off + 768u);
     if (tid < mt.m_len) {
         uint pp = sorted_pair[mt.pos_start + tid];
         uint tt = pp / ma.top_k;
@@ -2874,8 +2877,12 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
                 return FTQ_E_BACKEND;
             }
 
-            const uint32_t max_m_tiles = std::min<uint32_t>(n_pairs, (n_pairs / 32u) + std::min<uint32_t>(n_pairs, ta.max_slots));
+            const uint32_t tile_m =
+                (want_tensor && dev.maxThreadgroupMemoryLength >= 18432u && n_pairs > 22u * ta.max_slots) ? 64u : 32u;
+            const uint32_t max_m_tiles =
+                std::min<uint32_t>(n_pairs, (n_pairs / tile_m) + std::min<uint32_t>(n_pairs, ta.max_slots));
             ma.max_m_tiles = max_m_tiles;
+            ma.tile_m = tile_m;
             auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
             const size_t off_slot_count = 0u;
             const size_t off_slot_off = align256(off_slot_count + size_t(ta.max_slots) * sizeof(uint32_t));
@@ -2980,7 +2987,11 @@ ftq_status ftq_metal_encode_moe_gemm_f32_ex(
             }
 
             [e setComputePipelineState:(want_tensor ? pp.moeGroupedTensor : pp.moeGroupedMma)];
-            if (want_tensor) [e setThreadgroupMemoryLength:(glu && ep.b_lut_same == 0u) ? 16384u : 12288u atIndex:0];
+            if (want_tensor) {
+                [e setThreadgroupMemoryLength:std::max<NSUInteger>((glu && ep.b_lut_same == 0u) ? 16384u : 12288u,
+                                                                   tile_m == 64u ? 18432u : 12288u)
+                                      atIndex:0];
+            }
             bind_moe_table(e, ta, 0u);
             bind_moe_table(e, tb, 5u);
             [e setBuffer:work offset:off_mtiles atIndex:10];

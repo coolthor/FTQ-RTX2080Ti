@@ -120,7 +120,7 @@ struct MetalMoeArgs {
     uint32_t pc_max;
     uint32_t pr_max;
     uint32_t max_m_tiles;
-    uint32_t pad2;
+    uint32_t tile_m;
 };
 static_assert(sizeof(MetalMoeArgs) == 104);
 

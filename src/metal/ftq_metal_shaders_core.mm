@@ -64,7 +64,7 @@ struct MetalMoeArgs {
     uint  pc_max;
     uint  pr_max;
     uint  max_m_tiles;
-    uint  pad2;
+    uint  tile_m;
 };
 constant uint lut_shift [[function_constant(3)]];
 constant uint lut_mask [[function_constant(4)]];

@@ -1432,7 +1432,85 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             ftq_metal_moe_table_destroy(mt_rb_single);
             ftq_metal_moe_table_destroy(mt_rb_du_u);
             ftq_metal_moe_table_destroy(mt_rb_du_g);
-            std::printf("[INFO] 15g. Rotated dense & MoE epilogue parity (fused FWHT+epilogue, packed128/64, relaxed rot_in) verified\n");
+
+            /* 15h. TM=64 single-expert MoE prefill (m_len = 50 and m_len = 64 + 36) for standalone + epilogue */
+            {
+                const uint32_t TM_NS = 2u, TM_MR = 128u, TM_MC = 128u;
+                std::vector<ftq::OwnedTensor> tm_pk;
+                for (uint32_t s = 0; s < TM_NS; ++s) {
+                    std::vector<float> w((size_t)TM_MR * TM_MC);
+                    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * std::sin((float)(i * 11 + s * 29 + 7));
+                    ftq_encode_opts eo{};
+                    ftq_encode_opts_init(&eo);
+                    eo.quality = FTQ_QUALITY_FAST;
+                    tm_pk.push_back(ftq::encode_f32(w.data(), TM_MR, TM_MC, 32u, 0u, FTQ_QUALITY_FAST, &pool, &eo));
+                }
+                ftq_metal_moe_table *mt_tm64 = nullptr;
+                if (ep_make_moe_table(dev, ctx, tm_pk, 0u, keep, &mt_tm64)) return 1;
+                for (uint32_t T : {50u, 100u}) {
+                    std::vector<int32_t> hids(T, 0); /* all tokens route to slot 0 => n_pairs > 22*2 triggers TM=64 */
+                    std::vector<float> hx((size_t)T * TM_MC), hb(TM_MR / 2u), hy_standalone((size_t)T * TM_MR),
+                        hy_ep((size_t)T * (TM_MR / 2u));
+                    fill(hx, 601u + T, 0.3f);
+                    fill(hb, 71u, 0.2f);
+                    id<MTLBuffer> bids = newbuf(hids.size() * 4u), bx = newbuf(hx.size() * 4u),
+                                  bb = newbuf(hb.size() * 4u), bys = newbuf(hy_standalone.size() * 4u),
+                                  bye = newbuf(hy_ep.size() * 4u);
+                    std::memcpy(bids.contents, hids.data(), hids.size() * 4u);
+                    std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                    std::memcpy(bb.contents, hb.data(), hb.size() * 4u);
+
+                    ftq_moe_gemm_desc d{};
+                    d.struct_size = sizeof(d);
+                    d.flags = FTQ_GEMM_ALLOW_FP16;
+                    d.n_tokens = T;
+                    d.top_k = 1u;
+                    d.n_x_slots = 1u;
+                    ftq_epilogue_desc ep = ep_init(FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_BCAST, FTQ_BIAS_NONE);
+
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, mt_tm64, (__bridge void *)cmd, &d, (__bridge void *)bids,
+                                                         0u, nullptr, 0u, (__bridge void *)bx, 0u, (__bridge void *)bys,
+                                                         0u) == FTQ_OK,
+                           "15h standalone tm64 encode");
+                    MCHECK(ftq_metal_encode_moe_gemm_f32_ex(
+                               ctx, mt_tm64, nullptr, (__bridge void *)cmd, &d, (__bridge void *)bids, 0u, nullptr, 0u,
+                               (__bridge void *)bx, 0u, (__bridge void *)bb, 0u, nullptr, 0u, &ep, (__bridge void *)bye,
+                               0u) == FTQ_OK,
+                           "15h epilogue tm64 encode");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15h tm64 cmd completed");
+
+                    auto av = tm_pk[0].view();
+                    std::vector<float> ref_s((size_t)T * TM_MR), ref_e((size_t)T * (TM_MR / 2u));
+                    MCHECK(ftq_gemm_f32(&av, T, hx.data(), (ptrdiff_t)TM_MC * 4, ref_s.data(),
+                                        (ptrdiff_t)TM_MR * 4, nullptr) == FTQ_OK,
+                           "15h cpu standalone ref");
+                    MCHECK(ftq_gemm_f32_ex(&av, nullptr, T, hx.data(), (ptrdiff_t)TM_MC * 4, hb.data(), nullptr, &ep,
+                                           ref_e.data(), (ptrdiff_t)(TM_MR / 2u) * 4, nullptr) == FTQ_OK,
+                           "15h cpu epilogue ref");
+                    const float *gs = (const float *)bys.contents;
+                    const float *ge = (const float *)bye.contents;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t r = 0; r < TM_MR; ++r) {
+                            float sc = 1.0f + std::fabs(ref_s[(size_t)t * TM_MR + r]);
+                            MCHECK(std::fabs(gs[(size_t)t * TM_MR + r] - ref_s[(size_t)t * TM_MR + r]) <= 3e-2f * sc,
+                                   "15h standalone tm64 parity");
+                        }
+                        for (uint32_t r = 0; r < TM_MR / 2u; ++r) {
+                            float u = std::fabs(ref_s[(size_t)t * TM_MR + (TM_MR / 2u) + r]);
+                            float g = std::fabs(ref_s[(size_t)t * TM_MR + r]);
+                            float sc = 1.0f + u + g + u * g;
+                            MCHECK(std::fabs(ge[(size_t)t * (TM_MR / 2u) + r] - ref_e[(size_t)t * (TM_MR / 2u) + r]) <=
+                                       3e-2f * sc,
+                                   "15h epilogue tm64 parity");
+                        }
+                    }
+                }
+                ftq_metal_moe_table_destroy(mt_tm64);
+            }
+            std::printf("[INFO] 15g. Rotated dense & MoE epilogue parity (fused FWHT+epilogue, packed128/64, relaxed rot_in, TM=64) verified\n");
         }
 
         ftq_metal_moe_table_destroy(t_up);

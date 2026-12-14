@@ -728,10 +728,11 @@ kernel void moe_scan_emit_tiles(device const uint *slot_count [[buffer(0)]],
     uint tid = 32u * sg + lane;
     uint run_pos = 0u;
     uint run_til = 0u;
+    uint tm = ma.tile_m ? ma.tile_m : 32u;
     for (uint base = 0u; base < ma.n_slots; base += 256u) {
         uint e = base + tid;
         uint c = (e < ma.n_slots) ? slot_count[e] : 0u;
-        uint nt = (c > 0u) ? ((c + 31u) / 32u) : 0u;
+        uint nt = (c > 0u) ? ((c + tm - 1u) / tm) : 0u;
         uint ep = simd_prefix_exclusive_sum(c);
         uint et = simd_prefix_exclusive_sum(nt);
         if (lane == 31u) {
@@ -754,8 +755,8 @@ kernel void moe_scan_emit_tiles(device const uint *slot_count [[buffer(0)]],
             slot_off[e] = pos0;
             slot_cursor[e] = 0u;
             for (uint k = 0u; k < nt; ++k) {
-                uint rem = c - 32u * k;
-                m_tiles[til0 + k] = {e, pos0 + 32u * k, min(32u, rem), 0u};
+                uint rem = c - tm * k;
+                m_tiles[til0 + k] = {e, pos0 + tm * k, min(tm, rem), 0u};
             }
         }
         run_pos += chunk_pos;
@@ -822,8 +823,9 @@ kernel void moe_route_map_tiles(device const int32_t *ids [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Exclusive scan over the 256 slot counters by the first 8 SGs.
+    uint tm = ma.tile_m ? ma.tile_m : 32u;
     uint c = (tid < ma.n_slots) ? atomic_load_explicit(&tg_count[tid], memory_order_relaxed) : 0u;
-    uint nt = (c + 31u) / 32u;
+    uint nt = (c > 0u) ? ((c + tm - 1u) / tm) : 0u;
     uint ep = simd_prefix_exclusive_sum(c);
     uint et = simd_prefix_exclusive_sum(nt);
     if (sg < 8u && lane == 31u) {
@@ -843,7 +845,7 @@ kernel void moe_route_map_tiles(device const int32_t *ids [[buffer(0)]],
         }
         tg_off[tid] = pos0;
         for (uint k = 0u; k < nt; ++k) {
-            m_tiles[til0 + k] = {tid, pos0 + 32u * k, min(32u, c - 32u * k), 0u};
+            m_tiles[til0 + k] = {tid, pos0 + tm * k, min(tm, c - tm * k), 0u};
         }
         if (tid == 0u) {
             totals[0] = n_tiles;
@@ -1485,8 +1487,12 @@ inline void moe_grouped_f16_tensor_impl(device const uint *payload_words,
     device half *x_ptr = (device half *)(x_sorted_f16 + ulong(mt.pos_start) * ma.pc_max);
     threadgroup float *C_sm = (threadgroup float *)smem;
 
-    // One 32 x 64 matmul per K step when the tile holds more than 16 tokens, else a 16 x 64 one (TG-uniform branch).
-    if (mt.m_len > 16u) {
+    // One 64 x 64 (m_len > 32), 32 x 64 (m_len > 16), or 16 x 64 matmul per K step (TG-uniform branch).
+    if (mt.m_len > 32u) {
+        moe_grouped_tensor_tile<64>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+                                    W_sm0, W_sm1, x_ptr, sl.pc, ma.pc_max, mt.m_len, k_tiles,
+                                    sg, r, half_id, half_base, prev_lane, C_sm);
+    } else if (mt.m_len > 16u) {
         moe_grouped_tensor_tile<32>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
                                     W_sm0, W_sm1, x_ptr, sl.pc, ma.pc_max, mt.m_len, k_tiles,
                                     sg, r, half_id, half_base, prev_lane, C_sm);
@@ -1496,9 +1502,10 @@ inline void moe_grouped_f16_tensor_impl(device const uint *payload_words,
                                     sg, r, half_id, half_base, prev_lane, C_sm);
     }
 
-    // Per-token output row byte offsets and activation scales (W_sm1 is free once the main loop is done).
-    threadgroup ulong *tg_yoff = (threadgroup ulong *)(smem + 8192u);
-    threadgroup float *tg_xsc = (threadgroup float *)(smem + 8192u + 256u);
+    // Per-token output row byte offsets and activation scales (W_sm1 / tail free once the main loop is done).
+    const uint meta_off = (mt.m_len > 32u) ? 16384u : 8192u;
+    threadgroup ulong *tg_yoff = (threadgroup ulong *)(smem + meta_off);
+    threadgroup float *tg_xsc = (threadgroup float *)(smem + meta_off + 512u);
     if (tid < mt.m_len) {
         uint pos = mt.pos_start + tid;
         if (ma.y_is_rot_buf) {
@@ -1538,10 +1545,10 @@ kernel void moe_grouped_f16_tensor(device const uint *payload_words [[buffer(0)]
                                    device const float *x_scales [[buffer(9)]],
                                    device float *y [[buffer(10)]],
                                    constant MetalMoeArgs &ma [[buffer(11)]],
+                                   threadgroup uchar *smem [[threadgroup(0)]],
                                    uint2 group [[threadgroup_position_in_grid]],
                                    uint sg [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uchar smem[12288];
     moe_grouped_f16_tensor_impl(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots,
                                 m_tiles, totals, sorted_pair, x_sorted_f16, x_scales, y, ma, smem,
                                 group, sg, lane, false, 0u, 0u, 0u, 0u);
@@ -1559,10 +1566,10 @@ kernel void moe_grouped_f16_tensor_uniform(device const uint *payload_words [[bu
                                            device const float *x_scales [[buffer(9)]],
                                            device float *y [[buffer(10)]],
                                            constant MetalMoeArgs &ma [[buffer(11)]],
+                                           threadgroup uchar *smem [[threadgroup(0)]],
                                            uint2 group [[threadgroup_position_in_grid]],
                                            uint sg [[simdgroup_index_in_threadgroup]],
                                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup uchar smem[12288];
     moe_grouped_f16_tensor_impl(payload_words, row_rates_pool, scales_pool, lut_half2_pool, slots,
                                 m_tiles, totals, sorted_pair, x_sorted_f16, x_scales, y, ma, smem,
                                 group, sg, lane, true, static_nc, static_fine_bits, lut_shift, lut_mask);
