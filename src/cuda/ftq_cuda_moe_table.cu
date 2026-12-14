@@ -1053,4 +1053,8 @@ void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl) {
     delete tbl;
 }
 
+int ftq_cuda_moe_table_is_packed_glu_prefill_eligible(const ftq_cuda_moe_table *tbl) {
+    return ftq_cuda_internal::moe_table_is_packed_glu_prefill_eligible(tbl) ? 1 : 0;
+}
+
 } // extern "C"

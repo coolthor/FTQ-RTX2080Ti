@@ -1245,6 +1245,70 @@ int ftq_test_cuda_moe(void) {
                     cudaFree(d_br);
                 }
 
+                /* Packed-GLU prefill table eligibility checks (nullptr, eligible W8A8, mixed slots, FP16 LUT, ROT_OUT, rows % 32 != 0) */
+                {
+                    int cur_dev = 0;
+                    cudaDeviceProp prop{};
+                    CCHECK(cudaGetDevice(&cur_dev) == cudaSuccess, "packed glu elig dev");
+                    CCHECK(cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess, "packed glu elig prop");
+                    const int expect_ok = (prop.major >= 8) ? 1 : 0;
+                    CCHECK(ftq_cuda_moe_table_is_packed_glu_prefill_eligible(nullptr) == 0, "packed glu elig nullptr");
+                    CCHECK(ftq_cuda_moe_table_is_packed_glu_prefill_eligible(tbl_p32) == expect_ok, "packed glu elig tbl_p32");
+
+                    auto check_inelig = [&](uint32_t er, uint32_t ec, uint16_t erate, uint32_t eflags, uint8_t elut, const char *tag) -> int {
+                        std::vector<float> ew(size_t(er) * ec, 0.1f);
+                        ftq::OwnedTensor eot = ftq::encode_f32(ew.data(), er, ec, erate, eflags, FTQ_QUALITY_FAST,
+                                                               &pool_ex, &eo_ex, elut, FTQ_SCALE_FP32);
+                        std::vector<uint8_t> eblob;
+                        if (serialize_blob(eot.view(), eblob) != 0) return 1;
+                        uint8_t *d_eb = nullptr;
+                        ftq_cuda_moe_table *etbl = nullptr;
+                        int rc = 1;
+                        if (cudaMalloc(&d_eb, eblob.size()) == cudaSuccess &&
+                            cudaMemcpy(d_eb, eblob.data(), eblob.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                            ftq_cuda_moe_table_from_device_blobs(ctx, 1u, eblob.data(), d_eb, eblob.size(), &etbl) == FTQ_OK &&
+                            ftq_cuda_moe_table_is_packed_glu_prefill_eligible(etbl) == 0) {
+                            rc = 0;
+                        }
+                        if (etbl) ftq_cuda_moe_table_destroy(etbl);
+                        if (d_eb) cudaFree(d_eb);
+                        CCHECK(rc == 0, tag);
+                        return rc;
+                    };
+                    if (check_inelig(64u, 128u, 40u, 0u, FTQ_LUT_FP16_1024, "packed glu inelig fp16 lut") != 0) return 1;
+                    if (check_inelig(64u, 128u, 32u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_INT8_1024, "packed glu inelig rot_out") != 0) return 1;
+                    if (check_inelig(48u, 128u, 32u, 0u, FTQ_LUT_INT8_1024, "packed glu inelig rows%32!=0") != 0) return 1;
+
+                    /* Mixed 2-slot table: slot 0 W8A8-eligible, slot 1 FP16 LUT -> ineligible */
+                    std::vector<float> mw(size_t(64u) * 128u, 0.1f);
+                    ftq::OwnedTensor mt0 = ftq::encode_f32(mw.data(), 64u, 128u, 32u, 0u, FTQ_QUALITY_FAST,
+                                                           &pool_ex, &eo_ex, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+                    ftq::OwnedTensor mt1 = ftq::encode_f32(mw.data(), 64u, 128u, 40u, 0u, FTQ_QUALITY_FAST,
+                                                           &pool_ex, &eo_ex, FTQ_LUT_FP16_1024, FTQ_SCALE_FP32);
+                    std::vector<uint8_t> mb0, mb1;
+                    if (serialize_blob(mt0.view(), mb0) != 0 || serialize_blob(mt1.view(), mb1) != 0 ||
+                        mb0.size() < 64u || mb1.size() < 64u) return 1;
+                    std::vector<uint8_t> mheaders(128u);
+                    std::memcpy(mheaders.data(), mb0.data(), 64u);
+                    std::memcpy(mheaders.data() + 64u, mb1.data(), 64u);
+                    std::vector<uint8_t> mjoined;
+                    mjoined.reserve(mb0.size() + mb1.size());
+                    mjoined.insert(mjoined.end(), mb0.begin(), mb0.end());
+                    mjoined.insert(mjoined.end(), mb1.begin(), mb1.end());
+                    uint8_t *d_mj = nullptr;
+                    ftq_cuda_moe_table *mtbl = nullptr;
+                    int mix_rc = 1;
+                    if (cudaMalloc(&d_mj, mjoined.size()) == cudaSuccess &&
+                        cudaMemcpy(d_mj, mjoined.data(), mjoined.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                        ftq_cuda_moe_table_from_device_blobs(ctx, 2u, mheaders.data(), d_mj, 0ull, &mtbl) == FTQ_OK &&
+                        ftq_cuda_moe_table_is_packed_glu_prefill_eligible(mtbl) == 0) {
+                        mix_rc = 0;
+                    }
+                    if (mtbl) ftq_cuda_moe_table_destroy(mtbl);
+                    if (d_mj) cudaFree(d_mj);
+                    CCHECK(mix_rc == 0, "packed glu inelig mixed slots");
+                }
+
                 ftq_cuda_moe_table_destroy(tbl_p22); cudaFree(d_b22);
                 ftq_cuda_moe_table_destroy(tbl_p16); cudaFree(d_b16);
                 ftq_cuda_moe_table_destroy(tbl_p32); cudaFree(d_b32);

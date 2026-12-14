@@ -424,6 +424,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        const ftq_metal_bridge::DenseRawPrep *shared_prep) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf)
         return FTQ_ERROR_INVALID_ARG;
+    // FTQ_GEMM_ALLOW_W8A8 is accepted as an advisory cross-backend hint and ignored on Metal (no W8A8 path).
     if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0)
@@ -718,81 +719,5 @@ ftq_status ftq_metal_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w, const
         if (st == FTQ_OK)
             memcpy(y, by.contents, size_t(w->fmt.rows) * sizeof(uint16_t));
         return st;
-    }
-}
-
-ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *c, const ftq_metal_tensor *w, uint32_t iters, double *out_us,
-                                double *out_payload_gbytes_per_sec) {
-    if (!c || !w || w->owner != c || !iters || !out_us || !out_payload_gbytes_per_sec)
-        return FTQ_ERROR_INVALID_ARG;
-    @autoreleasepool {
-        const size_t bytes = w->packed_payload_bytes;
-        const size_t coldBytes = 768ull << 20;
-        const size_t count = std::max<size_t>(2, (coldBytes + bytes - 1) / bytes);
-        // Pack small copies together to keep the number of Metal resources bounded.
-        size_t perSlab =
-            std::max<size_t>(1, std::min<size_t>(64ull << 20, c->device.maxBufferLength) / bytes);
-        NSMutableArray<id<MTLBuffer>> *slabs = [NSMutableArray new];
-        for (size_t i = 0; i < count; i += perSlab) {
-            size_t n = std::min(perSlab, count - i);
-            Buffer slab = allocate(c, n * bytes);
-            if (!slab)
-                return FTQ_ERROR_OUT_OF_MEMORY;
-            char *p = static_cast<char *>(slab.contents);
-            memcpy(p, static_cast<const char *>(w->payload.contents) + w->payload_offset_bytes, bytes);
-            for (size_t filled = 1; filled < n; filled *= 2)
-                memcpy(p + filled * bytes, p, std::min(filled, n - filled) * bytes);
-            [slabs addObject:slab];
-        }
-        // Measure the fused GEMV kernel directly in the stored (rotated) weight domain.
-        const bool half = w->gemv_f16_fast != nil;
-        const size_t elementBytes = half ? sizeof(uint16_t) : sizeof(float);
-        Buffer x = allocate(c, w->pc * elementBytes), y = allocate(c, w->pr * elementBytes);
-        if (!x || !y) return FTQ_ERROR_OUT_OF_MEMORY;
-        if (half) std::fill_n(static_cast<uint16_t *>(x.contents), w->fmt.cols, uint16_t(0x3c00));
-        else std::fill_n(static_cast<float *>(x.contents), w->fmt.cols, 1.f);
-        double best = std::numeric_limits<double>::infinity();
-        uint32_t cfg[2] = {w->pc / 16u, w->pr};
-        uint32_t batches = std::max(4u, std::min(iters, 16u));
-        // Four cold sweeps give a sustained layer workload in a single command
-        // buffer. Cap its encoding size for tiny tensors and continue from the
-        // next slot across batches. Reuse always follows a full pool traversal.
-        const size_t batchCopies = 4 * std::min<size_t>(count, 1024);
-        size_t slot = 0;
-        for (uint32_t batch = 0; batch < batches + 2; ++batch) {
-            @autoreleasepool {
-                Command cmd = [c->queue commandBuffer];
-                Encoder e = [cmd computeCommandEncoder];
-                if (!e) return FTQ_ERROR_BACKEND;
-                [e setComputePipelineState:(half ? w->gemv_f16_fast : w->gemv_f32_default)];
-                [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
-                [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
-                [e setBuffer:w->scales offset:0 atIndex:3];
-                [e setBuffer:x offset:0 atIndex:4];
-                [e setBuffer:y offset:0 atIndex:5];
-                if (!half) {
-                    [e setBytes:cfg length:sizeof(cfg) atIndex:6];
-                    [e setBuffer:w->lut32 offset:0 atIndex:7];
-                }
-                const unsigned bench_threads = half ? 512u : 256u;
-                for (size_t i = 0; i < batchCopies; ++i) {
-                    [e setBuffer:slabs[slot / perSlab] offset:(slot % perSlab)*bytes atIndex:0];
-                    if (++slot == count) slot = 0;
-                    [e dispatchThreadgroups:MTLSizeMake(w->pr / 16, 1, 1)
-                      threadsPerThreadgroup:MTLSizeMake(bench_threads, 1, 1)];
-                }
-                [e endEncoding];
-                ftq_status st = finish(cmd);
-                if (st != FTQ_OK) return st;
-                if (batch >= 2) {
-                    double us = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e6 / batchCopies;
-                    if (!(us > 0) || !std::isfinite(us)) return FTQ_ERROR_BACKEND;
-                    best = std::min(best, us);
-                }
-            }
-        }
-        *out_us = best;
-        *out_payload_gbytes_per_sec = double(bytes) / (best * 1000.0);
-        return FTQ_OK;
     }
 }

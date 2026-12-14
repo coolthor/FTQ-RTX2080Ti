@@ -132,12 +132,6 @@ FTQ_CUDA_API ftq_status ftq_cuda_fwht128_batch_f16_device(uint16_t *d_data, uint
                                                           const uint8_t *d_packed_signs, int pre_sign,
                                                           void *cuda_stream);
 
-/* Cold-weight CUDA GEMV benchmark (rotates across L2-evicting buffer copies).
- * Reports minimum kernel time (us) and decimal payload read bandwidth (payload_bytes / (best_us * 1000) GB/s). */
-FTQ_CUDA_API ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
-                                            uint32_t iters, double *out_best_us,
-                                            double *out_payload_gbytes_per_sec);
-
 /* Direct-F32 batched dense GEMM on device pointers (no FP16 input/output buffer staging by caller).
  * gemm_flags == 0 keeps activations and accumulation in pure F32 at every batch size (matches ftq_gemm_f32).
  * FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8 opt into Tensor Core paths for batch > 1 as defined in ftq.h;
@@ -235,6 +229,10 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_table_from_device_blobs(
     ftq_cuda_moe_table **out_table);
 
 FTQ_CUDA_API void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl);
+
+/* Returns 1 if every valid slot in tbl is eligible for fused W8A8 packed-GLU prefill
+ * (Ampere+ sm >= 80, !has_rot_out, k_pad32 <= 133120, rows >= 32 and rows % 32 == 0, all_w8a8_eligible); else 0. */
+FTQ_CUDA_API int ftq_cuda_moe_table_is_packed_glu_prefill_eligible(const ftq_cuda_moe_table *tbl);
 
 /* Routing-driven MoE GEMM with zero host sync after table construction (when CUDA stream-ordered
  * memory pools are supported) and direct F32 I/O.

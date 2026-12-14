@@ -33,6 +33,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
+    // FTQ_GEMM_ALLOW_W8A8 is accepted as an advisory cross-backend hint and ignored on Metal (no W8A8 path).
     if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }

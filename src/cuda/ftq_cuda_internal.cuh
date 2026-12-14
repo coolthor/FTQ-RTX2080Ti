@@ -37,6 +37,8 @@ struct SplitKPool;
 
 constexpr unsigned threads = 128;
 constexpr unsigned full = 0xffffffffu;
+/* Single-warp INT32 accumulator safety bound: floor(INT32_MAX / (127 * 127)) & ~31 = 133120. */
+constexpr unsigned kMaxMoEW8A8KPad32 = 133120u;
 
 inline ftq_status status(cudaError_t e) {
     if (e == cudaSuccess) return FTQ_OK;
@@ -1975,6 +1977,14 @@ inline ftq_status bind(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, DeviceGu
 inline ftq_status bind_moe(::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl, DeviceGuard &guard) {
     if (!ctx || !tbl || ctx != tbl->owner_ctx || ctx->device != tbl->device) return FTQ_ERROR_INVALID_ARG;
     return guard.enter(ctx->device);
+}
+
+inline bool moe_table_is_packed_glu_prefill_eligible(const ::ftq_cuda_moe_table *tbl) {
+    if (!tbl || tbl->max_slots == 0u || tbl->pc_max == 0u) return false;
+    const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
+    return tbl->sm_major >= 8 && !tbl->has_rot_out && tbl->all_w8a8_eligible &&
+           tbl->rows >= 32u && (tbl->rows % 32u) == 0u &&
+           k_pad32 >= tbl->pc_max && k_pad32 <= kMaxMoEW8A8KPad32;
 }
 
 /* Device-scope acq_rel atomic increment for Split-K partial-sum rendezvous across CTAs. */

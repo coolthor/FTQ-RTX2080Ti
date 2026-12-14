@@ -43,9 +43,6 @@ static_assert(offsetof(MoePrefillFastTile, slot) == 0u && offsetof(MoePrefillFas
               offsetof(MoePrefillFastTile, count) == 8u && offsetof(MoePrefillFastTile, pad) == 12u,
               "MoePrefillFastTile field offsets must match the grouped planner descriptor");
 
-/* Single-warp INT32 accumulator safety bound: floor(INT32_MAX / (127 * 127)) & ~31 = 133120. */
-static constexpr unsigned kMaxMoEW8A8KPad32 = 133120u;
-
 /* Device-side grouped plan (all pointers are device pointers written by the planner). */
 struct MoePrefillFastPlan {
     const MoePrefillFastTile *d_tiles;   /* bucket-major tile descriptors */

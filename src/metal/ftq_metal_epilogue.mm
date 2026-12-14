@@ -2261,6 +2261,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
     }
     br::TensorView wa{}, wg{};
     if (!ctx || !mtl_cmd_buf || !br::tensor_view(ctx, w, &wa)) return FTQ_ERROR_INVALID_ARG;
+    // FTQ_GEMM_ALLOW_W8A8 is accepted as an advisory cross-backend hint and ignored on Metal (no W8A8 path).
     if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status vs = validate_epilogue_header(epilogue, false);
     if (vs != FTQ_OK) return vs;
@@ -2661,6 +2662,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
+    // FTQ_GEMM_ALLOW_W8A8 is accepted as an advisory cross-backend hint and ignored on Metal (no W8A8 path).
     if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     br::MoeTableView ta{}, tg{};
     if (!ctx || !mtl_cmd_buf || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_ERROR_INVALID_ARG;

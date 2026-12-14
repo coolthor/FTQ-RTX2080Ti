@@ -134,12 +134,6 @@ FTQ_API ftq_status ftq_metal_decode_f32(ftq_metal_ctx *ctx, const ftq_metal_tens
 FTQ_API ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                         int8_t *dst_q8, float *dst_row_scales);
 
-/* Benchmark helper: runs `iters` cold-rotated Metal GEMV dispatches and reports min GPU time (us)
- * and decimal payload read bandwidth (payload_bytes / (best_us * 1000) GB/s). */
-FTQ_API ftq_status ftq_metal_bench_gemv(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
-                                        uint32_t iters, double *out_best_us,
-                                        double *out_payload_gbytes_per_sec);
-
 /* ---------- Mixture-of-Experts (MoE) ---------- */
 
 /* Immutable MoE table borrowing n_slots .ftq blobs inside one caller shared MTLBuffer.

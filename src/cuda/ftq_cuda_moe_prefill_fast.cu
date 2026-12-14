@@ -635,12 +635,8 @@ ftq_status launch_moe_grouped_w8a8_fast(
 bool moe_packed_glu_prefill_supported(
     const ::ftq_cuda_moe_table *tbl, bool want_w8a8, bool need_f16_mma, bool need_simt,
     uint32_t glu_op, uint32_t bias_kind, uint32_t gate_bias_kind) {
-    if (!tbl || tbl->sm_major < 8) return false;
-    const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
-    if (k_pad32 < tbl->pc_max || k_pad32 > kMaxMoEW8A8KPad32) return false;
+    if (!moe_table_is_packed_glu_prefill_eligible(tbl)) return false;
     if (glu_op == FTQ_GLU_NONE || glu_op > FTQ_GLU_SITU) return false;
-    if (tbl->has_rot_out) return false; /* ROT_OUT couples gate/up halves through FWHT-128 blocks */
-    if (tbl->rows < 32u || (tbl->rows % 32u) != 0u) return false;
     /* FP16 packed GLU hits 193 regs/1-CTA-per-SM vs the unfused moe_grouped_f16_mma_kernel, so keep packed GLU W8A8-only. */
     if (need_simt || need_f16_mma || !want_w8a8) return false;
     return pf_bias_kind_ok(bias_kind) && pf_bias_kind_ok(gate_bias_kind);
