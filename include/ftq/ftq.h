@@ -17,11 +17,11 @@
  *       uint32_t h = (uint32_t)state * 0x61C88647u;
  *       uint32_t v = lut_half2[(h >> shift) & mask] ^ (h & 0x80008000u);
  *     Four symmetric built-in Gaussian pair codebooks (explicitly versioned by lut_id + lut_version):
- *       * FTQ_LUT_INT8_1024 (default < 5.500 bpw, 2 KB) / FTQ_LUT_INT8_512 (1 KB): exact INT8 grid [0..127] * 2^-6
+ *       * FTQ_LUT_INT8_1024 (default <  5.500 bpw, 2 KB) / FTQ_LUT_INT8_512 (1 KB): exact INT8 grid [0..127] * 2^-6
  *       * FTQ_LUT_FP16_1024 (default >= 5.500 bpw, 4 KB) / FTQ_LUT_FP16_512 (2 KB): closed-form FP16 Gaussian quantile LUT
  *   - Unified split-trellis rate ladder covering 1.000 to 8.000 bpw in exact 0.125 bpw steps
  *     (rate_q3 = 8..64, where bpw = rate_q3 / 8.0):
- *       * 1.000..2.875 bpw: pure trellis (nc = 16..46, fine_bits = 0)
+ *       * 1.000..2.875 bpw: pure   trellis (nc = 16..46, fine_bits = 0)
  *       * 3.000..8.000 bpw: coarse trellis (nc = 32..46) + f in 1..6 plane-major coalesced fine bits
  *     Every tile is exactly 4 * rate_q3 bytes (32-bit word aligned, zero padding).
  *   - Optional FWHT-128 Hadamard rotation (input, output, or both sides) with explicit sign bits.
