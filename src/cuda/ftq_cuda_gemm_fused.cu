@@ -870,23 +870,20 @@ static ftq_status dispatch_gemv_h2_bias_rate(
     float *y, unsigned ny, cudaStream_t stream,
     float *splitk_p = nullptr, uint32_t *splitk_c = nullptr) {
     if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
-    #define BIAS_LAUNCH(NC_V, FB_V, LB_V) \
-        gemv_h2_bias_kernel<NC_V, FB_V, LB_V, true, SplitK, H2_WARPS><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>( \
-            v, x, nx, d_bias, y, ny, splitk_p, splitk_c)
-    #define BIAS_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-            if (v.lut_mask == 511u) BIAS_LAUNCH(NC_V, FB_V, 9); \
-            else BIAS_LAUNCH(NC_V, FB_V, 10); \
-            break
-    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
-        FTQ_RATE20_CASES(BIAS_CASE);
-        default:
-            if (v.fixed.fine_bits == 0u) BIAS_LAUNCH(0, 0, 0);
-            else BIAS_LAUNCH(0, -1, 0);
-            break;
+    auto launch = [&](auto rate, auto lb) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        constexpr int LB = decltype(lb)::value;
+        gemv_h2_bias_kernel<NC, FB, LB, true, SplitK, H2_WARPS><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
+            v, x, nx, d_bias, y, ny, splitk_p, splitk_c);
+    };
+    const bool matched = dispatch_rate<Rate20>(v.fixed.nc, v.fixed.fine_bits, [&](auto rate) {
+        dispatch_lut_bits(v.lut_mask == 511u, [&](auto lb) { launch(rate, lb); });
+    });
+    if (!matched) {
+        if (v.fixed.fine_bits == 0u) launch(RateTag<0, 0>{}, std::integral_constant<int, 0>{});
+        else launch(RateTag<0, -1>{}, std::integral_constant<int, 0>{});
     }
-    #undef BIAS_CASE
-    #undef BIAS_LAUNCH
     return status(cudaGetLastError());
 }
 
@@ -951,26 +948,24 @@ static ftq_status dispatch_gemv_h2_glu_rate(
     }
     if (vg.fixed.nc == 32u && vg.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
     const bool same_mask = (vg.lut_mask == vu.lut_mask);
-    #define GLU_LAUNCH(NC_V, FB_V, LB_V) \
-        gemv_h2_glu_kernel<NC_V, FB_V, true, LB_V, true, SplitK, H2_WARPS, true><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>( \
-            vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias, \
-            glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c)
-    #define GLU_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-            if (same_mask && vg.lut_mask == 511u) GLU_LAUNCH(NC_V, FB_V, 9); \
-            else if (same_mask && vg.lut_mask == 1023u) GLU_LAUNCH(NC_V, FB_V, 10); \
-            else GLU_LAUNCH(NC_V, FB_V, 0); \
-            break
-    switch ((vg.fixed.nc << 4) | vg.fixed.fine_bits) {
-        FTQ_RATE20_CASES(GLU_CASE);
-        default:
-            gemv_h2_glu_kernel<0, -1, false, 0, false, SplitK, H2_WARPS, false><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
-                vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias,
-                glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
-            break;
+    auto launch = [&](auto rate, auto lb) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        constexpr int LB = decltype(lb)::value;
+        gemv_h2_glu_kernel<NC, FB, true, LB, true, SplitK, H2_WARPS, true><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
+            vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias,
+            glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
+    };
+    const bool matched = dispatch_rate<Rate20>(vg.fixed.nc, vg.fixed.fine_bits, [&](auto rate) {
+        if (same_mask && vg.lut_mask == 511u) launch(rate, std::integral_constant<int, 9>{});
+        else if (same_mask && vg.lut_mask == 1023u) launch(rate, std::integral_constant<int, 10>{});
+        else launch(rate, std::integral_constant<int, 0>{});
+    });
+    if (!matched) {
+        gemv_h2_glu_kernel<0, -1, false, 0, false, SplitK, H2_WARPS, false><<<g, unsigned(H2_WARPS) * 32u, 0, stream>>>(
+            vg, vu, is_packed, packed_swapped, out_tr, x, nx, d_gbias, d_bias,
+            glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
     }
-    #undef GLU_CASE
-    #undef GLU_LAUNCH
     return status(cudaGetLastError());
 }
 
@@ -1027,23 +1022,19 @@ static ftq_status dispatch_moe_bias_warps(
     const dim3 g(tr_dec, n_pairs);
     constexpr unsigned bt = unsigned(H2_WARPS) * 32u;
     if (full_aligned && tbl->uniform_lut_h2 != nullptr) {
-        #define MB_LAUNCH(NC_V, FB_V, LB_V) \
-            moe_gemv_h2_bias_kernel<NC_V, FB_V, LB_V, true, H2_WARPS><<<g, bt, 0, stream>>>( \
-                top_k, n_x_slots, tbl->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, \
-                d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_experts.p, tbl->uniform_lut_h2, \
-                d_x, x_slot_s, x_tok_s, tbl->cols, b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems, \
-                d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing)
-        #define MB_CASE(NC_V, FB_V) \
-            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-                if (tbl->uniform_lut_bits == 9u) MB_LAUNCH(NC_V, FB_V, 9); \
-                else MB_LAUNCH(NC_V, FB_V, 10); \
-                return status(cudaGetLastError())
-        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
-            FTQ_RATE20_CASES(MB_CASE);
-            default: break;
-        }
-        #undef MB_CASE
-        #undef MB_LAUNCH
+        const bool matched = dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) {
+            constexpr int NC = decltype(rate)::nc;
+            constexpr int FB = decltype(rate)::fb;
+            dispatch_lut_bits(tbl->uniform_lut_bits == 9u, [&](auto lb) {
+                constexpr int LB = decltype(lb)::value;
+                moe_gemv_h2_bias_kernel<NC, FB, LB, true, H2_WARPS><<<g, bt, 0, stream>>>(
+                    top_k, n_x_slots, tbl->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,
+                    d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_experts.p, tbl->uniform_lut_h2,
+                    d_x, x_slot_s, x_tok_s, tbl->cols, b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems,
+                    d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing);
+            });
+        });
+        if (matched) return status(cudaGetLastError());
     }
     moe_gemv_h2_bias_kernel<0, -1, 0, false, H2_WARPS><<<g, bt, 0, stream>>>(
         top_k, n_x_slots, tbl->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,
@@ -1073,26 +1064,22 @@ static ftq_status dispatch_moe_glu_warps(
                               (tbl_g->uniform_fb == tbl_u->uniform_fb) &&
                               (tbl_g->uniform_lut_bits == tbl_u->uniform_lut_bits);
     if (same_uniform) {
-        #define MG_LAUNCH(NC_V, FB_V, LB_V) \
-            moe_gemv_h2_glu_kernel<NC_V, FB_V, true, LB_V, true, H2_WARPS, true><<<g, bt, 0, stream>>>( \
-                top_k, n_x_slots, tbl_u->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, \
-                d_expert_to_slot, tbl_u->d_slot_valid.p, tbl_g->d_experts.p, tbl_u->d_experts.p, \
-                tbl_g->uniform_lut_h2, tbl_u->uniform_lut_h2, is_packed, packed_swapped, out_tr, \
-                d_x, x_slot_s, x_tok_s, tbl_u->cols, \
-                gb.kind, gb.ptr, gb.row_stride_elems, gb.tok_stride_elems, \
-                b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems, \
-                glu_op, glu_alpha, glu_limit, d_y, y_slot_s, y_tok_s, skip_missing)
-        #define MG_CASE(NC_V, FB_V) \
-            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-                if (tbl_g->uniform_lut_bits == 9u) MG_LAUNCH(NC_V, FB_V, 9); \
-                else MG_LAUNCH(NC_V, FB_V, 10); \
-                return status(cudaGetLastError())
-        switch ((tbl_g->uniform_nc << 4) | tbl_g->uniform_fb) {
-            FTQ_RATE20_CASES(MG_CASE);
-            default: break;
-        }
-        #undef MG_CASE
-        #undef MG_LAUNCH
+        const bool matched = dispatch_rate<Rate20>(tbl_g->uniform_nc, tbl_g->uniform_fb, [&](auto rate) {
+            constexpr int NC = decltype(rate)::nc;
+            constexpr int FB = decltype(rate)::fb;
+            dispatch_lut_bits(tbl_g->uniform_lut_bits == 9u, [&](auto lb) {
+                constexpr int LB = decltype(lb)::value;
+                moe_gemv_h2_glu_kernel<NC, FB, true, LB, true, H2_WARPS, true><<<g, bt, 0, stream>>>(
+                    top_k, n_x_slots, tbl_u->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,
+                    d_expert_to_slot, tbl_u->d_slot_valid.p, tbl_g->d_experts.p, tbl_u->d_experts.p,
+                    tbl_g->uniform_lut_h2, tbl_u->uniform_lut_h2, is_packed, packed_swapped, out_tr,
+                    d_x, x_slot_s, x_tok_s, tbl_u->cols,
+                    gb.kind, gb.ptr, gb.row_stride_elems, gb.tok_stride_elems,
+                    b.kind, b.ptr, b.row_stride_elems, b.tok_stride_elems,
+                    glu_op, glu_alpha, glu_limit, d_y, y_slot_s, y_tok_s, skip_missing);
+            });
+        });
+        if (matched) return status(cudaGetLastError());
     }
     moe_gemv_h2_glu_kernel<0, -1, false, 0, false, H2_WARPS, false><<<g, bt, 0, stream>>>(
         top_k, n_x_slots, tbl_u->max_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s,

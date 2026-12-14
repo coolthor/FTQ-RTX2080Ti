@@ -591,20 +591,19 @@ void pf_launch_w8_one(const PfW8Launch &a, const PfGluDev &glu, dim3 g, cudaStre
 template<int M_TILE, bool PackedGlu>
 void pf_launch_w8(const ::ftq_cuda_moe_table *tbl, const PfW8Launch &a, const PfGluDev &glu, dim3 g,
                   cudaStream_t stream) {
-#define PF_W8_CASE(NC_V, FB_V) \
-    case ((unsigned(NC_V) << 4) | unsigned(FB_V)): pf_launch_w8_one<NC_V, FB_V, M_TILE, PackedGlu>(a, glu, g, stream); break
     if (!tbl->uniform_fixed) {
         pf_launch_w8_one<0, -1, M_TILE, PackedGlu>(a, glu, g, stream);
         return;
     }
-    switch ((unsigned(tbl->uniform_nc) << 4) | unsigned(tbl->uniform_fb)) {
-        FTQ_RATE20_CASES(PF_W8_CASE);
-        default:
-            if (tbl->uniform_fb == 0u) pf_launch_w8_one<0, 0, M_TILE, PackedGlu>(a, glu, g, stream);
-            else pf_launch_w8_one<0, -1, M_TILE, PackedGlu>(a, glu, g, stream);
-            break;
+    const bool matched = dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        pf_launch_w8_one<NC, FB, M_TILE, PackedGlu>(a, glu, g, stream);
+    });
+    if (!matched) {
+        if (tbl->uniform_fb == 0u) pf_launch_w8_one<0, 0, M_TILE, PackedGlu>(a, glu, g, stream);
+        else pf_launch_w8_one<0, -1, M_TILE, PackedGlu>(a, glu, g, stream);
     }
-#undef PF_W8_CASE
 }
 
 inline bool pf_bias_kind_ok(uint32_t k) {

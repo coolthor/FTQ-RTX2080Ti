@@ -679,18 +679,14 @@ bool try_launch_gemm_w8a8_bn64_bm64(
     }
     const uint64_t gy = std::min<uint64_t>(65535u, (uint64_t(batch) + 63u) / 64u);
     const dim3 g((pr + 63u) / 64u, unsigned(gy));
-    #define BN64_BM64_W8_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-            gemm_w8a8_mma_bn64_bm64<NC_V, FB_V><<<g, 128u, 0, stream>>>( \
-                v, pr, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems, \
-                x_scale_post, x_scale_post_stride_elems, y, ld_y, ny); \
-            if (out_status) *out_status = status(cudaGetLastError()); \
-            return true
-    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
-        FTQ_RATE20_CASES(BN64_BM64_W8_CASE);
-        default: return false;
-    }
-    #undef BN64_BM64_W8_CASE
+    return dispatch_rate<Rate20>(v.fixed.nc, v.fixed.fine_bits, [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        gemm_w8a8_mma_bn64_bm64<NC, FB><<<g, 128u, 0, stream>>>(
+            v, pr, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems,
+            x_scale_post, x_scale_post_stride_elems, y, ld_y, ny);
+        if (out_status) *out_status = status(cudaGetLastError());
+    });
 }
 
 ftq_status launch_gemm_f32_simt_strided(

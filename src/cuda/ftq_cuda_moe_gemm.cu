@@ -1036,32 +1036,21 @@ void launch_moe_grouped_f16_m(
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
     const uint16_t *d_x16, unsigned x16_stride, const float *d_f16_sc,
     float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream) {
-    #define MOE_F16_LAUNCH(NC_V, FB_V) \
-        moe_grouped_f16_mma_kernel<NC_V, FB_V, M_TILE><<<g_tiles, gemv_threads, 0, stream>>>( \
-            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p, \
-            d_tiles, d_bucket_begin, d_bucket_count, d_pair_ids, top_k, n_x_slots, x_is_sorted, \
-            d_x16, x16_stride, tbl->cols, d_f16_sc, \
-            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows)
-    #define MOE_F16_CASE(NC_V, FB_V) case ((unsigned(NC_V) << 4) | unsigned(FB_V)): MOE_F16_LAUNCH(NC_V, FB_V); break
+    auto launch = [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        moe_grouped_f16_mma_kernel<NC, FB, M_TILE><<<g_tiles, gemv_threads, 0, stream>>>(
+            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p,
+            d_tiles, d_bucket_begin, d_bucket_count, d_pair_ids, top_k, n_x_slots, x_is_sorted,
+            d_x16, x16_stride, tbl->cols, d_f16_sc,
+            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows);
+    };
     if (!tbl->uniform_fixed) {
-        MOE_F16_LAUNCH(0, -1);
-    } else {
-        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
-            MOE_F16_CASE(24, 0); MOE_F16_CASE(28, 0);
-            MOE_F16_CASE(32, 0); MOE_F16_CASE(32, 1); MOE_F16_CASE(32, 2); MOE_F16_CASE(32, 3);
-            MOE_F16_CASE(32, 4); MOE_F16_CASE(32, 5); MOE_F16_CASE(32, 6);
-            MOE_F16_CASE(36, 0); MOE_F16_CASE(36, 2); MOE_F16_CASE(38, 1);
-            MOE_F16_CASE(40, 0); MOE_F16_CASE(40, 1); MOE_F16_CASE(40, 2);
-            MOE_F16_CASE(40, 3); MOE_F16_CASE(40, 4); MOE_F16_CASE(40, 5);
-            MOE_F16_CASE(42, 0); MOE_F16_CASE(44, 0);
-            default:
-                if (tbl->uniform_fb == 0u) MOE_F16_LAUNCH(0, 0);
-                else MOE_F16_LAUNCH(0, -1);
-                break;
-        }
+        launch(RateTag<0, -1>{});
+    } else if (!dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, launch)) {
+        if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{});
+        else launch(RateTag<0, -1>{});
     }
-    #undef MOE_F16_CASE
-    #undef MOE_F16_LAUNCH
 }
 
 void launch_moe_grouped_f16(

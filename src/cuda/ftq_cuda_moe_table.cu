@@ -463,23 +463,18 @@ static bool try_dispatch_moe_gemv_h2_fast(
     if (!tbl->uniform_lut_h2 || tr_dec == 0u || n_pairs == 0u || n_pairs > 65535u) return false;
     const dim3 g(tr_dec, n_pairs);
     constexpr unsigned block_threads = unsigned(H2_WARPS) * 32u;
-    #define MOE_FAST_LAUNCH(NC_V, FB_V, LB_V) \
-        moe_gemv_h2_fast_kernel<NC_V, FB_V, LB_V, H2_WARPS><<<g, block_threads, 0, stream>>>( \
-            top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
-            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
-            tbl->d_experts.p, tbl->uniform_lut_h2, \
-            d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing)
-    #define MOE_FAST_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-            if (tbl->uniform_lut_bits == 9u) MOE_FAST_LAUNCH(NC_V, FB_V, 9); \
-            else MOE_FAST_LAUNCH(NC_V, FB_V, 10); \
-            return true
-    switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
-        FTQ_RATE20_CASES(MOE_FAST_CASE);
-        default: return false;
-    }
-    #undef MOE_FAST_CASE
-    #undef MOE_FAST_LAUNCH
+    return dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        dispatch_lut_bits(tbl->uniform_lut_bits == 9u, [&](auto lb) {
+            constexpr int LB = decltype(lb)::value;
+            moe_gemv_h2_fast_kernel<NC, FB, LB, H2_WARPS><<<g, block_threads, 0, stream>>>(
+                top_k, n_x_slots, tbl->max_slots, n_logical_experts,
+                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+                tbl->d_experts.p, tbl->uniform_lut_h2,
+                d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s, tbl->rows, skip_missing);
+        });
+    });
 }
 
 template<int H2_WARPS>
@@ -492,35 +487,24 @@ static void dispatch_moe_gemv_h2_warps(
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
     bool skip_missing, unsigned rows_per_cta, bool full_aligned, cudaStream_t stream) {
     constexpr unsigned block_threads = unsigned(H2_WARPS) * 32u;
-    #define MOE_GEMV_H2_LAUNCH(NC_V, FB_V, FT_V) \
-        moe_gemv_h2_kernel<NC_V, FB_V, FT_V, H2_WARPS><<<g, block_threads, 0, stream>>>( \
-            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
-            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
-            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p, \
-            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max, \
-            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max, \
-            tbl->rows, tbl->cols, skip_missing, rows_per_cta)
-    #define MOE_GEMV_H2_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): MOE_GEMV_H2_LAUNCH(NC_V, FB_V, true); break
+    auto launch = [&](auto rate, auto ft) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        constexpr bool FT = decltype(ft)::value;
+        moe_gemv_h2_kernel<NC, FB, FT, H2_WARPS><<<g, block_threads, 0, stream>>>(
+            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p,
+            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max,
+            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max,
+            tbl->rows, tbl->cols, skip_missing, rows_per_cta);
+    };
     if (!full_aligned) {
-        MOE_GEMV_H2_LAUNCH(0, -1, false);
-    } else {
-        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
-            MOE_GEMV_H2_CASE(24, 0); MOE_GEMV_H2_CASE(28, 0);
-            MOE_GEMV_H2_CASE(32, 0); MOE_GEMV_H2_CASE(32, 1); MOE_GEMV_H2_CASE(32, 2); MOE_GEMV_H2_CASE(32, 3);
-            MOE_GEMV_H2_CASE(32, 4); MOE_GEMV_H2_CASE(32, 5); MOE_GEMV_H2_CASE(32, 6);
-            MOE_GEMV_H2_CASE(36, 0); MOE_GEMV_H2_CASE(36, 2); MOE_GEMV_H2_CASE(38, 1);
-            MOE_GEMV_H2_CASE(40, 0); MOE_GEMV_H2_CASE(40, 1); MOE_GEMV_H2_CASE(40, 2);
-            MOE_GEMV_H2_CASE(40, 3); MOE_GEMV_H2_CASE(40, 4); MOE_GEMV_H2_CASE(40, 5);
-            MOE_GEMV_H2_CASE(42, 0); MOE_GEMV_H2_CASE(44, 0);
-            default:
-                if (tbl->uniform_fb == 0u) MOE_GEMV_H2_LAUNCH(0, 0, true);
-                else MOE_GEMV_H2_LAUNCH(0, -1, true);
-                break;
-        }
+        launch(RateTag<0, -1>{}, std::false_type{});
+    } else if (!dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) { launch(rate, std::true_type{}); })) {
+        if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{}, std::true_type{});
+        else launch(RateTag<0, -1>{}, std::true_type{});
     }
-    #undef MOE_GEMV_H2_CASE
-    #undef MOE_GEMV_H2_LAUNCH
 }
 
 __global__ void moe_fwht_pre_pairs_f32_kernel(
@@ -672,35 +656,24 @@ void launch_moe_gemv_f32(
     const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
     const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
                               rot_in_uniform && (tbl->has_rot_in || tbl->cols == tbl->pc_max);
-    #define MOE_GEMV_LAUNCH(NC_V, FB_V, FT_V) \
-        moe_gemv_f32_kernel<NC_V, FB_V, FT_V><<<g, gemv_threads, 0, stream>>>( \
-            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts, \
-            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p, \
-            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p, \
-            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max, \
-            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max, \
-            tbl->rows, tbl->cols, skip_missing)
-    #define MOE_GEMV_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): MOE_GEMV_LAUNCH(NC_V, FB_V, true); break
+    auto launch = [&](auto rate, auto ft) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        constexpr bool FT = decltype(ft)::value;
+        moe_gemv_f32_kernel<NC, FB, FT><<<g, gemv_threads, 0, stream>>>(
+            n_pairs, top_k, n_x_slots, tbl->max_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+            tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p,
+            d_x, x_slot_s, x_tok_s, d_x_rot, tbl->pc_max,
+            d_y, y_slot_s, y_tok_s, d_y_rot, tbl->pr_max,
+            tbl->rows, tbl->cols, skip_missing);
+    };
     if (!full_aligned) {
-        MOE_GEMV_LAUNCH(0, -1, false);
-    } else {
-        switch ((tbl->uniform_nc << 4) | tbl->uniform_fb) {
-            MOE_GEMV_CASE(24, 0); MOE_GEMV_CASE(28, 0);
-            MOE_GEMV_CASE(32, 0); MOE_GEMV_CASE(32, 1); MOE_GEMV_CASE(32, 2); MOE_GEMV_CASE(32, 3);
-            MOE_GEMV_CASE(32, 4); MOE_GEMV_CASE(32, 5); MOE_GEMV_CASE(32, 6);
-            MOE_GEMV_CASE(36, 0); MOE_GEMV_CASE(36, 2); MOE_GEMV_CASE(38, 1);
-            MOE_GEMV_CASE(40, 0); MOE_GEMV_CASE(40, 1); MOE_GEMV_CASE(40, 2);
-            MOE_GEMV_CASE(40, 3); MOE_GEMV_CASE(40, 4); MOE_GEMV_CASE(40, 5);
-            MOE_GEMV_CASE(42, 0); MOE_GEMV_CASE(44, 0);
-            default:
-                if (tbl->uniform_fb == 0u) MOE_GEMV_LAUNCH(0, 0, true);
-                else MOE_GEMV_LAUNCH(0, -1, true);
-                break;
-        }
+        launch(RateTag<0, -1>{}, std::false_type{});
+    } else if (!dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [&](auto rate) { launch(rate, std::true_type{}); })) {
+        if (tbl->uniform_fb == 0u) launch(RateTag<0, 0>{}, std::true_type{});
+        else launch(RateTag<0, -1>{}, std::true_type{});
     }
-    #undef MOE_GEMV_CASE
-    #undef MOE_GEMV_LAUNCH
 }
 
 void launch_moe_gemv_h2(

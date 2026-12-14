@@ -18,6 +18,7 @@
 #include <new>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 
@@ -1837,11 +1838,52 @@ static __device__ __forceinline__ int32_t resolve_moe_slot(
     return s;
 }
 
-#define FTQ_RATE14_CASES(M) \
-    M(32, 0); M(32, 1); M(32, 2); M(32, 3); M(32, 4); M(32, 5); M(32, 6); \
-    M(40, 0); M(40, 1); M(40, 2); M(40, 3); M(40, 4); M(40, 5); M(44, 0)
-#define FTQ_RATE6_EXTRA_CASES(M) M(24, 0); M(28, 0); M(36, 0); M(36, 2); M(38, 1); M(42, 0)
-#define FTQ_RATE20_CASES(M) FTQ_RATE14_CASES(M); FTQ_RATE6_EXTRA_CASES(M)
+template<int NC, int FB>
+struct RateTag {
+    static constexpr int nc = NC;
+    static constexpr int fb = FB;
+};
+
+template<class... Tags>
+struct RateList {};
+
+template<class A, class B>
+struct RateListConcat;
+
+template<class... As, class... Bs>
+struct RateListConcat<RateList<As...>, RateList<Bs...>> {
+    using type = RateList<As..., Bs...>;
+};
+
+using Rate14 = RateList<
+    RateTag<32, 0>, RateTag<32, 1>, RateTag<32, 2>, RateTag<32, 3>, RateTag<32, 4>, RateTag<32, 5>, RateTag<32, 6>,
+    RateTag<40, 0>, RateTag<40, 1>, RateTag<40, 2>, RateTag<40, 3>, RateTag<40, 4>, RateTag<40, 5>, RateTag<44, 0>>;
+
+using Rate6Extra = RateList<
+    RateTag<24, 0>, RateTag<28, 0>, RateTag<36, 0>, RateTag<36, 2>, RateTag<38, 1>, RateTag<42, 0>>;
+
+using Rate20 = typename RateListConcat<Rate14, Rate6Extra>::type;
+
+template<class... Tags, class F>
+inline bool dispatch_rate_impl(RateList<Tags...>, unsigned nc, unsigned fb, F &&fn) {
+    return ((nc == static_cast<unsigned>(Tags::nc) && fb == static_cast<unsigned>(Tags::fb)
+                 ? (std::forward<F>(fn)(Tags{}), true)
+                 : false) || ...);
+}
+
+template<class List, class F>
+inline bool dispatch_rate(unsigned nc, unsigned fb, F &&fn) {
+    return dispatch_rate_impl(List{}, nc, fb, std::forward<F>(fn));
+}
+
+template<class F>
+inline void dispatch_lut_bits(bool is_512, F &&fn) {
+    if (is_512) {
+        std::forward<F>(fn)(std::integral_constant<int, 9>{});
+    } else {
+        std::forward<F>(fn)(std::integral_constant<int, 10>{});
+    }
+}
 
 } // namespace ftq_cuda_internal
 

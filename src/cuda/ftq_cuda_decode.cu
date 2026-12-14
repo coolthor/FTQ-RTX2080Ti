@@ -866,18 +866,16 @@ ftq_status launch_gemm_f16_bm(Weights v, unsigned pr, uint32_t batch,
             v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     } else {
         if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
-        #define GEMM_CASE(NC_V, FB_V) \
-            case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-                gemm_f16_fused<NC_V, FB_V, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue); \
-                break
-        switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
-            FTQ_RATE14_CASES(GEMM_CASE);
-            default:
-                if (v.fixed.fine_bits == 0u) gemm_f16_fused<0, 0, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
-                else gemm_f16_fused<0, -1, true, BM><<<g, gemv_threads, 0, stream>>>(v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
-                break;
+        auto launch = [&](auto rate) {
+            constexpr int NC = decltype(rate)::nc;
+            constexpr int FB = decltype(rate)::fb;
+            gemm_f16_fused<NC, FB, true, BM><<<g, gemv_threads, 0, stream>>>(
+                v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
+        };
+        if (!dispatch_rate<Rate14>(v.fixed.nc, v.fixed.fine_bits, launch)) {
+            if (v.fixed.fine_bits == 0u) launch(RateTag<0, 0>{});
+            else launch(RateTag<0, -1>{});
         }
-        #undef GEMM_CASE
     }
     return status(cudaGetLastError());
 }
@@ -983,22 +981,19 @@ template<bool SplitK, class X, class Y>
 ftq_status dispatch_gemv_rate(Weights v, dim3 g, const X *x, unsigned nx,
                               Y *y, unsigned ny, cudaStream_t stream) {
     if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
-    #define GEMV_LAUNCH(NC_V, FB_V, LB_V) \
-        gemv<NC_V, FB_V, LB_V, true, SplitK><<<g, gemv_threads, 0, stream>>>(v, x, nx, y, ny)
-    #define GEMV_CASE(NC_V, FB_V) \
-        case ((unsigned(NC_V) << 4) | unsigned(FB_V)): \
-            if (v.lut_mask == 511u) GEMV_LAUNCH(NC_V, FB_V, 9); \
-            else GEMV_LAUNCH(NC_V, FB_V, 10); \
-            break
-    switch ((v.fixed.nc << 4) | v.fixed.fine_bits) {
-        FTQ_RATE20_CASES(GEMV_CASE);
-        default:
-            if (v.fixed.fine_bits == 0u) GEMV_LAUNCH(0, 0, 0);
-            else GEMV_LAUNCH(0, -1, 0);
-            break;
+    auto launch = [&](auto rate, auto lb) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        constexpr int LB = decltype(lb)::value;
+        gemv<NC, FB, LB, true, SplitK><<<g, gemv_threads, 0, stream>>>(v, x, nx, y, ny);
+    };
+    const bool matched = dispatch_rate<Rate20>(v.fixed.nc, v.fixed.fine_bits, [&](auto rate) {
+        dispatch_lut_bits(v.lut_mask == 511u, [&](auto lb) { launch(rate, lb); });
+    });
+    if (!matched) {
+        if (v.fixed.fine_bits == 0u) launch(RateTag<0, 0>{}, std::integral_constant<int, 0>{});
+        else launch(RateTag<0, -1>{}, std::integral_constant<int, 0>{});
     }
-    #undef GEMV_CASE
-    #undef GEMV_LAUNCH
     return status(cudaGetLastError());
 }
 
@@ -1089,6 +1084,22 @@ ftq_status launch_gemm_f16_bm2_strided(
     return FTQ_E_INVALID_ARG;
 }
 
+// Unified (NC, FB) template dispatch helper covering all nc=32 and nc=40 fine_bits variants (Rate14), with a generic fallback for others/var-rate.
+template<class Launch>
+static ftq_status dispatch_decode_rate(const ftq_cuda_tensor *w, Launch &&launch) {
+    if (w->rates.p) {
+        launch(RateTag<0, -1>{});
+        return FTQ_OK;
+    }
+    if (w->fixed.nc == 32u && w->fixed.fine_bits > 6u) {
+        return FTQ_E_UNSUPPORTED;
+    }
+    if (!dispatch_rate<Rate14>(w->fixed.nc, w->fixed.fine_bits, launch)) {
+        launch(RateTag<0, -1>{});
+    }
+    return FTQ_OK;
+}
+
 } // namespace ftq_cuda_internal
 
 extern "C" {
@@ -1119,39 +1130,6 @@ ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     return m.release();
 }
 
-// Unified (NC, FB) template dispatch macro covering all nc=32 and nc=40 fine_bits variants, with a generic fallback for others/var-rate.
-#define FTQ_DISPATCH_DECODE_KERNEL(KERNEL, GRID, BLOCK, STREAM, W_TENSOR, ...)                                 \
-    do {                                                                                                       \
-        if ((W_TENSOR)->rates.p) {                                                                             \
-            KERNEL<0, -1><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__);                                      \
-        } else if ((W_TENSOR)->fixed.nc == 32u) {                                                              \
-            switch ((W_TENSOR)->fixed.fine_bits) {                                                             \
-                case 0u: KERNEL<32, 0><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 1u: KERNEL<32, 1><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 2u: KERNEL<32, 2><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 3u: KERNEL<32, 3><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 4u: KERNEL<32, 4><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 5u: KERNEL<32, 5><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 6u: KERNEL<32, 6><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                default: return FTQ_E_UNSUPPORTED;                                                               \
-            }                                                                                                  \
-        } else if ((W_TENSOR)->fixed.nc == 40u) {                                                              \
-            switch ((W_TENSOR)->fixed.fine_bits) {                                                             \
-                case 0u: KERNEL<40, 0><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 1u: KERNEL<40, 1><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 2u: KERNEL<40, 2><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 3u: KERNEL<40, 3><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 4u: KERNEL<40, 4><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                case 5u: KERNEL<40, 5><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-                default: KERNEL<0, -1><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__); break;                  \
-            }                                                                                                  \
-        } else if ((W_TENSOR)->fixed.nc == 44u && (W_TENSOR)->fixed.fine_bits == 0u) {                         \
-            KERNEL<44, 0><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__);                                      \
-        } else {                                                                                               \
-            KERNEL<0, -1><<<(GRID), (BLOCK), 0, (STREAM)>>>(__VA_ARGS__);                                      \
-        }                                                                                                      \
-    } while (0)
-
 ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                       int8_t *d_q8, ptrdiff_t dst_row_stride_bytes,
                                       float *d_row_scales, uint32_t decode_flags, void *cuda_stream) {
@@ -1174,10 +1152,13 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
         const bool use_pad_cache = padded && w->i8_padded_scales.p;
         const float *cs = use_pad_cache ? w->i8_padded_scales.p : w->i8_logical_scales.p;
         const float *ci = use_pad_cache ? w->i8_padded_inv.p : w->i8_logical_inv.p;
-        FTQ_DISPATCH_DECODE_KERNEL(
-            decode_i8_cached_t, pgrid, threads, stream, w,
-            w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
-            d_row_scales, cs, ci, fused);
+        FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
+            constexpr int NC = decltype(rate)::nc;
+            constexpr int FB = decltype(rate)::fb;
+            decode_i8_cached_t<NC, FB><<<pgrid, threads, 0, stream>>>(
+                w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+                d_row_scales, cs, ci, fused);
+        }));
         return status(cudaGetLastError());
     }
 
@@ -1185,23 +1166,32 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
         (w->i8_grid_mode == i8_grid_mixed) ? w->tile_row_i8_grid_eligible.p : nullptr;
     if (w->i8_grid_mode == i8_grid_all_eligible || w->i8_grid_mode == i8_grid_mixed) {
         if (w->may_have_i8_grid_overflow) {
-            FTQ_DISPATCH_DECODE_KERNEL(
-                decode_i8_grid_row_owned_t, grid(total_tr), row_owned_threads, stream, w,
-                w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
-                d_row_scales, fused, tile_row_i8_grid_eligible);
+            FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
+                constexpr int NC = decltype(rate)::nc;
+                constexpr int FB = decltype(rate)::fb;
+                decode_i8_grid_row_owned_t<NC, FB><<<grid(total_tr), row_owned_threads, 0, stream>>>(
+                    w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+                    d_row_scales, fused, tile_row_i8_grid_eligible);
+            }));
         } else {
-            FTQ_DISPATCH_DECODE_KERNEL(
-                decode_i8_grid_codes_t, pgrid, threads, stream, w,
-                w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
-                d_row_scales, fused, tile_row_i8_grid_eligible);
+            FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
+                constexpr int NC = decltype(rate)::nc;
+                constexpr int FB = decltype(rate)::fb;
+                decode_i8_grid_codes_t<NC, FB><<<pgrid, threads, 0, stream>>>(
+                    w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+                    d_row_scales, fused, tile_row_i8_grid_eligible);
+            }));
         }
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         if (w->i8_grid_mode == i8_grid_all_eligible) return FTQ_OK;
     }
-    FTQ_DISPATCH_DECODE_KERNEL(
-        decode_i8_absmax_row_owned_t, grid(total_tr), row_owned_threads, stream, w,
-        w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
-        d_row_scales, fused, tile_row_i8_grid_eligible);
+    FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        constexpr int FB = decltype(rate)::fb;
+        decode_i8_absmax_row_owned_t<NC, FB><<<grid(total_tr), row_owned_threads, 0, stream>>>(
+            w->view(), total_tr, tpr_valid, rows, cols, d_q8, dst_row_stride_bytes,
+            d_row_scales, fused, tile_row_i8_grid_eligible);
+    }));
     return status(cudaGetLastError());
 }
 
@@ -1227,9 +1217,12 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     if (keep_rot || (!w->signs_in_ptr && !w->signs_out_ptr)) {
         const unsigned tpr_valid = (cols + 15u) / 16u;
         const dim3 pgrid = grid2d_persistent(tpr_valid, total_tr, ctx->sm_count);
-        FTQ_DISPATCH_DECODE_KERNEL(
-            decode_f16_stored_t, pgrid, threads, stream, w,
-            w->view(), total_tr, tpr_valid, rows, cols, d_f16, stride_elems, fused);
+        FTQ_RETURN_IF_ERROR(dispatch_decode_rate(w, [&](auto rate) {
+            constexpr int NC = decltype(rate)::nc;
+            constexpr int FB = decltype(rate)::fb;
+            decode_f16_stored_t<NC, FB><<<pgrid, threads, 0, stream>>>(
+                w->view(), total_tr, tpr_valid, rows, cols, d_f16, stride_elems, fused);
+        }));
         return status(cudaGetLastError());
     }
     float *tmp = nullptr;
