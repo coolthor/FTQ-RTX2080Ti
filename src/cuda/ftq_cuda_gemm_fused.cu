@@ -32,7 +32,12 @@ static inline ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, b
     if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
         return FTQ_E_UNSUPPORTED;
     }
-    if (ep->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_E_UNSUPPORTED;
+    if (ep->glu_op == FTQ_GLU_SITU &&
+        !(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
+          std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+        return FTQ_E_INVALID_ARG;
+    }
     if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
     if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
     if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
@@ -142,6 +147,11 @@ static __device__ __forceinline__ float apply_glu_f32(
             g = fminf(g, lim);
             u = fmaxf(fminf(u, lim), -lim);
             return (g / (1.0f + expf(-g))) * u;
+        }
+        case FTQ_GLU_SITU: {
+            float act = (alpha * tanhf(g * (1.0f / alpha))) * (1.0f / (1.0f + expf(-g)));
+            float lin = (limit > 0.0f) ? (limit * tanhf(u * (1.0f / limit))) : u;
+            return act * lin;
         }
         default:
             return u;

@@ -516,6 +516,7 @@ typedef struct ftq_moe_gemm_desc {
 #define FTQ_GLU_GEGLU_ERF            3u
 #define FTQ_GLU_SWIGLU_OAI           4u
 #define FTQ_GLU_SWIGLU_CLAMP         5u
+#define FTQ_GLU_SITU                 6u
 
 #define FTQ_EPILOGUE_DEFAULT         0u
 #define FTQ_EPILOGUE_PACKED_GATE_UP  (1u << 0) /* w holds packed [gate; up] rows = 2 * out_rows; w_gate must be NULL */
@@ -528,7 +529,9 @@ typedef struct ftq_moe_gemm_desc {
 
 /* Post-GEMM epilogue descriptor (64 bytes, offsets 0/4/8/12/16/20/24/28/32/40/48/56).
  * Zero-initialize and set struct_size = sizeof(ftq_epilogue_desc) (or call ftq_epilogue_desc_init()).
- * bias_dtype == 0 or FTQ_ACT_DTYPE_FP32 selects float32 bias inputs; unknown flags/tail bytes -> FTQ_E_UNSUPPORTED. */
+ * bias_dtype == 0 or FTQ_ACT_DTYPE_FP32 selects float32 bias inputs; unknown flags/tail bytes -> FTQ_E_UNSUPPORTED.
+ * For FTQ_GLU_SITU: glu_alpha is beta (must be finite and > 0.0f); glu_limit is linear_beta (must be finite and >= 0.0f;
+ * 0.0f disables the linear-branch tanh). */
 typedef struct ftq_epilogue_desc {
     uint32_t struct_size;                  /* [64, 4096] -> else FTQ_E_ABI_MISMATCH; non-zero tail -> UNSUPPORTED */
     uint32_t glu_op;                       /* FTQ_GLU_* */
@@ -536,8 +539,8 @@ typedef struct ftq_epilogue_desc {
     uint32_t bias_kind;                    /* FTQ_BIAS_* for primary / up / residual add */
     uint32_t gate_bias_kind;               /* FTQ_BIAS_* for gate branch when glu_op != FTQ_GLU_NONE; else FTQ_BIAS_NONE */
     uint32_t bias_dtype;                   /* 0 or FTQ_ACT_DTYPE_FP32 */
-    float    glu_alpha;                    /* 0.0f -> default (1.702f for SWIGLU_OAI) */
-    float    glu_limit;                    /* 0.0f -> default (7.0f for SWIGLU_OAI and SWIGLU_CLAMP) */
+    float    glu_alpha;                    /* 0.0f -> default (1.702f for SWIGLU_OAI); required beta > 0 for SITU */
+    float    glu_limit;                    /* 0.0f -> default (7.0f for SWIGLU_OAI/SWIGLU_CLAMP); linear_beta >= 0 for SITU */
     uint64_t bias_row_stride_bytes;        /* 0 -> out_rows*4 (Dense FULL row stride; MoE FULL slot stride; MoE EXPERT expert stride) */
     uint64_t bias_token_stride_bytes;      /* 0 -> top_k * bias_row_stride_bytes (MoE FULL only; 0 required for Dense/BCAST/EXPERT) */
     uint64_t gate_bias_row_stride_bytes;   /* 0 -> out_rows*4 */

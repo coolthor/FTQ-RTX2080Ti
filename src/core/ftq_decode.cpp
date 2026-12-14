@@ -1199,6 +1199,11 @@ static inline float apply_glu_f32_cpu(uint32_t glu_op, float g, float u, float a
             u = std::fmax(std::fmin(u, lim), -lim);
             return (g / (1.0f + std::exp(-g))) * u;
         }
+        case FTQ_GLU_SITU: {
+            float act = (alpha * std::tanh(g * (1.0f / alpha))) * (1.0f / (1.0f + std::exp(-g)));
+            float lin = (limit > 0.0f) ? (limit * std::tanh(u * (1.0f / limit))) : u;
+            return act * lin;
+        }
         default:
             return u;
     }
@@ -1235,7 +1240,12 @@ FTQ_API ftq_status ftq_gemm_f32_ex(
     if ((epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
         return FTQ_E_UNSUPPORTED;
     }
-    if (epilogue->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (epilogue->glu_op > FTQ_GLU_SITU) return FTQ_E_UNSUPPORTED;
+    if (epilogue->glu_op == FTQ_GLU_SITU &&
+        !(std::isfinite(epilogue->glu_alpha) && epilogue->glu_alpha > 0.0f &&
+          std::isfinite(epilogue->glu_limit) && epilogue->glu_limit >= 0.0f)) {
+        return FTQ_E_INVALID_ARG;
+    }
     if (epilogue->bias_dtype != 0u && epilogue->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
     if (epilogue->bias_kind > FTQ_BIAS_EXPERT || epilogue->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
     if (epilogue->bias_kind == FTQ_BIAS_EXPERT || epilogue->gate_bias_kind == FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;

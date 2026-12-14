@@ -465,12 +465,24 @@ size_t layer_active_bytes(const LayerWeights &lw, const LayerSpec &spec, uint32_
     return std::max<size_t>(1, total);
 }
 
-ggml_tensor *weighted_topk_sum(ggml_context *ctx, ggml_tensor *dn, ggml_tensor *probs, uint32_t hidden, uint32_t top_k, uint32_t batch_m) {
+ggml_tensor *weighted_topk_sum(ggml_context *ctx, ggml_cgraph *gf, ggml_tensor *dn, ggml_tensor *probs,
+                                 uint32_t hidden, uint32_t top_k, uint32_t batch_m) {
     ggml_tensor *scaled = ggml_mul(ctx, dn, probs);
-    ggml_tensor *acc = ggml_cont(ctx, ggml_view_2d(ctx, scaled, hidden, batch_m, scaled->nb[2], 0));
+    ggml_build_forward_expand(gf, scaled);
+
+    std::vector<ggml_tensor *> views(top_k);
+    for (uint32_t k = 0; k < top_k; ++k) {
+        views[k] = ggml_view_2d(ctx, scaled, hidden, batch_m, scaled->nb[2], size_t(k) * scaled->nb[1]);
+        ggml_build_forward_expand(gf, views[k]);
+    }
+
+    ggml_tensor *acc = views[0];
     for (uint32_t k = 1; k < top_k; ++k) {
-        ggml_tensor *sl = ggml_cont(ctx, ggml_view_2d(ctx, scaled, hidden, batch_m, scaled->nb[2], size_t(k) * scaled->nb[1]));
-        acc = ggml_add(ctx, acc, sl);
+        acc = ggml_add(ctx, acc, views[k]);
+        ggml_build_forward_expand(gf, acc);
+    }
+    if (top_k == 1u) {
+        acc = ggml_cont(ctx, acc);
     }
     return acc;
 }
@@ -480,7 +492,8 @@ struct GraphBuildResult {
     std::vector<ggml_tensor *> extra_roots;
 };
 
-GraphBuildResult build_layer_copy(ggml_context *ctx_w, ggml_context *ctx_c, const LayerSpec &spec, const LayerWeights &lw,
+GraphBuildResult build_layer_copy(ggml_context *ctx_w, ggml_context *ctx_c, ggml_cgraph *gf,
+                                  const LayerSpec &spec, const LayerWeights &lw,
                                   uint32_t batch_m, bool router_is_f32, std::vector<std::pair<ggml_tensor *, WeightHandle>> &w_uploads,
                                   ggml_tensor *&tx_out, ggml_tensor *&tids_out, ggml_tensor *&tprobs_out, ggml_tensor *&trouter_out) {
     tx_out = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, spec.hidden, batch_m);
@@ -548,7 +561,7 @@ GraphBuildResult build_layer_copy(ggml_context *ctx_w, ggml_context *ctx_c, cons
     ggml_tensor *gu = ggml_mul_mat_id(ctx_c, wt[idx], h2_3d, tids_out);
     ggml_tensor *act = ggml_swiglu(ctx_c, gu);
     ggml_tensor *dn = ggml_mul_mat_id(ctx_c, wt[idx + 1], act, tids_out);
-    ggml_tensor *moe_out = weighted_topk_sum(ctx_c, dn, tprobs_out, spec.hidden, spec.top_k, batch_m);
+    ggml_tensor *moe_out = weighted_topk_sum(ctx_c, gf, dn, tprobs_out, spec.hidden, spec.top_k, batch_m);
     ggml_tensor *out = ggml_add(ctx_c, h, moe_out);
 
     if (spec.shared_inter > 0) {
@@ -611,7 +624,7 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
 
     for (uint32_t i = 0; i < n_copies; ++i) {
         GraphBuildResult gr = build_layer_copy(
-            ctx_w, ctx_c, spec, lw, batch_m, router_is_f32, w_uploads,
+            ctx_w, ctx_c, gf, spec, lw, batch_m, router_is_f32, w_uploads,
             xs[i], idss[i], probss[i], routers[i]);
         outs[i] = gr.out;
         ggml_build_forward_expand(gf, gr.out);

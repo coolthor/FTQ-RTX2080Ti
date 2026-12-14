@@ -390,8 +390,17 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         ext.tail = 0u;
         ext.base.bias_kind = FTQ_BIAS_BCAST;
         MCHECK(call(up, nullptr, &ext.base, B, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_OK, "ex: zero tail accepted");
-        ep = ep_init(6u, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        ep = ep_init(7u, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
         MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown glu_op");
+        ep = ep_init(FTQ_GLU_SITU, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
+        ep.glu_alpha = 0.0f;
+        ep.glu_limit = 4.0f;
+        MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG,
+               "ex: SITU requires glu_alpha > 0");
+        ep.glu_alpha = 2.0f;
+        ep.glu_limit = -1.0f;
+        MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_INVALID_ARG,
+               "ex: SITU rejects negative glu_limit");
         ep = ep_init(FTQ_GLU_SWIGLU, 1u << 5, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
         MCHECK(call(up, gate, &ep, nullptr, 0u, nullptr, 0u, Y, 0u, 1u) == FTQ_E_UNSUPPORTED, "ex: unknown flags");
         ep = ep_init(FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_SWAPPED, FTQ_BIAS_NONE, FTQ_BIAS_NONE);
@@ -475,6 +484,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         {"dual geglu_erf", FTQ_GLU_GEGLU_ERF, 0u, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 3, 4, 0.f, 0.f, 0},
         {"dual swiglu_oai", FTQ_GLU_SWIGLU_OAI, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_BCAST, 0, 1, 1.5f, 0.75f, 0},
         {"dual swiglu_clamp", FTQ_GLU_SWIGLU_CLAMP, 0u, FTQ_BIAS_NONE, FTQ_BIAS_BCAST, 0, 1, 0.f, 0.5f, 0},
+        {"packed situ lb>0", FTQ_GLU_SITU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 2, -1, 2.0f, 4.0f, 0},
+        {"dual situ lb=0", FTQ_GLU_SITU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_NONE, 0, 1, 2.0f, 0.0f, 0},
         {"packed swiglu", FTQ_GLU_SWIGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_BCAST, FTQ_BIAS_FULL, 2, -1, 0.f, 0.f, 0},
         {"packed swapped geglu_erf", FTQ_GLU_GEGLU_ERF, FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED,
          FTQ_BIAS_FULL, FTQ_BIAS_NONE, 2, -1, 0.f, 0.f, 0},
@@ -832,6 +843,7 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             uint32_t glu, ep_flags, bk, gbk;
             int kind;   /* 0 single, 1 dual, 2 packed, 3 rotated dual, 4 rotated single, 5/6/7 uniform single/dual/packed */
             int alias;  /* 1 = bias == y in-place residual */
+            float alpha = 0.0f, limit = 0.0f;
         };
         const MoeCase mcases[] = {
             {"moe single+expert", FTQ_GLU_NONE, 0u, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE, 0, 0},
@@ -846,6 +858,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             {"moe uniform single+full", FTQ_GLU_NONE, 0u, FTQ_BIAS_FULL, FTQ_BIAS_NONE, 5, 0},
             {"moe uniform dual swiglu", FTQ_GLU_SWIGLU, 0u, FTQ_BIAS_BCAST, FTQ_BIAS_EXPERT, 6, 0},
             {"moe uniform packed geglu", FTQ_GLU_GEGLU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_EXPERT, FTQ_BIAS_NONE, 7, 0},
+            {"moe packed situ lb>0", FTQ_GLU_SITU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 2, 0, 2.0f, 4.0f},
+            {"moe packed situ lb=0", FTQ_GLU_SITU, FTQ_EPILOGUE_PACKED_GATE_UP, FTQ_BIAS_NONE, FTQ_BIAS_NONE, 7, 0, 2.0f, 0.0f},
         };
         auto tbl_a = [&](int kind) -> const ftq_metal_moe_table * {
             const ftq_metal_moe_table *m[8] = {t_up, t_up, t_pk, t_upr, t_upr, t_uni, t_uni, t_unipk};
@@ -936,6 +950,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         };
         auto make_ep = [&](const MoeCase &cs, const MoeIo &io) {
             ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk, cs.gbk);
+            ep.glu_alpha = cs.alpha;
+            ep.glu_limit = cs.limit;
             if (cs.bk == FTQ_BIAS_FULL || cs.bk == FTQ_BIAS_EXPERT) ep.bias_row_stride_bytes = (uint64_t)io.ld_bs * 4u;
             if (cs.bk == FTQ_BIAS_FULL) ep.bias_token_stride_bytes = (uint64_t)io.ld_bt * 4u;
             if (cs.gbk == FTQ_BIAS_FULL || cs.gbk == FTQ_BIAS_EXPERT) ep.gate_bias_row_stride_bytes = (uint64_t)io.ld_bs * 4u;
@@ -989,6 +1005,8 @@ int ep_run_section15(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     };
                     ftq_epilogue_desc ep = ep_init(cs.glu, cs.ep_flags, cs.bk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST,
                                                    cs.gbk == FTQ_BIAS_NONE ? 0u : FTQ_BIAS_BCAST);
+                    ep.glu_alpha = cs.alpha;
+                    ep.glu_limit = cs.limit;
                     auto av = A[slot].view();
                     ftq_tensor gv{};
                     if (G) gv = (*G)[((uint32_t)slot + GROT) % NS].view();

@@ -75,6 +75,11 @@ __device__ __forceinline__ float pf_apply_glu(uint32_t glu_op, float g, float u,
             u = fmaxf(fminf(u, lim), -lim);
             return (g / (1.0f + expf(-g))) * u;
         }
+        case FTQ_GLU_SITU: {
+            float act = (alpha * tanhf(g * (1.0f / alpha))) * (1.0f / (1.0f + expf(-g)));
+            float lin = (limit > 0.0f) ? (limit * tanhf(u * (1.0f / limit))) : u;
+            return act * lin;
+        }
         default:
             return u;
     }
@@ -634,7 +639,7 @@ bool moe_packed_glu_prefill_supported(
     if (!tbl || tbl->sm_major < 8) return false;
     const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
     if (k_pad32 < tbl->pc_max || k_pad32 > kMaxMoEW8A8KPad32) return false;
-    if (glu_op == FTQ_GLU_NONE || glu_op > FTQ_GLU_SWIGLU_CLAMP) return false;
+    if (glu_op == FTQ_GLU_NONE || glu_op > FTQ_GLU_SITU) return false;
     if (tbl->has_rot_out) return false; /* ROT_OUT couples gate/up halves through FWHT-128 blocks */
     if (tbl->rows < 32u || (tbl->rows % 32u) != 0u) return false;
     /* FP16 packed GLU hits 193 regs/1-CTA-per-SM vs the unfused moe_grouped_f16_mma_kernel, so keep packed GLU W8A8-only. */

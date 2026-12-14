@@ -258,6 +258,11 @@ inline float ep_glu(uint op, float g, float u, float alpha, float limit) {
             g = fmin(g, limit);
             u = fmax(fmin(u, limit), -limit);
             return (g / (1.0f + exp(-g))) * u;
+        case 6u: {
+            float act = (alpha * tanh(g * (1.0f / alpha))) * (1.0f / (1.0f + exp(-g)));
+            float lin = (limit > 0.0f) ? (limit * tanh(u * (1.0f / limit))) : u;
+            return act * lin;
+        }
         default:
             return u;
     }
@@ -1759,10 +1764,12 @@ uint32_t lut_shift_for(uint32_t lut_entries) {
 }
 
 float resolved_alpha(const ftq_epilogue_desc *ep) {
+    if (ep->glu_op == FTQ_GLU_SITU) return ep->glu_alpha;
     return (ep->glu_alpha != 0.0f) ? ep->glu_alpha : 1.702f;
 }
 
 float resolved_limit(const ftq_epilogue_desc *ep) {
+    if (ep->glu_op == FTQ_GLU_SITU) return ep->glu_limit;
     return (ep->glu_limit != 0.0f) ? ep->glu_limit : 7.0f;
 }
 
@@ -1785,7 +1792,12 @@ ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
     if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
         return FTQ_E_UNSUPPORTED;
     }
-    if (ep->glu_op > FTQ_GLU_SWIGLU_CLAMP) return FTQ_E_UNSUPPORTED;
+    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_E_UNSUPPORTED;
+    if (ep->glu_op == FTQ_GLU_SITU &&
+        !(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
+          std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
+        return FTQ_E_INVALID_ARG;
+    }
     if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
     if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
     if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
