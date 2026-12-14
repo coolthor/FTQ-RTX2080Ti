@@ -25,7 +25,7 @@ static int run_cuda_basic_and_zero_copy() {
     ftq_encode_opts_init(&eo);
     eo.quality = FTQ_QUALITY_FAST;
     eo.fit_custom_lut = 1u;
-    auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST,
+    auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
                                &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
     auto tv = enc.view();
 
@@ -78,7 +78,7 @@ static int run_cuda_basic_and_zero_copy() {
         ftq_encode_opts_init(&vo);
         vo.quality = FTQ_QUALITY_FAST;
         vo.row_rates_q3 = tile_row_rates_q3;
-        auto enc_v = ftq::encode_f32(Wv.data(), 32u, 32u, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST,
+        auto enc_v = ftq::encode_f32(Wv.data(), 32u, 32u, 32u, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST,
                                      &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
         enc_v.row_meta[0].fine_delta = 0.0f; /* q3=16: exact INT8 grid */
         enc_v.row_meta[1].fine_delta = 0.1f; /* off-grid because fine_delta=0.1f (not rate_q3=32) */
@@ -282,7 +282,7 @@ static int run_cuda_basic_and_zero_copy() {
 
             ftq_format fmt{};
             ftq_format_init(&fmt, R, C, 28u); /* nc=40, fb=1 */
-            fmt.flags = FTQ_F_CUSTOM_LUT;
+            fmt.flags = FTQ_FLAG_CUSTOM_LUT;
             fmt.lut_kind = FTQ_LUT_INT8_1024;
             fmt.lut_id = FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = FTQ_LUT_VER_CUSTOM;
@@ -334,7 +334,7 @@ static int run_cuda_basic_and_zero_copy() {
             const uint32_t R = 16u, C = 128u, B = 4u;
             std::vector<float> W(R * C, 0.0f);
             for (uint32_t i = 0; i < R * C; ++i) W[i] = 1e-3f * nd_w(rng_w);
-            auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_F_ROT_IN_128, FTQ_QUALITY_FAST,
+            auto enc = ftq::encode_f32(W.data(), R, C, 32u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST,
                                        &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             const ftq_tensor tv = enc.view();
             ftq_cuda_tensor *ct = nullptr;
@@ -378,7 +378,7 @@ static int run_cuda_basic_and_zero_copy() {
             const uint32_t R = 16u, C = 32u, B = 4u;
             ftq_format fmt{};
             ftq_format_init(&fmt, R, C, 28u); /* nc=40, fb=1 */
-            fmt.flags = FTQ_F_CUSTOM_LUT;
+            fmt.flags = FTQ_FLAG_CUSTOM_LUT;
             fmt.lut_kind = FTQ_LUT_FP16_1024;
             fmt.lut_id = FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = FTQ_LUT_VER_CUSTOM;
@@ -440,7 +440,7 @@ int ftq_test_cuda_core(void) {
         for (size_t ri_idx = 0; ri_idx < sizeof(crates) / sizeof(crates[0]); ++ri_idx) {
             uint16_t q3 = crates[ri_idx];
             uint8_t lk = (uint8_t)(ri_idx & 3u); /* truly cycles all 4 LUT kinds */
-            uint32_t flg = (q3 == 20u) ? FTQ_F_ROT_IN_128 : (q3 == 24u ? FTQ_F_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_F_ROT_BOTH_128));
+            uint32_t flg = (q3 == 20u) ? FTQ_FLAG_ROT_IN_128 : (q3 == 24u ? FTQ_FLAG_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_FLAG_ROT_BOTH_128));
             uint32_t cR = (q3 == 8u) ? 50u : ((q3 == 16u || q3 == 32u) ? 17u : R);
             uint32_t cC = (q3 == 8u) ? 70u : ((q3 == 16u || q3 == 32u) ? 19u : C);
             auto enc = ftq::encode_f32(W.data(), cR, cC, q3, flg, FTQ_QUALITY_FAST, &pool, nullptr, lk);
@@ -493,7 +493,7 @@ int ftq_test_cuda_core(void) {
             uint16_t tile_row_rates_q3[2] = { 16u, 32u };
             ftq_encode_opts vo{}; ftq_encode_opts_init(&vo);
             vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = tile_row_rates_q3;
-            auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc.row_meta[0].fine_delta = 0.0f; /* q3=16 exact INT8 grid */
             enc.row_meta[1].fine_delta = 0.1f; /* off-grid due to fine_delta=0.1f -> row absmax fallback on tile-row 1 */
             auto tv = enc.view();

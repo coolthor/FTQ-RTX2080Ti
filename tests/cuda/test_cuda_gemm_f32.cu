@@ -84,12 +84,12 @@ int ftq_test_cuda_gemm_f32(void) {
             }
             auto enc_u = ftq::encode_f32(W.data(), R, C, 32u, 0u, FTQ_QUALITY_FAST,
                                          &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
-            auto enc_rb = ftq::encode_f32(W_rb.data(), 128u, 128u, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST,
+            auto enc_rb = ftq::encode_f32(W_rb.data(), 128u, 128u, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
                                           &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
             auto enc_fp16lut = ftq::encode_f32(W.data(), R, C, 44u, 0u, FTQ_QUALITY_FAST,
                                                &pool, &eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP32);
 
-            auto enc_rb_fp16 = ftq::encode_f32(W_rb.data(), 128u, 128u, 44u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST,
+            auto enc_rb_fp16 = ftq::encode_f32(W_rb.data(), 128u, 128u, 44u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
                                                &pool, &eo, FTQ_LUT_FP16_1024, FTQ_SCALE_FP32);
 
             /* Error contract checks */
@@ -101,16 +101,16 @@ int ftq_test_cuda_gemm_f32(void) {
                 uint16_t *dummy16 = nullptr;
                 CCHECK(cudaMalloc(&dummy, 256u * sizeof(float)) == cudaSuccess, "err malloc");
                 dummy16 = reinterpret_cast<uint16_t *>(dummy);
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 0, dummy, 0, FTQ_MOE_SKIP_MISSING, stream) == FTQ_E_UNSUPPORTED, "f32 dense skip_missing -> UNSUPPORTED");
-                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, 2u, dummy16, 0, dummy16, 0, FTQ_MOE_SKIP_MISSING, stream) == FTQ_E_UNSUPPORTED, "f16 dense skip_missing -> UNSUPPORTED");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 0, dummy, 0, (1u << 10), stream) == FTQ_E_UNSUPPORTED, "f32 unknown flag -> UNSUPPORTED");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 3, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_ALIGNMENT, "f32 unaligned stride -> BAD_ALIGNMENT");
-                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, 2u, dummy16, 1, dummy16, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_ALIGNMENT, "f16 unaligned stride -> BAD_ALIGNMENT");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, -4, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_INVALID_ARG, "f32 negative stride -> INVALID_ARG");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, ptrdiff_t((C - 1u) * sizeof(float)), dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_INVALID_ARG, "f32 short stride -> INVALID_ARG");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, UINT32_MAX, dummy, 0, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_SHAPE, "f32 max batch -> BAD_SHAPE");
-                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, UINT32_MAX - 14u, dummy, 0, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_SHAPE, "f32 wrap batch -> BAD_SHAPE");
-                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, UINT32_MAX - 14u, dummy16, 0, dummy16, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_SHAPE, "f16 wrap batch -> BAD_SHAPE");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 0, dummy, 0, FTQ_MOE_SKIP_MISSING, stream) == FTQ_ERROR_UNSUPPORTED, "f32 dense skip_missing -> UNSUPPORTED");
+                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, 2u, dummy16, 0, dummy16, 0, FTQ_MOE_SKIP_MISSING, stream) == FTQ_ERROR_UNSUPPORTED, "f16 dense skip_missing -> UNSUPPORTED");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 0, dummy, 0, (1u << 10), stream) == FTQ_ERROR_UNSUPPORTED, "f32 unknown flag -> UNSUPPORTED");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, 3, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_ALIGNMENT, "f32 unaligned stride -> BAD_ALIGNMENT");
+                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, 2u, dummy16, 1, dummy16, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_ALIGNMENT, "f16 unaligned stride -> BAD_ALIGNMENT");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, -4, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_INVALID_ARG, "f32 negative stride -> INVALID_ARG");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, 2u, dummy, ptrdiff_t((C - 1u) * sizeof(float)), dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_INVALID_ARG, "f32 short stride -> INVALID_ARG");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, UINT32_MAX, dummy, 0, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_SHAPE, "f32 max batch -> BAD_SHAPE");
+                CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_err, UINT32_MAX - 14u, dummy, 0, dummy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_SHAPE, "f32 wrap batch -> BAD_SHAPE");
+                CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_err, UINT32_MAX - 14u, dummy16, 0, dummy16, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_SHAPE, "f16 wrap batch -> BAD_SHAPE");
                 cudaFree(dummy);
                 ftq_cuda_tensor_destroy(ct_err);
             }
@@ -182,7 +182,7 @@ int ftq_test_cuda_gemm_f32(void) {
             {
                 std::vector<float> W_tiny(128u * 128u);
                 for (size_t i = 0; i < W_tiny.size(); ++i) W_tiny[i] = 1e-4f * W_rb[i];
-                auto enc_tiny = ftq::encode_f32(W_tiny.data(), 128u, 128u, 32u, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST,
+                auto enc_tiny = ftq::encode_f32(W_tiny.data(), 128u, 128u, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
                                                 &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
                 const ftq_tensor tv_t = enc_tiny.view();
                 std::vector<float> wd(128u * 128u);
@@ -225,7 +225,7 @@ int ftq_test_cuda_gemm_f32(void) {
         }
     }
 
-    /* 9b. Fused epilogue: ftq_gemm_f32_ex (CPU) & ftq_cuda_gemm_f32_device_ex parity + ABI checks */
+    /* 9b. Fused epilogue: ftq_gemm_f32_with_epilogue (CPU) & ftq_cuda_gemm_f32_device_with_epilogue parity + ABI checks */
     {
         ftq::ThreadPool pool(8);
         ftq_encode_opts eo{};
@@ -253,8 +253,8 @@ int ftq_test_cuda_gemm_f32(void) {
         auto w_large      = make_rand_w(R_large, C, 32u, 0u, 14);
         auto w_large_p    = make_rand_w(2u * R_large, C, 32u, 0u, 15);
         auto w_odd_p      = make_rand_w(2u * R_odd, C, 32u, 0u, 16);
-        auto w_rot        = make_rand_w(R_rot, R_rot, 32u, FTQ_F_ROT_BOTH_128, 17);
-        auto w_rot_p      = make_rand_w(2u * R_rot, R_rot, 32u, FTQ_F_ROT_BOTH_128, 18);
+        auto w_rot        = make_rand_w(R_rot, R_rot, 32u, FTQ_FLAG_ROT_BOTH_128, 17);
+        auto w_rot_p      = make_rand_w(2u * R_rot, R_rot, 32u, FTQ_FLAG_ROT_BOTH_128, 18);
 
         ftq_cuda_tensor *cw_small = nullptr, *cw_small_g = nullptr, *cw_small_p = nullptr;
         ftq_cuda_tensor *cw_large = nullptr, *cw_large_p = nullptr, *cw_odd_p = nullptr;
@@ -283,76 +283,76 @@ int ftq_test_cuda_gemm_f32(void) {
             CCHECK(ftq_cuda_tensor_create(ctx, &tw_odd, &cw_bad_shape) == FTQ_OK, "ex odd ct");
 
             /* epilogue == NULL requires w_gate == bias == gate_bias == NULL */
-            CCHECK(ftq_gemm_f32_ex(&tw, &tw, 1u, hx.data(), C * 4u, nullptr, nullptr, nullptr, hy.data(), R_small * 4u, nullptr) == FTQ_E_INVALID_ARG, "cpu null ep w_gate");
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, hb.data(), nullptr, nullptr, hy.data(), R_small * 4u, nullptr) == FTQ_E_INVALID_ARG, "cpu null ep bias");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, cw_small, 1u, dx, 0, nullptr, nullptr, nullptr, dy, 0, 0u, stream) == FTQ_E_INVALID_ARG, "gpu null ep w_gate");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, db, nullptr, nullptr, dy, 0, 0u, stream) == FTQ_E_INVALID_ARG, "gpu null ep bias");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, &tw, 1u, hx.data(), C * 4u, nullptr, nullptr, nullptr, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_INVALID_ARG, "cpu null ep w_gate");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, hb.data(), nullptr, nullptr, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_INVALID_ARG, "cpu null ep bias");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, cw_small, 1u, dx, 0, nullptr, nullptr, nullptr, dy, 0, 0u, stream) == FTQ_ERROR_INVALID_ARG, "gpu null ep w_gate");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, db, nullptr, nullptr, dy, 0, 0u, stream) == FTQ_ERROR_INVALID_ARG, "gpu null ep bias");
 
             /* struct_size ABI mismatch & dirty tail */
             struct { ftq_epilogue_desc d; uint32_t extra; } ext{};
             ftq_epilogue_desc_init(&ext.d);
             ext.d.struct_size = 63u;
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_E_ABI_MISMATCH, "cpu small struct_size");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_E_ABI_MISMATCH, "gpu small struct_size");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_ABI_MISMATCH, "cpu small struct_size");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_ERROR_ABI_MISMATCH, "gpu small struct_size");
             ext.d.struct_size = 4097u;
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_E_ABI_MISMATCH, "cpu big struct_size");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_E_ABI_MISMATCH, "gpu big struct_size");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_ABI_MISMATCH, "cpu big struct_size");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_ERROR_ABI_MISMATCH, "gpu big struct_size");
             ext.d.struct_size = sizeof(ext);
             ext.extra = 1u;
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_E_UNSUPPORTED, "cpu dirty tail");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_E_UNSUPPORTED, "gpu dirty tail");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &ext.d, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_UNSUPPORTED, "cpu dirty tail");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, nullptr, nullptr, &ext.d, dy, 0, 0u, stream) == FTQ_ERROR_UNSUPPORTED, "gpu dirty tail");
 
             /* Unknown flags, swapped without packed, bad glu_op, bad dtype, EXPERT on dense */
             ftq_epilogue_desc bad{};
             auto check_both = [&](ftq_status expect, const ftq_tensor *wg, const void *hb_p, const ftq_cuda_tensor *cwg, const void *db_p, ptrdiff_t y_str_cpu, ptrdiff_t y_str_gpu, const char *msg) -> int {
-                CCHECK(ftq_gemm_f32_ex(&tw, wg, 1u, hx.data(), C * 4u, hb_p, nullptr, &bad, hy.data(), y_str_cpu, nullptr) == expect, msg);
-                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, cwg, 1u, dx, 0, db_p, nullptr, &bad, dy, y_str_gpu, 0u, stream) == expect, msg);
+                CCHECK(ftq_gemm_f32_with_epilogue(&tw, wg, 1u, hx.data(), C * 4u, hb_p, nullptr, &bad, hy.data(), y_str_cpu, nullptr) == expect, msg);
+                CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, cwg, 1u, dx, 0, db_p, nullptr, &bad, dy, y_str_gpu, 0u, stream) == expect, msg);
                 return 0;
             };
             ftq_epilogue_desc_init(&bad); bad.flags = (1u << 5);
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "unknown flag")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "unknown flag")) return 1;
             ftq_epilogue_desc_init(&bad); bad.flags = FTQ_EPILOGUE_PACKED_SWAPPED;
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "swapped without packed")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "swapped without packed")) return 1;
             ftq_epilogue_desc_init(&bad); bad.glu_op = 99u;
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "bad glu_op")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "bad glu_op")) return 1;
             ftq_epilogue_desc_init(&bad); bad.bias_dtype = FTQ_ACT_DTYPE_FP16;
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "bad bias_dtype")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "bad bias_dtype")) return 1;
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_EXPERT;
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "expert bias on dense")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "expert bias on dense")) return 1;
             ftq_epilogue_desc_init(&bad); bad.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
-            if (check_both(FTQ_E_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "packed with glu_none")) return 1;
+            if (check_both(FTQ_ERROR_UNSUPPORTED, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "packed with glu_none")) return 1;
 
             /* Invalid args & bad shapes */
             ftq_epilogue_desc_init(&bad); bad.glu_op = FTQ_GLU_SWIGLU;
-            if (check_both(FTQ_E_INVALID_ARG, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "dual missing w_gate")) return 1;
-            if (check_both(FTQ_E_BAD_SHAPE, &tw_odd, nullptr, cw_bad_shape, nullptr, R_small * 4u, 0, "dual w_gate bad shape")) return 1;
+            if (check_both(FTQ_ERROR_INVALID_ARG, nullptr, nullptr, nullptr, nullptr, R_small * 4u, 0, "dual missing w_gate")) return 1;
+            if (check_both(FTQ_ERROR_BAD_SHAPE, &tw_odd, nullptr, cw_bad_shape, nullptr, R_small * 4u, 0, "dual w_gate bad shape")) return 1;
             bad.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
-            CCHECK(ftq_gemm_f32_ex(&tw_odd, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &bad, hy.data(), 8u * 4u, nullptr) == FTQ_E_BAD_SHAPE, "cpu packed odd rows");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_bad_shape, nullptr, 1u, dx, 0, nullptr, nullptr, &bad, dy, 0, 0u, stream) == FTQ_E_BAD_SHAPE, "gpu packed odd rows");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw_odd, nullptr, 1u, hx.data(), C * 4u, nullptr, nullptr, &bad, hy.data(), 8u * 4u, nullptr) == FTQ_ERROR_BAD_SHAPE, "cpu packed odd rows");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_bad_shape, nullptr, 1u, dx, 0, nullptr, nullptr, &bad, dy, 0, 0u, stream) == FTQ_ERROR_BAD_SHAPE, "gpu packed odd rows");
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_BCAST; bad.bias_row_stride_bytes = R_small * 4u;
-            if (check_both(FTQ_E_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "bcast non-zero stride")) return 1;
+            if (check_both(FTQ_ERROR_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "bcast non-zero stride")) return 1;
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_FULL; bad.bias_token_stride_bytes = R_small * 4u;
-            if (check_both(FTQ_E_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "dense non-zero token stride")) return 1;
+            if (check_both(FTQ_ERROR_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "dense non-zero token stride")) return 1;
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_FULL; bad.bias_row_stride_bytes = (R_small - 1u) * 4u;
-            if (check_both(FTQ_E_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "dense short bias row stride")) return 1;
+            if (check_both(FTQ_ERROR_INVALID_ARG, nullptr, hb.data(), nullptr, db, R_small * 4u, 0, "dense short bias row stride")) return 1;
 
             /* bias == y aliasing rules */
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_BCAST;
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, hy.data(), nullptr, &bad, hy.data(), R_small * 4u, nullptr) == FTQ_E_INVALID_ARG, "cpu bcast bias==y");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, dy, nullptr, &bad, dy, 0, 0u, stream) == FTQ_E_INVALID_ARG, "gpu bcast bias==y");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, hy.data(), nullptr, &bad, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_INVALID_ARG, "cpu bcast bias==y");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, dy, nullptr, &bad, dy, 0, 0u, stream) == FTQ_ERROR_INVALID_ARG, "gpu bcast bias==y");
             ftq_epilogue_desc_init(&bad); bad.bias_kind = FTQ_BIAS_FULL; bad.bias_row_stride_bytes = (R_small + 4u) * 4u;
-            CCHECK(ftq_gemm_f32_ex(&tw, nullptr, 1u, hx.data(), C * 4u, hy.data(), nullptr, &bad, hy.data(), R_small * 4u, nullptr) == FTQ_E_INVALID_ARG, "cpu bias==y stride mismatch");
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_small, nullptr, 1u, dx, 0, dy, nullptr, &bad, dy, 0, 0u, stream) == FTQ_E_INVALID_ARG, "gpu bias==y stride mismatch");
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, nullptr, 1u, hx.data(), C * 4u, hy.data(), nullptr, &bad, hy.data(), R_small * 4u, nullptr) == FTQ_ERROR_INVALID_ARG, "cpu bias==y stride mismatch");
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_small, nullptr, 1u, dx, 0, dy, nullptr, &bad, dy, 0, 0u, stream) == FTQ_ERROR_INVALID_ARG, "gpu bias==y stride mismatch");
 
             ftq_cuda_tensor_destroy(cw_bad_shape);
             cudaFree(db); cudaFree(dy); cudaFree(dx);
         }
 
-        auto run_ex_parity = [&](const ftq::OwnedTensor &w_ot, const ftq::OwnedTensor *wg_ot,
-                                 ftq_cuda_tensor *cw, ftq_cuda_tensor *cwg,
-                                 uint32_t M, uint32_t out_rows, const ftq_epilogue_desc &ep,
-                                 uint32_t gemm_flags, bool inplace_bias, bool alias_xy,
-                                 double tol, const char *tag) -> int {
+        auto run_epilogue_parity = [&](const ftq::OwnedTensor &w_ot, const ftq::OwnedTensor *wg_ot,
+                                       ftq_cuda_tensor *cw, ftq_cuda_tensor *cwg,
+                                       uint32_t M, uint32_t out_rows, const ftq_epilogue_desc &ep,
+                                       uint32_t gemm_flags, bool inplace_bias, bool alias_xy,
+                                       double tol, const char *tag) -> int {
             const ftq_tensor tw = w_ot.view();
             const ftq_tensor twg = wg_ot ? wg_ot->view() : ftq_tensor{};
             const uint32_t in_cols = tw.fmt.cols;
@@ -378,8 +378,8 @@ int ftq_test_cuda_gemm_f32(void) {
             const void *cpu_gb = (ep.gate_bias_kind == FTQ_BIAS_NONE) ? nullptr
                                : static_cast<const void *>(h_gbias.data());
             const float *cpu_x = alias_xy ? hy_cpu.data() : hx.data();
-            CCHECK(ftq_gemm_f32_ex(&tw, wg_ot ? &twg : nullptr, M, cpu_x, ptrdiff_t(x_stride),
-                                   cpu_b, cpu_gb, &ep, hy_cpu.data(), ptrdiff_t(y_stride), nullptr) == FTQ_OK, tag);
+            CCHECK(ftq_gemm_f32_with_epilogue(&tw, wg_ot ? &twg : nullptr, M, cpu_x, ptrdiff_t(x_stride),
+                                              cpu_b, cpu_gb, &ep, hy_cpu.data(), ptrdiff_t(y_stride), nullptr) == FTQ_OK, tag);
 
             float *dx = nullptr, *dy = nullptr, *db = nullptr, *dgb = nullptr;
             CCHECK(cudaMalloc(&dx, buf_elems * sizeof(float)) == cudaSuccess, tag);
@@ -403,7 +403,7 @@ int ftq_test_cuda_gemm_f32(void) {
             const void *gpu_gb = (ep.gate_bias_kind == FTQ_BIAS_NONE) ? nullptr
                                : static_cast<const void *>(dgb);
             const float *gpu_x = alias_xy ? dy : dx;
-            CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw, cwg, M, gpu_x, 0, gpu_b, gpu_gb, &ep, dy, 0, gemm_flags, stream) == FTQ_OK, tag);
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw, cwg, M, gpu_x, 0, gpu_b, gpu_gb, &ep, dy, 0, gemm_flags, stream) == FTQ_OK, tag);
             CCHECK(cudaMemcpyAsync(hy_gpu.data(), dy, size_t(M) * out_rows * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, tag);
             CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, tag);
 
@@ -429,17 +429,17 @@ int ftq_test_cuda_gemm_f32(void) {
             ftq_epilogue_desc ep{};
             ftq_epilogue_desc_init(&ep);
             ep.bias_kind = FTQ_BIAS_BCAST;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 small bcast") != 0) return 1;
-            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, 0u, false, false, 1e-4, "ex M=1 large bcast") != 0) return 1;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, 0u, false, false, 1e-4, "ex M=16 small bcast f32") != 0) return 1;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_FP16, false, true, 3e-3, "ex M=16 x==y bcast fp16") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 small bcast") != 0) return 1;
+            if (run_epilogue_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, 0u, false, false, 1e-4, "ex M=1 large bcast") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, 0u, false, false, 1e-4, "ex M=16 small bcast f32") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_FP16, false, true, 3e-3, "ex M=16 x==y bcast fp16") != 0) return 1;
 
             ep.bias_kind = FTQ_BIAS_FULL;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 small full") != 0) return 1;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, true, false, 1e-4, "ex M=1 small bias==y splitk") != 0) return 1;
-            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, 0u, true, false, 1e-4, "ex M=1 large bias==y") != 0) return 1;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_W8A8, true, false, 2.5e-2, "ex M=16 bias==y w8a8") != 0) return 1;
-            if (run_ex_parity(w_rot, nullptr, cw_rot, nullptr, 16u, R_rot, ep, FTQ_GEMM_ALLOW_FP16, true, false, 3e-3, "ex M=16 rot bias==y") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 small full") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, 0u, true, false, 1e-4, "ex M=1 small bias==y splitk") != 0) return 1;
+            if (run_epilogue_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, 0u, true, false, 1e-4, "ex M=1 large bias==y") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_W8A8, true, false, 2.5e-2, "ex M=16 bias==y w8a8") != 0) return 1;
+            if (run_epilogue_parity(w_rot, nullptr, cw_rot, nullptr, 16u, R_rot, ep, FTQ_GEMM_ALLOW_FP16, true, false, 3e-3, "ex M=16 rot bias==y") != 0) return 1;
         }
 
         /* GLU tests: all 5 GLU ops, packed normal/swapped, dual same/mixed rate, odd out_rows, M=1 & M=16, ROT_BOTH, x==y */
@@ -452,9 +452,9 @@ int ftq_test_cuda_gemm_f32(void) {
             ep.gate_bias_kind = FTQ_BIAS_FULL;
             if (glu == FTQ_GLU_SWIGLU_OAI) { ep.glu_alpha = 1.5f; ep.glu_limit = 5.0f; }
             if (glu == FTQ_GLU_SWIGLU_CLAMP) { ep.glu_limit = 4.0f; }
-            if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 packed glu") != 0) return 1;
-            if (run_ex_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, 0u, false, false, 1e-4, "ex M=1 large packed glu") != 0) return 1;
-            if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_FP16, false, false, 5e-3, "ex M=16 packed glu fp16") != 0) return 1;
+            if (run_epilogue_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 packed glu") != 0) return 1;
+            if (run_epilogue_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, 0u, false, false, 1e-4, "ex M=1 large packed glu") != 0) return 1;
+            if (run_epilogue_parity(w_small_p, nullptr, cw_small_p, nullptr, 16u, R_small, ep, FTQ_GEMM_ALLOW_FP16, false, false, 5e-3, "ex M=16 packed glu fp16") != 0) return 1;
         }
         {
             ftq_epilogue_desc ep{};
@@ -463,14 +463,14 @@ int ftq_test_cuda_gemm_f32(void) {
             ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
             ep.bias_kind = FTQ_BIAS_FULL;
             ep.gate_bias_kind = FTQ_BIAS_BCAST;
-            if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 packed swapped") != 0) return 1;
-            if (run_ex_parity(w_odd_p, nullptr, cw_odd_p, nullptr, 1u, R_odd, ep, 0u, false, true, 1e-4, "ex M=1 odd out_rows x==y") != 0) return 1;
-            if (run_ex_parity(w_rot_p, nullptr, cw_rot_p, nullptr, 16u, R_rot, ep, FTQ_GEMM_ALLOW_FP16, false, false, 5e-3, "ex M=16 rot packed swapped") != 0) return 1;
+            if (run_epilogue_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 packed swapped") != 0) return 1;
+            if (run_epilogue_parity(w_odd_p, nullptr, cw_odd_p, nullptr, 1u, R_odd, ep, 0u, false, true, 1e-4, "ex M=1 odd out_rows x==y") != 0) return 1;
+            if (run_epilogue_parity(w_rot_p, nullptr, cw_rot_p, nullptr, 16u, R_rot, ep, FTQ_GEMM_ALLOW_FP16, false, false, 5e-3, "ex M=16 rot packed swapped") != 0) return 1;
 
             /* Dual w_gate + w (mixed rates!) */
             ep.flags = FTQ_EPILOGUE_DEFAULT;
-            if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 dual mixed rate") != 0) return 1;
-            if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 16u, R_small, ep, FTQ_GEMM_ALLOW_W8A8, false, true, 3e-2, "ex M=16 dual mixed w8a8 x==y") != 0) return 1;
+            if (run_epilogue_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, 0u, false, false, 1e-4, "ex M=1 dual mixed rate") != 0) return 1;
+            if (run_epilogue_parity(w_small, &w_small_g, cw_small, cw_small_g, 16u, R_small, ep, FTQ_GEMM_ALLOW_W8A8, false, true, 3e-2, "ex M=16 dual mixed w8a8 x==y") != 0) return 1;
         }
 
         /* Fast batch=1 GEMV (dp4a INT8 under ALLOW_W8A8, half2 under ALLOW_FP16): plain, bias, in-place residual,
@@ -529,14 +529,14 @@ int ftq_test_cuda_gemm_f32(void) {
             ftq_epilogue_desc_init(&ep);
             const uint32_t W8 = FTQ_GEMM_ALLOW_W8A8, H2 = FTQ_GEMM_ALLOW_FP16;
             ep.bias_kind = FTQ_BIAS_BCAST;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 bcast f32-fallback") != 0) return 1;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 bcast fp16") != 0) return 1;
-            if (run_ex_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 r16 bcast f32-fallback") != 0) return 1;
-            if (run_ex_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 r16 bcast fp16") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 bcast f32-fallback") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 bcast fp16") != 0) return 1;
+            if (run_epilogue_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 r16 bcast f32-fallback") != 0) return 1;
+            if (run_epilogue_parity(w_r16, nullptr, cw_r16, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 r16 bcast fp16") != 0) return 1;
             ep.bias_kind = FTQ_BIAS_FULL;
-            if (run_ex_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, true, false, 1e-4, "fast M=1 bias==y f32-fallback") != 0) return 1;
-            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, H2, true, false, 3e-3, "fast M=1 large bias==y fp16") != 0) return 1;
-            if (run_ex_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, W8 | H2, false, false, 3e-3, "fast M=1 large full w8a8|fp16") != 0) return 1;
+            if (run_epilogue_parity(w_small, nullptr, cw_small, nullptr, 1u, R_small, ep, W8, true, false, 1e-4, "fast M=1 bias==y f32-fallback") != 0) return 1;
+            if (run_epilogue_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, H2, true, false, 3e-3, "fast M=1 large bias==y fp16") != 0) return 1;
+            if (run_epilogue_parity(w_large, nullptr, cw_large, nullptr, 1u, R_large, ep, W8 | H2, false, false, 3e-3, "fast M=1 large full w8a8|fp16") != 0) return 1;
 
             for (uint32_t glu : {FTQ_GLU_SWIGLU, FTQ_GLU_GEGLU, FTQ_GLU_SWIGLU_OAI}) {
                 ftq_epilogue_desc_init(&ep);
@@ -545,20 +545,20 @@ int ftq_test_cuda_gemm_f32(void) {
                 ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
                 ep.bias_kind = FTQ_BIAS_BCAST;
                 ep.gate_bias_kind = FTQ_BIAS_FULL;
-                if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 packed glu f32-fallback") != 0) return 1;
-                if (run_ex_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 large packed glu fp16") != 0) return 1;
-                if (run_ex_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 r22 packed glu fp16") != 0) return 1;
-                if (run_ex_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 r22 packed glu f32-fallback") != 0) return 1;
+                if (run_epilogue_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 packed glu f32-fallback") != 0) return 1;
+                if (run_epilogue_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, H2, false, false, 3e-3, "fast M=1 large packed glu fp16") != 0) return 1;
+                if (run_epilogue_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 r22 packed glu fp16") != 0) return 1;
+                if (run_epilogue_parity(w_r22_p, nullptr, cw_r22_p, nullptr, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 r22 packed glu f32-fallback") != 0) return 1;
                 ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
                 ep.bias_kind = FTQ_BIAS_FULL;
                 ep.gate_bias_kind = FTQ_BIAS_BCAST;
-                if (run_ex_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 packed swapped fp16") != 0) return 1;
-                if (run_ex_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 large packed swapped f32-fallback") != 0) return 1;
+                if (run_epilogue_parity(w_small_p, nullptr, cw_small_p, nullptr, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 packed swapped fp16") != 0) return 1;
+                if (run_epilogue_parity(w_large_p, nullptr, cw_large_p, nullptr, 1u, R_large, ep, W8, false, false, 1e-4, "fast M=1 large packed swapped f32-fallback") != 0) return 1;
                 ep.flags = FTQ_EPILOGUE_DEFAULT;
-                if (run_ex_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 dual f32-fallback") != 0) return 1;
-                if (run_ex_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 dual fp16") != 0) return 1;
+                if (run_epilogue_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, W8, false, false, 1e-4, "fast M=1 dual f32-fallback") != 0) return 1;
+                if (run_epilogue_parity(w_small, &w_small_g2, cw_small, cw_small_g2, 1u, R_small, ep, H2, false, false, 3e-3, "fast M=1 dual fp16") != 0) return 1;
                 /* Mixed-rate dual declines the fast kernel and falls back to the existing batch=1 GLU path */
-                if (run_ex_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, W8 | H2, false, false, 3e-3, "fast M=1 dual mixed fallback") != 0) return 1;
+                if (run_epilogue_parity(w_small, &w_small_g, cw_small, cw_small_g, 1u, R_small, ep, W8 | H2, false, false, 3e-3, "fast M=1 dual mixed fallback") != 0) return 1;
             }
 
             /* 8-stream concurrent Split-K stress test (verifies per-launch scratch isolation across streams) */
@@ -597,10 +597,10 @@ int ftq_test_cuda_gemm_f32(void) {
                         ref1_s[s][i] = hb_s[s][i];
                     }
                     CCHECK(ftq_gemv_f32(&tv_sk, hx_s[s].data(), ref0_s[s].data(), nullptr) == FTQ_OK, "sk ref0");
-                    CCHECK(ftq_gemm_f32_ex(&tv_sk, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
-                                           ref1_s[s].data(), nullptr, &ep_b, ref1_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref1");
-                    CCHECK(ftq_gemm_f32_ex(&tv_skp, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
-                                           hb_s[s].data(), hgb_s[s].data(), &ep_g, ref2_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref2");
+                    CCHECK(ftq_gemm_f32_with_epilogue(&tv_sk, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
+                                                      ref1_s[s].data(), nullptr, &ep_b, ref1_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref1");
+                    CCHECK(ftq_gemm_f32_with_epilogue(&tv_skp, nullptr, 1u, hx_s[s].data(), SK_C * sizeof(float),
+                                                      hb_s[s].data(), hgb_s[s].data(), &ep_g, ref2_s[s].data(), SK_R * sizeof(float), nullptr) == FTQ_OK, "sk ref2");
                     CCHECK(cudaMalloc(&d_x[s], SK_C * sizeof(float)) == cudaSuccess, "sk malloc x");
                     CCHECK(cudaMalloc(&d_y0[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc y0");
                     CCHECK(cudaMalloc(&d_y1[s], SK_R * sizeof(float)) == cudaSuccess, "sk malloc y1");
@@ -614,8 +614,8 @@ int ftq_test_cuda_gemm_f32(void) {
                 }
                 for (int s = 0; s < NS; ++s) {
                     CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[s], 0, d_y0[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 0");
-                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 1");
-                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 2");
+                    CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 1");
+                    CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk launch 2");
                 }
                 std::vector<float> out(SK_R);
                 for (int s = 0; s < NS; ++s) {
@@ -649,10 +649,10 @@ int ftq_test_cuda_gemm_f32(void) {
                     CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[s], 0, d_y0[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 0");
                 }
                 for (int s = 0; s < NS; ++s) {
-                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 1");
+                    CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_sk, nullptr, 1u, d_x[s], 0, d_y1[s], nullptr, &ep_b, d_y1[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 1");
                 }
                 for (int s = 0; s < NS; ++s) {
-                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 2");
+                    CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_skp, nullptr, 1u, d_x[s], 0, d_b[s], d_gb[s], &ep_g, d_y2[s], 0, H2, sts[s]) == FTQ_OK, "sk gcap 2");
                 }
                 for (int s = 0; s < NS; ++s) {
                     CCHECK(cudaStreamEndCapture(sts[s], &graphs[s]) == cudaSuccess, "sk graph end");
@@ -700,8 +700,8 @@ int ftq_test_cuda_gemm_f32(void) {
                                 CCHECK(cudaMemcpyAsync(d_y1[t], hb_s[t].data(), SK_R * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread) == cudaSuccess, "pt h2d y1");
                                 CCHECK(cudaMemsetAsync(d_y2[t], 0, SK_R * sizeof(float), cudaStreamPerThread) == cudaSuccess, "pt zero y2");
                                 CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[t], 0, d_y0[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 0");
-                                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[t], 0, d_y1[t], nullptr, &ep_b, d_y1[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 1");
-                                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[t], 0, d_b[t], d_gb[t], &ep_g, d_y2[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 2");
+                                CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_sk, nullptr, 1u, d_x[t], 0, d_y1[t], nullptr, &ep_b, d_y1[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 1");
+                                CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_skp, nullptr, 1u, d_x[t], 0, d_b[t], d_gb[t], &ep_g, d_y2[t], 0, H2, cudaStreamPerThread) == FTQ_OK, "pt gemm 2");
                                 CCHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess, "pt sync");
                                 return 0;
                             };
@@ -741,9 +741,9 @@ int ftq_test_cuda_gemm_f32(void) {
                         CCHECK(cudaStreamSynchronize(st_cap) == cudaSuccess, "dup presync");
                         CCHECK(cudaStreamBeginCapture(st_cap, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "dup begin");
                         CCHECK(ftq_cuda_gemm_f32_device(ctx, cw_sk, 1u, d_x[idx], 0, d_y0[idx], 0, H2, st_cap) == FTQ_OK, "dup cap 0");
-                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_y1_in, nullptr, &ep_b, d_y1_in, 0, H2, st_cap) == FTQ_OK, "dup cap 1 inplace");
-                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_b[idx], nullptr, &ep_b, d_y1_out, 0, H2, st_cap) == FTQ_OK, "dup cap 1 oop");
-                        CCHECK(ftq_cuda_gemm_f32_device_ex(ctx, cw_skp, nullptr, 1u, d_x[idx], 0, d_b[idx], d_gb[idx], &ep_g, d_y2[idx], 0, H2, st_cap) == FTQ_OK, "dup cap 2");
+                        CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_y1_in, nullptr, &ep_b, d_y1_in, 0, H2, st_cap) == FTQ_OK, "dup cap 1 inplace");
+                        CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_sk, nullptr, 1u, d_x[idx], 0, d_b[idx], nullptr, &ep_b, d_y1_out, 0, H2, st_cap) == FTQ_OK, "dup cap 1 oop");
+                        CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, cw_skp, nullptr, 1u, d_x[idx], 0, d_b[idx], d_gb[idx], &ep_g, d_y2[idx], 0, H2, st_cap) == FTQ_OK, "dup cap 2");
                         CCHECK(cudaStreamEndCapture(st_cap, out_g) == cudaSuccess, "dup end");
                         return 0;
                     };
@@ -945,7 +945,7 @@ int ftq_test_cuda_gemm_f32(void) {
                 cudaGraphExec_t ex_can = nullptr;
                 CCHECK(cudaStreamBeginCapture(stA, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "can cap begin");
                 CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xo, 0, d_yo, 0, H2, stA) == FTQ_OK, "can cap ovf");
-                CCHECK(ftq_cuda_gemm_f32_device_ex(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, stA) == FTQ_OK, "can cap bias");
+                CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, stA) == FTQ_OK, "can cap bias");
                 CCHECK(cudaStreamEndCapture(stA, &g_can) == cudaSuccess && g_can != nullptr, "can cap end");
                 CCHECK(cudaGraphInstantiate(&ex_can, g_can, nullptr, nullptr, 0) == cudaSuccess, "can cap inst");
                 CCHECK(cudaMemcpyAsync(d_yo, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, stA) == cudaSuccess, "can sentinel o");
@@ -966,7 +966,7 @@ int ftq_test_cuda_gemm_f32(void) {
                     CCHECK(cudaMemcpyAsync(d_yo, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, st_pool[i]) == cudaSuccess, "pool sentinel o");
                     CCHECK(cudaMemcpyAsync(d_yb, h_sentinel.data(), R16 * sizeof(float), cudaMemcpyHostToDevice, st_pool[i]) == cudaSuccess, "pool sentinel b");
                     CCHECK(ftq_cuda_gemm_f32_device(ctx_iso, cw_can, 1u, d_xo, 0, d_yo, 0, H2, st_pool[i]) == FTQ_OK, "pool ovf launch");
-                    CCHECK(ftq_cuda_gemm_f32_device_ex(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, st_pool[i]) == FTQ_OK, "pool bias launch");
+                    CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx_iso, cw_can, nullptr, 1u, d_xb, 0, d_bone, nullptr, &ep_can, d_yb, 0, H2, st_pool[i]) == FTQ_OK, "pool bias launch");
                     CCHECK(cudaStreamSynchronize(st_pool[i]) == cudaSuccess, "pool ovf sync");
                     CCHECK(cudaMemcpy(h_chk.data(), d_yo, R16 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "pool d2h o");
                     for (float v : h_chk) CCHECK(std::isfinite(v) && std::fabs(v) == 0.0f, "pool ovf mismatch");
@@ -999,6 +999,6 @@ int ftq_test_cuda_gemm_f32(void) {
 
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
-    std::printf("[PASS] 9a. Stage 2 dense ftq_cuda_gemm_f32_device & _ex verified\n");
+    std::printf("[PASS] 9a. Stage 2 dense ftq_cuda_gemm_f32_device & _with_epilogue verified\n");
     return 0;
 }

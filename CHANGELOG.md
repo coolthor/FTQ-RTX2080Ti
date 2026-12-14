@@ -2,6 +2,14 @@
 
 All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Public API naming (source- and link-breaking, no aliases; numeric values and struct layouts are unchanged, but the five renamed functions are new exported symbols, so callers must be recompiled and relinked)**:
+  - Status codes: `FTQ_E_*` → `FTQ_ERROR_*` (e.g. `FTQ_ERROR_INVALID_ARG`, `FTQ_ERROR_UNSUPPORTED`).
+  - Format flags (`ftq_format.flags`): `FTQ_F_*` → `FTQ_FLAG_*` (e.g. `FTQ_FLAG_ROT_IN_128`, `FTQ_FLAG_VAR_RATE`, `FTQ_FLAG_CUSTOM_LUT`).
+  - Fused-epilogue GEMM entry points: `*_ex` → `*_with_epilogue` (`ftq_gemm_f32_with_epilogue`, `ftq_cuda_gemm_f32_device_with_epilogue`, `ftq_cuda_moe_gemm_f32_device_with_epilogue`, `ftq_metal_encode_gemm_f32_with_epilogue`, `ftq_metal_encode_moe_gemm_f32_with_epilogue`).
+
 ## [2.1.0] - 2026-12-12
 
 ### Added
@@ -21,7 +29,7 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 
 ### Added
 - **Core C11 ABI (`include/ftq/ftq.h`) & C++17 RAII wrapper (`include/ftq/ftq.hpp`)**:
-  - Complete `1.000–8.000 bpw` rate ladder (`rate_q3 = 8..64`, `0.125 bpw` steps) with `16×16` tail-biting split-trellis tiles, static and per-tile-row variable rates (`FTQ_F_VAR_RATE`), and optional dual-sided FWHT-128 rotation.
+  - Complete `1.000–8.000 bpw` rate ladder (`rate_q3 = 8..64`, `0.125 bpw` steps) with `16×16` tail-biting split-trellis tiles, static and per-tile-row variable rates (`FTQ_FLAG_VAR_RATE`), and optional dual-sided FWHT-128 rotation.
   - Four symmetric built-in Gaussian pair codebooks (`FTQ_LUT_INT8_1024` default for `< 5.500 bpw`, `FTQ_LUT_INT8_512`, `FTQ_LUT_FP16_1024` default for `>= 5.500 bpw`, `FTQ_LUT_FP16_512`) with explicit `(lut_id, lut_version)` provenance and per-tensor custom LUT support.
   - Exact 2-pass 65,536-state tail-biting Viterbi encoder plus `BALANCED` (Beam-2048) and `FAST` (Beam-512) presets, diagonal importance weighting (`FTQ_WEIGHT_DIAG`), and reverse-Cholesky block-LDLQ (`FTQ_WEIGHT_LDLQ`).
   - Zero-copy `.ftq` blob serialization with full-blob IEEE CRC32 (`ftq_blob_read`), header-only parser (`ftq_blob_parse_header`), section-span constructor (`ftq_tensor_from_sections`), and logical/padded decode & INT8 dequantization (`FTQ_DECODE_PADDED`).

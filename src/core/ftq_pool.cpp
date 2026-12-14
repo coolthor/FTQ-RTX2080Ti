@@ -93,12 +93,12 @@ static void *ftq_worker_entry(void *arg) {
 extern "C" {
 
 FTQ_API ftq_status ftq_pool_create(uint32_t n_threads, ftq_pool **out_pool) {
-    if (!out_pool) return FTQ_E_INVALID_ARG;
+    if (!out_pool) return FTQ_ERROR_INVALID_ARG;
     *out_pool = nullptr;
     if (n_threads == 0u) n_threads = 1u;
-    if (n_threads > FTQ_POOL_MAX_THREADS) return FTQ_E_INVALID_ARG;
+    if (n_threads > FTQ_POOL_MAX_THREADS) return FTQ_ERROR_INVALID_ARG;
     ftq_pool *p = new (std::nothrow) ftq_pool();
-    if (!p) return FTQ_E_OUT_OF_MEMORY;
+    if (!p) return FTQ_ERROR_OUT_OF_MEMORY;
     p->n_threads = n_threads;
     if (n_threads > 1u) {
         uint32_t nw = n_threads - 1u;
@@ -112,7 +112,7 @@ FTQ_API ftq_status ftq_pool_create(uint32_t n_threads, ftq_pool **out_pool) {
             delete[] p->workers;
             delete[] p->worker_args;
             delete p;
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         }
         for (uint32_t w = 1u; w < n_threads; w++) {
             p->worker_args[w - 1u] = ftq_worker_arg{p, w};
@@ -120,13 +120,13 @@ FTQ_API ftq_status ftq_pool_create(uint32_t n_threads, ftq_pool **out_pool) {
             uintptr_t h = _beginthreadex(nullptr, 0u, ftq_worker_entry, &p->worker_args[w - 1u], 0u, nullptr);
             if (h == 0u) {
                 ftq_pool_destroy(p);
-                return FTQ_E_OUT_OF_MEMORY;
+                return FTQ_ERROR_OUT_OF_MEMORY;
             }
             p->workers[w - 1u] = reinterpret_cast<HANDLE>(h);
 #else
             if (pthread_create(&p->workers[w - 1u], nullptr, ftq_worker_entry, &p->worker_args[w - 1u]) != 0) {
                 ftq_pool_destroy(p);
-                return FTQ_E_OUT_OF_MEMORY;
+                return FTQ_ERROR_OUT_OF_MEMORY;
             }
 #endif
             p->started_workers = w;

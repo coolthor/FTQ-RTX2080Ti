@@ -26,10 +26,10 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from . import (
-    FTQ_F_CUSTOM_LUT,
-    FTQ_F_ROT_IN_128,
-    FTQ_F_ROT_OUT_128,
-    FTQ_F_VAR_RATE,
+    FTQ_FLAG_CUSTOM_LUT,
+    FTQ_FLAG_ROT_IN_128,
+    FTQ_FLAG_ROT_OUT_128,
+    FTQ_FLAG_VAR_RATE,
     FTQ_FORMAT_VERSION,
     FTQ_LUT_FP16_512,
     FTQ_LUT_FP16_1024,
@@ -193,14 +193,14 @@ class SafetensorsWriter:
             tv, _ = t._snapshot_and_validate()
             fmt = tv.fmt
             flags = int(fmt.flags)
-            rmult = 128 if (flags & FTQ_F_ROT_OUT_128) else 16
-            cmult = 128 if (flags & FTQ_F_ROT_IN_128) else 16
+            rmult = 128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16
+            cmult = 128 if (flags & FTQ_FLAG_ROT_IN_128) else 16
             pr = ((int(fmt.rows) + rmult - 1) // rmult) * rmult
             pc = ((int(fmt.cols) + cmult - 1) // cmult) * cmult
             nr = pr // 16
             tpr = pc // 16
 
-            if flags & FTQ_F_VAR_RATE:
+            if flags & FTQ_FLAG_VAR_RATE:
                 rm_raw = raw_exact_bytes(t.row_meta, nr * ctypes.sizeof(FtqRowMeta))
                 rm_arr = (FtqRowMeta * nr).from_buffer_copy(rm_raw)
                 exact_pl_bytes = 0
@@ -226,7 +226,7 @@ class SafetensorsWriter:
                 emit_chunk(k_sc, "F16", [pr], sc_bytes)
             comps["scales"] = k_sc
 
-            if flags & FTQ_F_CUSTOM_LUT:
+            if flags & FTQ_FLAG_CUSTOM_LUT:
                 k_lut = f"{name}.ftq.lut"
                 lk = int(fmt.lut_kind)
                 M = 1024 if lk in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
@@ -238,19 +238,19 @@ class SafetensorsWriter:
                     emit_chunk(k_lut, "F16", [M, 2], lut_bytes)
                 comps["lut"] = k_lut
 
-            if flags & FTQ_F_ROT_IN_128:
+            if flags & FTQ_FLAG_ROT_IN_128:
                 k_sin = f"{name}.ftq.signs_in"
                 sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
                 emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
                 comps["signs_in"] = k_sin
 
-            if flags & FTQ_F_ROT_OUT_128:
+            if flags & FTQ_FLAG_ROT_OUT_128:
                 k_sout = f"{name}.ftq.signs_out"
                 sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
                 emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
                 comps["signs_out"] = k_sout
 
-            if flags & FTQ_F_VAR_RATE:
+            if flags & FTQ_FLAG_VAR_RATE:
                 k_rm = f"{name}.ftq.row_meta"
                 assert rm_raw is not None
                 emit_chunk(k_rm, "U8", [nr, ctypes.sizeof(FtqRowMeta)], rm_raw)
@@ -556,8 +556,8 @@ class FtqReader:
         fmt.lut_version = lut_version
         fmt.fine_delta = _u32_bits_to_f32(fine_delta_bits)
 
-        rmult = 128 if (flags & FTQ_F_ROT_OUT_128) else 16
-        cmult = 128 if (flags & FTQ_F_ROT_IN_128) else 16
+        rmult = 128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16
+        cmult = 128 if (flags & FTQ_FLAG_ROT_IN_128) else 16
         pr = ((rows + rmult - 1) // rmult) * rmult
         pc = ((cols + cmult - 1) // cmult) * cmult
 
@@ -580,17 +580,17 @@ class FtqReader:
         scales = self._slice_st(_req_comp("scales"), sc_dtype, sc_align, expect_shape=[pr])
 
         lut = None
-        if fmt.flags & FTQ_F_CUSTOM_LUT:
+        if fmt.flags & FTQ_FLAG_CUSTOM_LUT:
             lut_dtype = "I8" if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else "F16"
             lut_align = 1 if lut_dtype == "I8" else 2
             M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
             lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2])
 
-        signs_in = self._slice_st(_req_comp("signs_in"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_F_ROT_IN_128) else None
-        signs_out = self._slice_st(_req_comp("signs_out"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_F_ROT_OUT_128) else None
+        signs_in = self._slice_st(_req_comp("signs_in"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_FLAG_ROT_IN_128) else None
+        signs_out = self._slice_st(_req_comp("signs_out"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else None
         row_meta = (
             self._slice_st(_req_comp("row_meta"), "U8", 8, expect_shape=[pr // 16, ctypes.sizeof(FtqRowMeta)])
-            if (fmt.flags & FTQ_F_VAR_RATE)
+            if (fmt.flags & FTQ_FLAG_VAR_RATE)
             else None
         )
 

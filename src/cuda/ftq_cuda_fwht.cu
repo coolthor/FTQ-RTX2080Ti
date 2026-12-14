@@ -839,12 +839,12 @@ extern "C" {
 ftq_status ftq_cuda_fwht128_batch_f32_device(float *data, uint32_t batch, uint32_t padded_width,
                                              const uint8_t *signs, int pre, void *stream) {
     if (!batch || !padded_width) return FTQ_OK;
-    if (!data || (padded_width % 128u) != 0u) return FTQ_E_INVALID_ARG;
+    if (!data || (padded_width % 128u) != 0u) return FTQ_ERROR_INVALID_ARG;
     size_t sb = size_t(padded_width / 128u);
     size_t total_blocks = 0;
     if (!ftq_internal::safe_mul_size(size_t(batch), sb, &total_blocks) ||
         total_blocks > SIZE_MAX / (128u * sizeof(float)))
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     (void)cudaGetLastError();
     return transform(data, total_blocks, 1, sb, signs, pre != 0, static_cast<cudaStream_t>(stream));
 }
@@ -852,12 +852,12 @@ ftq_status ftq_cuda_fwht128_batch_f32_device(float *data, uint32_t batch, uint32
 ftq_status ftq_cuda_fwht128_batch_f16_device(uint16_t *data, uint32_t batch, uint32_t padded_width,
                                              const uint8_t *signs, int pre, void *stream) {
     if (!batch || !padded_width) return FTQ_OK;
-    if (!data || (padded_width % 128u) != 0u) return FTQ_E_INVALID_ARG;
+    if (!data || (padded_width % 128u) != 0u) return FTQ_ERROR_INVALID_ARG;
     size_t sb = size_t(padded_width / 128u);
     size_t total_blocks = 0;
     if (!ftq_internal::safe_mul_size(size_t(batch), sb, &total_blocks) ||
         total_blocks > SIZE_MAX / (128u * sizeof(uint16_t)))
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     (void)cudaGetLastError();
     fwht_f16_rows<<<grid((total_blocks + 3) / 4), threads, 0, static_cast<cudaStream_t>(stream)>>>(
         data, total_blocks, sb, signs, pre != 0);

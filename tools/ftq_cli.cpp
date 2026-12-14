@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
                 v = ((s >> 40) / 16777216.0f - 0.5f) * 2.0f;
             }
             auto t0 = std::chrono::steady_clock::now();
-            auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_F_ROT_BOTH_128 : 0u, FTQ_QUALITY_BALANCED, &pool);
+            auto enc = ftq::encode_f32(W.data(), R, C, q3, enable_rot ? FTQ_FLAG_ROT_BOTH_128 : 0u, FTQ_QUALITY_BALANCED, &pool);
             auto t1 = std::chrono::steady_clock::now();
             auto tv = enc.view();
             ftq::check(ftq_decode_f32(&tv, 0, 0, Wrec.data(), (ptrdiff_t)C * (ptrdiff_t)sizeof(float), 0, nullptr));

@@ -21,12 +21,12 @@ int ftq_test_cpu_security_ldlq(void) {
         ftq_format bad_fmt{};
         ftq_format_init(&bad_fmt, 1u, std::numeric_limits<uint32_t>::max(), 16u);
         ftq_buffer_sizes bsz{};
-        CHECK(ftq_encode_sizes(&bad_fmt, nullptr, &bsz) == FTQ_E_BAD_SHAPE, "1 x UINT32_MAX rejected");
+        CHECK(ftq_encode_sizes(&bad_fmt, nullptr, &bsz) == FTQ_ERROR_BAD_SHAPE, "1 x UINT32_MAX rejected");
 
         ftq_format huge_fmt{};
         ftq_format_init(&huge_fmt, 1u << 31, 1u << 31, 16u);
         size_t wb = 0, wa = 0;
-        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &huge_fmt, nullptr, 1u, &wb, &wa) == FTQ_E_BAD_SHAPE, "huge workspace rejected");
+        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &huge_fmt, nullptr, 1u, &wb, &wa) == FTQ_ERROR_BAD_SHAPE, "huge workspace rejected");
 
         /* 8b. P0 blob header integer overflow & 8-byte alignment check */
         {
@@ -39,19 +39,19 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(ftq_blob_write(&tv, bp, bsz_n, &bsz_n) == FTQ_OK, "blob_write");
             ftq_tensor tv2{};
             /* 4-mod-8 alignment must be rejected */
-            CHECK(ftq_blob_read(bp + 4, bsz_n - 4, &tv2) == FTQ_E_BAD_ALIGNMENT, "blob 4-mod-8 rejected");
+            CHECK(ftq_blob_read(bp + 4, bsz_n - 4, &tv2) == FTQ_ERROR_BAD_ALIGNMENT, "blob 4-mod-8 rejected");
             /* Corrupt payload_bytes = UINT64_MAX - 32 (wraparound attack) */
             std::vector<uint64_t> evil = aligned_buf;
             uint8_t *ep = reinterpret_cast<uint8_t *>(evil.data());
             uint64_t wrap_len = std::numeric_limits<uint64_t>::max() - 32ull;
             std::memcpy(ep + 40, &wrap_len, sizeof(wrap_len));
-            CHECK(ftq_blob_read(ep, bsz_n, &tv2) == FTQ_E_CORRUPT, "blob wraparound rejected");
+            CHECK(ftq_blob_read(ep, bsz_n, &tv2) == FTQ_ERROR_CORRUPT, "blob wraparound rejected");
         }
 
         /* 8c. ROT_OUT_128-only decode must not depend on dirty workspace contents */
         {
             std::vector<float> W1(16, 0.5f);
-            auto enc = ftq::encode_f32(W1.data(), 1, 16, 16, FTQ_F_ROT_OUT_128, FTQ_QUALITY_FAST, &pool);
+            auto enc = ftq::encode_f32(W1.data(), 1, 16, 16, FTQ_FLAG_ROT_OUT_128, FTQ_QUALITY_FAST, &pool);
             auto tv = enc.view();
             size_t dws = 0, dwa = 64;
             CHECK(ftq_workspace_size(FTQ_OP_DECODE, &tv.fmt, nullptr, 1u, &dws, &dwa) == FTQ_OK, "decode ws");
@@ -121,10 +121,10 @@ int ftq_test_cpu_security_ldlq(void) {
             ftq_tensor parsed{};
             CHECK(ftq_blob_read(bp, bsz_n, &parsed) == FTQ_OK, "blob_read valid");
             /* In-place write back to the same buffer must be rejected instead of zeroing payload */
-            CHECK(ftq_blob_write(&parsed, bp, bsz_n, &bsz_n) == FTQ_E_INVALID_ARG, "blob_write overlap rejected");
+            CHECK(ftq_blob_write(&parsed, bp, bsz_n, &bsz_n) == FTQ_ERROR_INVALID_ARG, "blob_write overlap rejected");
             /* Flipping a header byte (rate_q3 at offset 28) must fail full-blob CRC check */
             bp[28] ^= 1u;
-            CHECK(ftq_blob_read(bp, bsz_n, &parsed) == FTQ_E_CORRUPT, "header bit-flip detected by CRC");
+            CHECK(ftq_blob_read(bp, bsz_n, &parsed) == FTQ_ERROR_CORRUPT, "header bit-flip detected by CRC");
         }
 
         /* 8i. Non-finite weight rejection, negative/short stride rejection, zero-worker pfor rejection */
@@ -138,11 +138,11 @@ int ftq_test_cpu_security_ldlq(void) {
             ftq_encode_out out{};
             out.payload = pl.data(); out.payload_cap = pl.size();
             out.scales = sc.data(); out.scales_cap = sc.size();
-            CHECK(ftq_encode_f32(&fmt, &eo, Wnan.data(), 16 * sizeof(float), &out, nullptr) == FTQ_E_INVALID_ARG, "NaN rejected");
-            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), -64, &out, nullptr) == FTQ_E_INVALID_ARG, "negative stride rejected");
-            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 8 * sizeof(float), &out, nullptr) == FTQ_E_BUFFER_TOO_SMALL, "short stride rejected");
+            CHECK(ftq_encode_f32(&fmt, &eo, Wnan.data(), 16 * sizeof(float), &out, nullptr) == FTQ_ERROR_INVALID_ARG, "NaN rejected");
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), -64, &out, nullptr) == FTQ_ERROR_INVALID_ARG, "negative stride rejected");
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 8 * sizeof(float), &out, nullptr) == FTQ_ERROR_BUFFER_TOO_SMALL, "short stride rejected");
             ftq_exec bad_ex{ nullptr, 0, ftq_pool_parallel_for, pool.raw(), 0u };
-            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 16 * sizeof(float), &out, &bad_ex) == FTQ_E_INVALID_ARG, "pfor n_workers==0 rejected");
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 16 * sizeof(float), &out, &bad_ex) == FTQ_ERROR_INVALID_ARG, "pfor n_workers==0 rejected");
         }
 
         /* 8j. Reverse-Cholesky LDLQ proxy-loss test on BOTH asymmetric directions:
@@ -210,11 +210,11 @@ int ftq_test_cpu_security_ldlq(void) {
 
             ftq_tensor bad_null = tv;
             bad_null.lut = nullptr;
-            CHECK(ftq_tensor_validate(&bad_null) == FTQ_E_INVALID_ARG, "NULL t->lut rejected");
+            CHECK(ftq_tensor_validate(&bad_null) == FTQ_ERROR_INVALID_ARG, "NULL t->lut rejected");
 
             ftq_format bad_ver = tv.fmt;
             bad_ver.lut_version = 99u;
-            CHECK(ftq_format_validate(&bad_ver) == FTQ_E_UNSUPPORTED, "unknown lut_version rejected");
+            CHECK(ftq_format_validate(&bad_ver) == FTQ_ERROR_UNSUPPORTED, "unknown lut_version rejected");
 
             uint64_t bsz_k = 0;
             CHECK(ftq_blob_size(&tv, &bsz_k) == FTQ_OK, "blob_size built-in");
@@ -254,9 +254,9 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(tv_sp.lut == ftq_builtin_lut_resolve(FTQ_LUT_INT8_1024, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1),
                   "tensor_from_sections resolves non-NULL built-in lut");
             sp.scales_bytes -= 2u;
-            CHECK(ftq_tensor_from_sections(&lay.fmt, &sp, &tv_sp) == FTQ_E_CORRUPT, "truncated span rejected");
+            CHECK(ftq_tensor_from_sections(&lay.fmt, &sp, &tv_sp) == FTQ_ERROR_CORRUPT, "truncated span rejected");
 
-            auto enc_r = ftq::encode_f32(W.data(), 17, 19, 32, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool);
+            auto enc_r = ftq::encode_f32(W.data(), 17, 19, 32, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool);
             auto tvr = enc_r.view();
             std::vector<int8_t> qpad(128u * 128u);
             std::vector<float> scpad(128u);
@@ -265,7 +265,7 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(),
                                  FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,
                   "dequant_i8 FTQ_DECODE_KEEP_ROTATED|PADDED");
-            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), (1u << 2), nullptr) == FTQ_E_UNSUPPORTED,
+            CHECK(ftq_dequant_i8(&tvr, 0, 0, qpad.data(), 128, scpad.data(), (1u << 2), nullptr) == FTQ_ERROR_UNSUPPORTED,
                   "dequant_i8 rejects unknown flag bits");
 
             /* 8m. FTQ_DECODE_PADDED sentinel test (FP32 & FP16) + extreme fine_delta overflow guard */
@@ -273,7 +273,7 @@ int ftq_test_cpu_security_ldlq(void) {
             auto tvnr = enc_nr.view();
             std::vector<float> f32_pad(32u * 32u, std::numeric_limits<float>::quiet_NaN());
             CHECK(ftq_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
-                                 FTQ_DECODE_PADDED, nullptr) == FTQ_E_INVALID_ARG,
+                                 FTQ_DECODE_PADDED, nullptr) == FTQ_ERROR_INVALID_ARG,
                   "FTQ_DECODE_PADDED without KEEP_ROTATED rejected");
             CHECK(ftq_decode_f32(&tvnr, 0, 0, f32_pad.data(), 32 * (ptrdiff_t)sizeof(float),
                                  FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED, nullptr) == FTQ_OK,

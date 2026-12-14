@@ -35,11 +35,11 @@ FTQ_LUT_FIB512 = 512
 
 FTQ_OK = 0
 
-FTQ_F_ROT_IN_128 = 1 << 0
-FTQ_F_ROT_OUT_128 = 1 << 1
-FTQ_F_ROT_BOTH_128 = FTQ_F_ROT_IN_128 | FTQ_F_ROT_OUT_128
-FTQ_F_VAR_RATE = 1 << 2
-FTQ_F_CUSTOM_LUT = 1 << 3
+FTQ_FLAG_ROT_IN_128 = 1 << 0
+FTQ_FLAG_ROT_OUT_128 = 1 << 1
+FTQ_FLAG_ROT_BOTH_128 = FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128
+FTQ_FLAG_VAR_RATE = 1 << 2
+FTQ_FLAG_CUSTOM_LUT = 1 << 3
 
 FTQ_LUT_INT8_1024 = 0
 FTQ_LUT_INT8_512 = 1
@@ -410,7 +410,7 @@ def _rate_q3(bpw=None, rate_q3=None) -> int:
 
 
 def _tile_rows(fmt: FtqFormat) -> int:
-    alignment = 128 if fmt.flags & FTQ_F_ROT_OUT_128 else 16
+    alignment = 128 if fmt.flags & FTQ_FLAG_ROT_OUT_128 else 16
     return ((fmt.rows + alignment - 1) // alignment) * (alignment // 16)
 
 
@@ -531,7 +531,7 @@ class Tensor:
         self.fmt = fmt
         self.payload = payload
         self.scales = scales
-        if lut is None and not (fmt.flags & FTQ_F_CUSTOM_LUT):
+        if lut is None and not (fmt.flags & FTQ_FLAG_CUSTOM_LUT):
             lut = _builtin_lut_snapshot(fmt.lut_kind, fmt.lut_id, fmt.lut_version)
         self.lut = lut
         self.signs_in = signs_in
@@ -558,7 +558,7 @@ class Tensor:
             if arr.nbytes < minimum or arr.ctypes.data % alignment:
                 raise ValueError(f"{name} needs {minimum} bytes and {alignment}-byte alignment")
 
-        count = _tile_rows(fmt) if fmt.flags & FTQ_F_VAR_RATE else 0
+        count = _tile_rows(fmt) if fmt.flags & FTQ_FLAG_VAR_RATE else 0
         stride = ctypes.sizeof(FtqRowMeta)
         require("row_meta", row_meta, count * stride, 8)
         rates = None
@@ -616,7 +616,7 @@ class Tensor:
 
     def with_scales(self, new_scales: np.ndarray) -> "Tensor":
         """Return a new `Tensor` sharing payload/signs/LUT with updated per-row scales."""
-        rmult = 128 if (self.fmt.flags & FTQ_F_ROT_OUT_128) else 16
+        rmult = 128 if (self.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
         padded_rows = ((int(self.fmt.rows) + rmult - 1) // rmult) * rmult
         sc = np.asarray(new_scales, dtype=np.float32)
         if sc.ndim != 1 or sc.shape[0] != padded_rows:
@@ -661,8 +661,8 @@ class Tensor:
         if padded and not keep_rotated:
             raise ValueError("padded=True requires keep_rotated=True")
         if padded:
-            rmult = 128 if (tv.fmt.flags & FTQ_F_ROT_OUT_128) else 16
-            cmult = 128 if (tv.fmt.flags & FTQ_F_ROT_IN_128) else 16
+            rmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
+            cmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) else 16
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
         else:
@@ -703,8 +703,8 @@ class Tensor:
         """
         tv, pinned = self._snapshot_and_validate()
         if padded:
-            rmult = 128 if (tv.fmt.flags & FTQ_F_ROT_OUT_128) else 16
-            cmult = 128 if (tv.fmt.flags & FTQ_F_ROT_IN_128) else 16
+            rmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
+            cmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) else 16
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
             dq_flags = FTQ_DECODE_PADDED
@@ -780,12 +780,12 @@ class Tensor:
         # Variable-rate blobs may only specify rates in row_meta. The payload
         # length is already in tv, so use a valid nominal rate for section sizes.
         layout = FtqFormat.from_buffer_copy(tv.fmt)
-        if layout.flags & FTQ_F_VAR_RATE:
+        if layout.flags & FTQ_FLAG_VAR_RATE:
             layout.rate_q3 = 8
         _check(_lib().ftq_encode_sizes(ctypes.byref(layout), None, ctypes.byref(sz)))
         lut_arr = (
             _slice(tv.lut, sz.lut_bytes)
-            if (tv.fmt.flags & FTQ_F_CUSTOM_LUT)
+            if (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT)
             else _builtin_lut_snapshot(tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version)
         )
         return cls(
@@ -858,14 +858,14 @@ def blob_size_for_format(
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
     use_rot_out = hadamard if rot_out is None else bool(rot_out)
     if use_rot_in:
-        fmt.flags |= FTQ_F_ROT_IN_128
+        fmt.flags |= FTQ_FLAG_ROT_IN_128
     if use_rot_out:
-        fmt.flags |= FTQ_F_ROT_OUT_128
+        fmt.flags |= FTQ_FLAG_ROT_OUT_128
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
     if row_rates is not None:
-        fmt.flags |= FTQ_F_VAR_RATE
+        fmt.flags |= FTQ_FLAG_VAR_RATE
     if has_custom_lut:
-        fmt.flags |= FTQ_F_CUSTOM_LUT
+        fmt.flags |= FTQ_FLAG_CUSTOM_LUT
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
 
@@ -966,15 +966,15 @@ def encode(
     fmt.lut_kind = resolved_lut
     fmt.scale_kind = int(scale_kind)
     if hadamard:
-        fmt.flags |= FTQ_F_ROT_BOTH_128
+        fmt.flags |= FTQ_FLAG_ROT_BOTH_128
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
     if row_rates is not None:
-        fmt.flags |= FTQ_F_VAR_RATE
+        fmt.flags |= FTQ_FLAG_VAR_RATE
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     if use_custom_lut:
-        fmt.flags |= FTQ_F_CUSTOM_LUT
+        fmt.flags |= FTQ_FLAG_CUSTOM_LUT
         fmt.lut_id = FTQ_LUT_ID_CUSTOM
         fmt.lut_version = FTQ_LUT_VER_CUSTOM
 
@@ -1078,11 +1078,11 @@ __all__ = [
     "FTQ_LUT_VER_V1",
     "FTQ_SCALE_FP16",
     "FTQ_SCALE_FP32",
-    "FTQ_F_ROT_IN_128",
-    "FTQ_F_ROT_OUT_128",
-    "FTQ_F_ROT_BOTH_128",
-    "FTQ_F_CUSTOM_LUT",
-    "FTQ_F_VAR_RATE",
+    "FTQ_FLAG_ROT_IN_128",
+    "FTQ_FLAG_ROT_OUT_128",
+    "FTQ_FLAG_ROT_BOTH_128",
+    "FTQ_FLAG_CUSTOM_LUT",
+    "FTQ_FLAG_VAR_RATE",
     "FTQ_QUALITY_FAST",
     "FTQ_QUALITY_BALANCED",
     "FTQ_QUALITY_EXACT",

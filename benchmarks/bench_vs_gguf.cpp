@@ -297,8 +297,8 @@ FtqEncoded prepare_ftq_matrix(const ShapeKey &s, uint16_t rate_q3, uint32_t flag
             std::fprintf(stderr, "Invalid or shape-mismatched blob: %s\n", bpath.c_str());
             std::exit(1);
         }
-        const bool blob_rot = (tv.fmt.flags & FTQ_F_ROT_BOTH_128) != 0u;
-        const bool want_rot = (flags & FTQ_F_ROT_BOTH_128) != 0u;
+        const bool blob_rot = (tv.fmt.flags & FTQ_FLAG_ROT_BOTH_128) != 0u;
+        const bool want_rot = (flags & FTQ_FLAG_ROT_BOTH_128) != 0u;
         if (blob_rot != want_rot) {
             std::fprintf(stderr,
                          "Cached FTQ blob rotation mismatch (%s has flags=0x%x, expected Hadamard=%s). "
@@ -866,7 +866,7 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
     const std::vector<float> y_ref_dn = run_layer_bench(
         backend, cfg.gpu, dn_spec, ref_dn, 1u, cfg.cold_mb, 1u, 1, true, x_decode, ids_decode, probs_decode, nullptr, false).out0;
 
-    const uint32_t ftq_flags = cfg.hadamard ? FTQ_F_ROT_BOTH_128 : 0u;
+    const uint32_t ftq_flags = cfg.hadamard ? FTQ_FLAG_ROT_BOTH_128 : 0u;
     std::map<uint16_t, std::map<ShapeKey, FtqEncoded>> ftq_cache;
     struct FtqTimingCache {
         double err_pct = 0.0;
@@ -1006,7 +1006,7 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
     const std::vector<float> y_ref = run_layer_bench(
         backend, cfg.gpu, spec, ref_lw, 1u, cfg.cold_mb, 1u, 1, true, x_decode, ids_decode, probs_decode, nullptr, false).out0;
 
-    const uint32_t ftq_flags = cfg.hadamard ? FTQ_F_ROT_BOTH_128 : 0u;
+    const uint32_t ftq_flags = cfg.hadamard ? FTQ_FLAG_ROT_BOTH_128 : 0u;
     std::map<uint16_t, std::map<ShapeKey, FtqEncoded>> ftq_cache;
     struct FtqTimingCache {
         double err_pct = 0.0;

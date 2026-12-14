@@ -20,8 +20,8 @@ int ftq_test_cpu_codec(void) {
         CHECK(rs.fine_bits <= FTQ_FINE_BITS_MAX, "fine_bits bounds");
     }
     ftq_rate_spec bad_rs{};
-    CHECK(ftq_rate_info(7, &bad_rs) == FTQ_E_BAD_RATE, "reject q3<8");
-    CHECK(ftq_rate_info(65, &bad_rs) == FTQ_E_BAD_RATE, "reject q3>64");
+    CHECK(ftq_rate_info(7, &bad_rs) == FTQ_ERROR_BAD_RATE, "reject q3<8");
+    CHECK(ftq_rate_info(65, &bad_rs) == FTQ_ERROR_BAD_RATE, "reject q3>64");
     printf("[PASS] 1. All 57 rates (1.000..8.000 bpw @ 0.125 step) schedule verified\n");
 
     /* 2. FWHT-128 exact involution / orthogonality check */
@@ -59,7 +59,7 @@ int ftq_test_cpu_codec(void) {
     for (size_t ti = 0; ti < sizeof(test_rates) / sizeof(test_rates[0]); ti++) {
         uint16_t q3 = test_rates[ti];
         /* Explicitly test INT8-1024 across 1.0..8.0 bpw (including lossless dequant_i8) */
-        auto encoded = ftq::encode_f32(W.data(), R, C, q3, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool,
+        auto encoded = ftq::encode_f32(W.data(), R, C, q3, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool,
                                        nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
         auto tv = encoded.view();
         CHECK(ftq_tensor_validate(&tv) == FTQ_OK, "encoded tensor valid");
@@ -115,7 +115,7 @@ int ftq_test_cpu_codec(void) {
 
         /* Also verify FP16-1024 high-precision SNR at key high bitrates */
         if (q3 == 32u || q3 == 48u || q3 == 64u) {
-            auto enc16 = ftq::encode_f32(W.data(), R, C, q3, FTQ_F_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool,
+            auto enc16 = ftq::encode_f32(W.data(), R, C, q3, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_EXACT, &pool,
                                          nullptr, FTQ_LUT_FP16_1024, FTQ_SCALE_FP16);
             auto tv16 = enc16.view();
             std::vector<float> W16((size_t)R * C, 0.0f);
@@ -153,7 +153,7 @@ int ftq_test_cpu_codec(void) {
         ftq_encode_opts_init(&opts);
         opts.quality = FTQ_QUALITY_BALANCED;
         opts.row_rates_q3 = rrates;
-        auto enc = ftq::encode_f32(Wv.data(), VR, VC, 24, FTQ_F_VAR_RATE, FTQ_QUALITY_BALANCED, &pool, &opts);
+        auto enc = ftq::encode_f32(Wv.data(), VR, VC, 24, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_BALANCED, &pool, &opts);
         auto tv = enc.view();
         CHECK(ftq_tensor_validate(&tv) == FTQ_OK, "var-rate valid");
         std::vector<float> Wrec((size_t)VR * VC);
@@ -248,16 +248,16 @@ int ftq_test_cpu_codec(void) {
         struct CpuDecCase { uint32_t r, c; uint16_t q3; uint32_t flags; uint32_t df; };
         const CpuDecCase cases[] = {
             {17u, 19u, 18u, 0u, FTQ_DECODE_DEFAULT},
-            {17u, 19u, 32u, FTQ_F_ROT_IN_128, FTQ_DECODE_DEFAULT},
-            {17u, 19u, 32u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT},
-            {17u, 19u, 40u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
-            {17u, 19u, 44u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
-            {129u, 131u, 40u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT}, /* pc=144 (not multiple of 128) */
+            {17u, 19u, 32u, FTQ_FLAG_ROT_IN_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 32u, FTQ_FLAG_ROT_OUT_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 40u, FTQ_FLAG_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
+            {17u, 19u, 44u, FTQ_FLAG_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
+            {129u, 131u, 40u, FTQ_FLAG_ROT_OUT_128, FTQ_DECODE_DEFAULT}, /* pc=144 (not multiple of 128) */
             {145u, 147u, 18u, 0u, FTQ_DECODE_DEFAULT},
-            {145u, 147u, 20u, FTQ_F_ROT_IN_128, FTQ_DECODE_DEFAULT},
-            {145u, 147u, 22u, FTQ_F_ROT_OUT_128, FTQ_DECODE_DEFAULT},
-            {145u, 147u, 32u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
-            {145u, 147u, 44u, FTQ_F_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
+            {145u, 147u, 20u, FTQ_FLAG_ROT_IN_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 22u, FTQ_FLAG_ROT_OUT_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_DECODE_DEFAULT},
+            {145u, 147u, 44u, FTQ_FLAG_ROT_BOTH_128, FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED},
         };
         for (const auto &cs : cases) {
             std::vector<float> W((size_t)cs.r * cs.c);
@@ -291,7 +291,7 @@ int ftq_test_cpu_codec(void) {
         std::vector<float> Wq((size_t)Rq * Cq);
         for (float &v : Wq) v = rng.grand();
         for (uint16_t q3 : dq_rates) {
-            ftq::OwnedTensor enc = ftq::encode_f32(Wq.data(), Rq, Cq, q3, FTQ_F_ROT_BOTH_128,
+            ftq::OwnedTensor enc = ftq::encode_f32(Wq.data(), Rq, Cq, q3, FTQ_FLAG_ROT_BOTH_128,
                                                    FTQ_QUALITY_FAST, &pool8, nullptr,
                                                    FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             /* fine_delta=4.25f gives half_step=136 (>128, exercises int32 NEON path) */
@@ -362,11 +362,11 @@ int ftq_test_cpu_codec(void) {
                     CHECK(std::fabs(dot - y[r]) <= 1e-4 * (1.0 + std::fabs(dot)), "ring GEMV matches decode_f32 dot");
                 }
             }
-            /* ROT_OUT partial tile-row alignment check: 8-aligned succeeds, unaligned fails FTQ_E_INVALID_ARG */
-            ftq::OwnedTensor enc_p = ftq::encode_f32(RW.data(), RR, RC, 32u, FTQ_F_ROT_OUT_128, FTQ_QUALITY_FAST, &pool8);
+            /* ROT_OUT partial tile-row alignment check: 8-aligned succeeds, unaligned fails FTQ_ERROR_INVALID_ARG */
+            ftq::OwnedTensor enc_p = ftq::encode_f32(RW.data(), RR, RC, 32u, FTQ_FLAG_ROT_OUT_128, FTQ_QUALITY_FAST, &pool8);
             auto tv_p = enc_p.view();
             std::vector<float> pf32((size_t)128u * RC);
-            CHECK(ftq_decode_f32(&tv_p, 1u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_E_INVALID_ARG,
+            CHECK(ftq_decode_f32(&tv_p, 1u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_ERROR_INVALID_ARG,
                   "ROT_OUT partial unaligned tile_row_begin rejected");
             CHECK(ftq_decode_f32(&tv_p, 0u, 8u, pf32.data(), (ptrdiff_t)(RC * sizeof(float)), 0u, &ex8) == FTQ_OK,
                   "ROT_OUT partial 8-aligned range succeeds");

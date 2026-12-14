@@ -56,7 +56,7 @@ inline SynthTensor make_synth_tensor(uint32_t R, uint32_t C, uint16_t rate_q3, u
     out.fmt.scale_kind = FTQ_SCALE_FP16;
     if (fine_delta_override > 0.0f) out.fmt.fine_delta = fine_delta_override;
     if (custom_max_abs_i8 >= 0) {
-        out.fmt.flags |= FTQ_F_CUSTOM_LUT;
+        out.fmt.flags |= FTQ_FLAG_CUSTOM_LUT;
         out.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         out.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
         out.fmt.lut_kind = FTQ_LUT_INT8_1024;

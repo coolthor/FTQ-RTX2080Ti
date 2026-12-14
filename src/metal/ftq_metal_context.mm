@@ -153,9 +153,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         if (!var) {
             gemv_f32_default = pipeline(c, c->libraryFast, @"gemv_f32_fast", v);
             gemv_f16_fast = pipeline(c, c->libraryFast, @"gemv_f16_fast", v);
-            if (!gemv_f16_fast) return FTQ_E_BACKEND;
+            if (!gemv_f16_fast) return FTQ_ERROR_BACKEND;
             if (gemv_f16_fast.threadExecutionWidth != 32 || gemv_f16_fast.maxTotalThreadsPerThreadgroup < 512)
-                return FTQ_E_UNSUPPORTED;
+                return FTQ_ERROR_UNSUPPORTED;
         }
         if (!gemv_f32_default || !gemv_f32_opt || !gemv_f32_opt_rot_in || !gemv_f32_precise ||
             !gemv_f32_precise_f32_to_f16 || !gemv_f32_precise_f16_to_f32 || !gemv_f32_precise_f16_io ||
@@ -164,7 +164,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
             !decode_f32_stored_T || !decode_f32_rot_in_T ||
             !decode_f16_stored || !decode_f16_rot_in ||
             !precompute_i8_row_params || !decode_i8_with_params)
-            return FTQ_E_BACKEND;
+            return FTQ_ERROR_BACKEND;
         if (gemv_f32_default.threadExecutionWidth != 32 || gemv_f32_default.maxTotalThreadsPerThreadgroup < (!var ? 512u : 256u) ||
             gemv_f32_opt.threadExecutionWidth != 32 || gemv_f32_opt.maxTotalThreadsPerThreadgroup < 128 ||
             gemv_f32_opt_rot_in.threadExecutionWidth != 32 || gemv_f32_opt_rot_in.maxTotalThreadsPerThreadgroup < 128 ||
@@ -182,7 +182,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
             decode_f16_rot_in.threadExecutionWidth != 32 || decode_f16_rot_in.maxTotalThreadsPerThreadgroup < 128 ||
             precompute_i8_row_params.threadExecutionWidth != 32 || precompute_i8_row_params.maxTotalThreadsPerThreadgroup < 256 ||
             decode_i8_with_params.threadExecutionWidth != 32 || decode_i8_with_params.maxTotalThreadsPerThreadgroup < 128)
-            return FTQ_E_UNSUPPORTED;
+            return FTQ_ERROR_UNSUPPORTED;
         pipelines = @[ gemv_f32_default, gemv_f32_precise, gemv_f32_precise_f32_to_f16,
                        gemv_f32_precise_f16_to_f32, gemv_f32_precise_f16_io,
                        decode_f32_stored, decode_f32_rot_in,
@@ -220,14 +220,14 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
 
 static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) {
     if (!out)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!dev)
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     @autoreleasepool {
         std::unique_ptr<ftq_metal_ctx> c(new (std::nothrow) ftq_metal_ctx{});
         if (!c)
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         c->device = dev;
         c->name = c->device.name;
         c->queue = [c->device newCommandQueue];
@@ -251,13 +251,13 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
                                                error:&error];
         if (!c->librarySafe) {
             NSLog(@"FTQ Metal shader compilation: %@", error);
-            return FTQ_E_BACKEND;
+            return FTQ_ERROR_BACKEND;
         }
         c->libraryFast = [c->device newLibraryWithSource:mainSource
                                                  options:[MTLCompileOptions new] error:&error];
         if (!c->libraryFast) {
             NSLog(@"FTQ Metal fast shader compilation: %@", error);
-            return FTQ_E_BACKEND;
+            return FTQ_ERROR_BACKEND;
         }
         if ([c->device supportsFamily:(MTLGPUFamily)1010] && [c->device supportsFamily:(MTLGPUFamily)5002]) {
             MTLCompileOptions *tOpts = [MTLCompileOptions new];
@@ -321,7 +321,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             !c->moeFwhtPostPairsF32 ||
             !c->moeZeroU32 || !c->moeHistPairs || !c->moeScanEmitTiles || !c->moeScatterPairs || !c->moeRouteMapTiles ||
             !c->moePrepSortedF16 || !c->moeZeroMissingF32 || !c->moeGroupedF16Mma || !c->moeFwhtPostSortedF32)
-            return FTQ_E_BACKEND;
+            return FTQ_ERROR_BACKEND;
         if (c->fwht.threadExecutionWidth != 32 || c->fwht.maxTotalThreadsPerThreadgroup < 256 ||
             c->fwht16.threadExecutionWidth != 32 || c->fwht16.maxTotalThreadsPerThreadgroup < 256 ||
             c->fwhtColsF32.threadExecutionWidth != 32 || c->fwhtColsF32.maxTotalThreadsPerThreadgroup < 128 ||
@@ -347,7 +347,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             c->moeZeroMissingF32.maxTotalThreadsPerThreadgroup < 256 ||
             c->moeGroupedF16Mma.threadExecutionWidth != 32 || c->moeGroupedF16Mma.maxTotalThreadsPerThreadgroup < 128 ||
             c->moeFwhtPostSortedF32.threadExecutionWidth != 32 || c->moeFwhtPostSortedF32.maxTotalThreadsPerThreadgroup < 256)
-            return FTQ_E_UNSUPPORTED;
+            return FTQ_ERROR_UNSUPPORTED;
         *out = c.release();
         return FTQ_OK;
     }
@@ -355,7 +355,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
 
 ftq_status ftq_metal_create(ftq_metal_ctx **out) {
     if (!out)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     @autoreleasepool {
         return create_ctx_for_device(MTLCreateSystemDefaultDevice(), out);
@@ -364,14 +364,14 @@ ftq_status ftq_metal_create(ftq_metal_ctx **out) {
 
 ftq_status ftq_metal_create_with_device(void *mtl_device, ftq_metal_ctx **out) {
     if (!out)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!mtl_device)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     @autoreleasepool {
         id<NSObject> obj = (__bridge id<NSObject>)mtl_device;
         if (![obj conformsToProtocol:@protocol(MTLDevice)])
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         return create_ctx_for_device((id<MTLDevice>)obj, out);
     }
 }
@@ -383,20 +383,20 @@ void ftq_metal_tensor_destroy(ftq_metal_tensor *w) { delete w; }
 
 ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_metal_tensor **out) {
     if (!out)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!c || !t)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt), pc = ftq_internal::padded_cols_for(t->fmt);
     if (pr < t->fmt.rows || pc < t->fmt.cols)
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK)
         return st;
     @autoreleasepool {
         std::unique_ptr<ftq_metal_tensor> w(new (std::nothrow) ftq_metal_tensor{});
         if (!w)
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         w->owner = c;
         w->fmt = t->fmt;
         w->pr = pr;
@@ -407,8 +407,8 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
         w->i8_params[0] = std::make_shared<I8RowParamsCache>();
         w->i8_params[1] = std::make_shared<I8RowParamsCache>();
         if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales || !w->i8_params[0] || !w->i8_params[1])
-            return FTQ_E_OUT_OF_MEMORY;
-        bool var = (t->fmt.flags & FTQ_F_VAR_RATE) != 0;
+            return FTQ_ERROR_OUT_OF_MEMORY;
+        bool var = (t->fmt.flags & FTQ_FLAG_VAR_RATE) != 0;
         const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
             t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
         w->may_have_i8_grid_overflow = false;
@@ -441,20 +441,20 @@ ftq_status ftq_metal_tensor_create(ftq_metal_ctx *c, const ftq_tensor *t, ftq_me
         ftq_internal::resolve_lut_f32(t, lut);
         w->lut32 = allocate(c, lut.entries * 2 * sizeof(float));
         if (!w->lut32)
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         auto *pairs = static_cast<float *>(w->lut32.contents);
         for (uint32_t i = 0; i < lut.entries; ++i) {
             pairs[2*i] = lut.a[i];
             pairs[2*i+1] = lut.b[i];
             w->maxLut = std::max(w->maxLut, std::max(lut.a[i], lut.b[i]));
         }
-        if (t->fmt.flags & FTQ_F_ROT_IN_128)
+        if (t->fmt.flags & FTQ_FLAG_ROT_IN_128)
             w->inSigns = allocate(c, pc / 8, t->signs_in);
-        if (t->fmt.flags & FTQ_F_ROT_OUT_128)
+        if (t->fmt.flags & FTQ_FLAG_ROT_OUT_128)
             w->outSigns = allocate(c, pr / 8, t->signs_out);
-        if (!w->payload || !w->lut32 || !w->lutHalf2 || ((t->fmt.flags & FTQ_F_ROT_IN_128) && !w->inSigns) ||
-            ((t->fmt.flags & FTQ_F_ROT_OUT_128) && !w->outSigns))
-            return FTQ_E_OUT_OF_MEMORY;
+        if (!w->payload || !w->lut32 || !w->lutHalf2 || ((t->fmt.flags & FTQ_FLAG_ROT_IN_128) && !w->inSigns) ||
+            ((t->fmt.flags & FTQ_FLAG_ROT_OUT_128) && !w->outSigns))
+            return FTQ_ERROR_OUT_OF_MEMORY;
         st = specialize(c, w.get(), var ? 0 : spec.nc, var ? 0 : spec.fine_bits, var);
         if (st != FTQ_OK)
             return st;
@@ -468,23 +468,23 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
                                              uint64_t blob_bytes,
                                              ftq_metal_tensor **out) {
     if (!out)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
     if (!c || !hdr64 || !mtl_buf)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     if ((byte_offset & 7u) != 0u)
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     @autoreleasepool {
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buf;
         if (buf.device != c->device)
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         if (blob_bytes > buf.length || byte_offset > buf.length - blob_bytes)
-            return FTQ_E_CORRUPT;
+            return FTQ_ERROR_CORRUPT;
         if (buf.storageMode != MTLStorageModeShared)
-            return FTQ_E_UNSUPPORTED; /* Requires shared/unified storage for CPU metadata parse */
+            return FTQ_ERROR_UNSUPPORTED; /* Requires shared/unified storage for CPU metadata parse */
         const uint8_t *base = static_cast<const uint8_t *>(buf.contents);
         if (!base)
-            return FTQ_E_UNSUPPORTED;
+            return FTQ_ERROR_UNSUPPORTED;
         ftq_blob_layout lay{};
         ftq_status st = ftq_blob_parse_header(hdr64, blob_bytes, &lay);
         if (st != FTQ_OK)
@@ -509,7 +509,7 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         uint32_t pr = ftq_internal::padded_rows_for(tv.fmt), pc = ftq_internal::padded_cols_for(tv.fmt);
         std::unique_ptr<ftq_metal_tensor> w(new (std::nothrow) ftq_metal_tensor{});
         if (!w)
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         w->owner = c;
         w->fmt = tv.fmt;
         w->pr = pr;
@@ -520,8 +520,8 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         w->i8_params[0] = std::make_shared<I8RowParamsCache>();
         w->i8_params[1] = std::make_shared<I8RowParamsCache>();
         if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales || !w->i8_params[0] || !w->i8_params[1])
-            return FTQ_E_OUT_OF_MEMORY;
-        bool var = (tv.fmt.flags & FTQ_F_VAR_RATE) != 0;
+            return FTQ_ERROR_OUT_OF_MEMORY;
+        bool var = (tv.fmt.flags & FTQ_FLAG_VAR_RATE) != 0;
         const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
             tv.fmt.lut_kind, tv.fmt.lut_id, tv.fmt.lut_version, tv.lut);
         w->may_have_i8_grid_overflow = false;
@@ -564,7 +564,7 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
         ftq_internal::resolve_lut_f32(&tv, lut);
         w->lut32 = allocate(c, lut.entries * 2 * sizeof(float));
         if (!w->lut32 || !w->lutHalf2)
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         auto *pairs = static_cast<float *>(w->lut32.contents);
         for (uint32_t i = 0; i < lut.entries; ++i) {
             pairs[2*i] = lut.a[i];
@@ -581,17 +581,17 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
 
 ftq_status ftq_metal_set_encoder(ftq_metal_ctx *c, void *mtl_cmd_buf, void *mtl_compute_encoder, uint32_t is_concurrent) {
     if (!c || !mtl_cmd_buf)
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     @autoreleasepool {
         Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
         if (cmd.device != c->device)
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         id<MTLComputeCommandEncoder> enc =
             mtl_compute_encoder ? (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder : nil;
         if (enc && enc.device != c->device)
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         if (!c->scratch_pool)
-            return FTQ_E_BACKEND;
+            return FTQ_ERROR_BACKEND;
         std::shared_ptr<ScratchPool> pool = c->scratch_pool;
         bool need_handler = false;
         FTQCmdScratchBatch *batch = nil;

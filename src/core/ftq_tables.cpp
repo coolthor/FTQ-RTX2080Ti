@@ -206,16 +206,16 @@ FTQ_API const char *ftq_version_string(void) { return "1.0.0"; }
 FTQ_API const char *ftq_strerror(ftq_status s) {
     switch (s) {
         case FTQ_OK:                 return "ok";
-        case FTQ_E_INVALID_ARG:      return "invalid argument";
-        case FTQ_E_ABI_MISMATCH:     return "ABI version or struct_size mismatch";
-        case FTQ_E_BAD_RATE:         return "unsupported rate_q3 (must be 8..64)";
-        case FTQ_E_BAD_SHAPE:        return "invalid tensor shape";
-        case FTQ_E_BUFFER_TOO_SMALL: return "destination buffer too small";
-        case FTQ_E_BAD_ALIGNMENT:    return "buffer alignment error";
-        case FTQ_E_CORRUPT:          return "corrupt or inconsistent FTQ payload";
-        case FTQ_E_UNSUPPORTED:      return "unsupported option or backend";
-        case FTQ_E_OUT_OF_MEMORY:    return "out of memory";
-        case FTQ_E_BACKEND:          return "GPU backend error";
+        case FTQ_ERROR_INVALID_ARG:      return "invalid argument";
+        case FTQ_ERROR_ABI_MISMATCH:     return "ABI version or struct_size mismatch";
+        case FTQ_ERROR_BAD_RATE:         return "unsupported rate_q3 (must be 8..64)";
+        case FTQ_ERROR_BAD_SHAPE:        return "invalid tensor shape";
+        case FTQ_ERROR_BUFFER_TOO_SMALL: return "destination buffer too small";
+        case FTQ_ERROR_BAD_ALIGNMENT:    return "buffer alignment error";
+        case FTQ_ERROR_CORRUPT:          return "corrupt or inconsistent FTQ payload";
+        case FTQ_ERROR_UNSUPPORTED:      return "unsupported option or backend";
+        case FTQ_ERROR_OUT_OF_MEMORY:    return "out of memory";
+        case FTQ_ERROR_BACKEND:          return "GPU backend error";
         default:                     return "unknown error";
     }
 }
@@ -278,8 +278,8 @@ FTQ_API void ftq_encode_opts_init(ftq_encode_opts *opts) {
 }
 
 FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {
-    if (!out_spec) return FTQ_E_INVALID_ARG;
-    if (rate_q3 < FTQ_RATE_Q3_MIN || rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_E_BAD_RATE;
+    if (!out_spec) return FTQ_ERROR_INVALID_ARG;
+    if (rate_q3 < FTQ_RATE_Q3_MIN || rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_ERROR_BAD_RATE;
     uint8_t fb = (rate_q3 < 24u) ? 0u : (uint8_t)((rate_q3 - 16u) / 8u);
     uint8_t nc = (uint8_t)((rate_q3 - 8u * fb) * 2u);
     out_spec->rate_q3 = rate_q3;
@@ -293,30 +293,30 @@ FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {
 }
 
 FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt) {
-    if (!fmt) return FTQ_E_INVALID_ARG;
+    if (!fmt) return FTQ_ERROR_INVALID_ARG;
     if (fmt->struct_size != sizeof(ftq_format) || fmt->abi_version != FTQ_ABI_VERSION)
-        return FTQ_E_ABI_MISMATCH;
-    if (fmt->rows == 0u || fmt->cols == 0u) return FTQ_E_BAD_SHAPE;
-    if ((fmt->flags & ~(FTQ_F_ROT_BOTH_128 | FTQ_F_VAR_RATE | FTQ_F_CUSTOM_LUT)) != 0u)
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_ABI_MISMATCH;
+    if (fmt->rows == 0u || fmt->cols == 0u) return FTQ_ERROR_BAD_SHAPE;
+    if ((fmt->flags & ~(FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE | FTQ_FLAG_CUSTOM_LUT)) != 0u)
+        return FTQ_ERROR_UNSUPPORTED;
     uint32_t pr = ftq_internal::padded_rows_for(*fmt);
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
-    if (pr == 0u || pc == 0u) return FTQ_E_BAD_SHAPE;
-    if (ftq_lut_byte_size(fmt->lut_kind) == 0u) return FTQ_E_UNSUPPORTED;
-    if (fmt->flags & FTQ_F_CUSTOM_LUT) {
+    if (pr == 0u || pc == 0u) return FTQ_ERROR_BAD_SHAPE;
+    if (ftq_lut_byte_size(fmt->lut_kind) == 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (fmt->flags & FTQ_FLAG_CUSTOM_LUT) {
         if (fmt->lut_id != FTQ_LUT_ID_CUSTOM || fmt->lut_version != FTQ_LUT_VER_CUSTOM)
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
     } else {
         if (fmt->lut_id == FTQ_LUT_ID_CUSTOM || fmt->lut_version == 0u)
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         if (!ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version))
-            return FTQ_E_UNSUPPORTED;
+            return FTQ_ERROR_UNSUPPORTED;
     }
-    if (fmt->scale_kind != FTQ_SCALE_FP16 && fmt->scale_kind != FTQ_SCALE_FP32) return FTQ_E_UNSUPPORTED;
-    if (!(fmt->flags & FTQ_F_VAR_RATE)) {
-        if (fmt->rate_q3 < FTQ_RATE_Q3_MIN || fmt->rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_E_BAD_RATE;
+    if (fmt->scale_kind != FTQ_SCALE_FP16 && fmt->scale_kind != FTQ_SCALE_FP32) return FTQ_ERROR_UNSUPPORTED;
+    if (!(fmt->flags & FTQ_FLAG_VAR_RATE)) {
+        if (fmt->rate_q3 < FTQ_RATE_Q3_MIN || fmt->rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_ERROR_BAD_RATE;
     }
-    if (!std::isfinite(fmt->fine_delta) || fmt->fine_delta < 0.0f) return FTQ_E_INVALID_ARG;
+    if (!std::isfinite(fmt->fine_delta) || fmt->fine_delta < 0.0f) return FTQ_ERROR_INVALID_ARG;
     return FTQ_OK;
 }
 
@@ -324,7 +324,7 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
                                     ftq_buffer_sizes *out_sizes) {
     ftq_status st = ftq_format_validate(fmt);
     if (st != FTQ_OK) return st;
-    if (!out_sizes) return FTQ_E_INVALID_ARG;
+    if (!out_sizes) return FTQ_ERROR_INVALID_ARG;
 
     uint32_t pr = ftq_internal::padded_rows_for(*fmt);
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
@@ -332,10 +332,10 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
     uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
 
     uint64_t payload_bytes = 0;
-    if (fmt->flags & FTQ_F_VAR_RATE) {
+    if (fmt->flags & FTQ_FLAG_VAR_RATE) {
         for (uint32_t tr = 0; tr < tile_rows; tr++) {
             uint16_t rq = row_rates_q3 ? row_rates_q3[tr] : fmt->rate_q3;
-            if (rq < FTQ_RATE_Q3_MIN || rq > FTQ_RATE_Q3_MAX) return FTQ_E_BAD_RATE;
+            if (rq < FTQ_RATE_Q3_MIN || rq > FTQ_RATE_Q3_MAX) return FTQ_ERROR_BAD_RATE;
             payload_bytes += (uint64_t)tiles_per_row * 4u * (uint64_t)rq;
         }
     } else {
@@ -345,23 +345,23 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
     out_sizes->payload_bytes = payload_bytes;
     out_sizes->scales_bytes = (uint64_t)pr * (fmt->scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
     out_sizes->lut_bytes = ftq_lut_byte_size(fmt->lut_kind);
-    out_sizes->signs_in_bytes = (fmt->flags & FTQ_F_ROT_IN_128) ? (pc / 8u) : 0u;
-    out_sizes->signs_out_bytes = (fmt->flags & FTQ_F_ROT_OUT_128) ? (pr / 8u) : 0u;
-    out_sizes->row_meta_entries = (fmt->flags & FTQ_F_VAR_RATE) ? tile_rows : 0u;
+    out_sizes->signs_in_bytes = (fmt->flags & FTQ_FLAG_ROT_IN_128) ? (pc / 8u) : 0u;
+    out_sizes->signs_out_bytes = (fmt->flags & FTQ_FLAG_ROT_OUT_128) ? (pr / 8u) : 0u;
+    out_sizes->row_meta_entries = (fmt->flags & FTQ_FLAG_VAR_RATE) ? tile_rows : 0u;
     out_sizes->padded_rows = pr;
     out_sizes->padded_cols = pc;
     return FTQ_OK;
 }
 
 FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
-    if (!t) return FTQ_E_INVALID_ARG;
+    if (!t) return FTQ_ERROR_INVALID_ARG;
     ftq_status st = ftq_format_validate(&t->fmt);
     if (st != FTQ_OK) return st;
-    if (!t->payload || !t->scales) return FTQ_E_INVALID_ARG;
-    if (((uintptr_t)t->payload & 3u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!t->payload || !t->scales) return FTQ_ERROR_INVALID_ARG;
+    if (((uintptr_t)t->payload & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
     const uintptr_t scale_align = (t->fmt.scale_kind == FTQ_SCALE_FP32) ? 3u : 1u;
-    if (((uintptr_t)t->scales & scale_align) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (((uintptr_t)t->scales & scale_align) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
@@ -369,59 +369,59 @@ FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
     uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
 
     uint64_t min_scales = (uint64_t)pr * (t->fmt.scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
-    if (t->scales_bytes < min_scales) return FTQ_E_CORRUPT;
+    if (t->scales_bytes < min_scales) return FTQ_ERROR_CORRUPT;
     for (uint32_t r = 0; r < pr; r++) {
         float sc = ftq_internal::load_row_scale(t, r);
-        if (!std::isfinite(sc) || sc < 0.0f) return FTQ_E_CORRUPT;
+        if (!std::isfinite(sc) || sc < 0.0f) return FTQ_ERROR_CORRUPT;
     }
-    if ((t->fmt.flags & FTQ_F_ROT_IN_128) && !t->signs_in) return FTQ_E_CORRUPT;
-    if ((t->fmt.flags & FTQ_F_ROT_OUT_128) && !t->signs_out) return FTQ_E_CORRUPT;
-    if (!t->lut) return FTQ_E_INVALID_ARG;
+    if ((t->fmt.flags & FTQ_FLAG_ROT_IN_128) && !t->signs_in) return FTQ_ERROR_CORRUPT;
+    if ((t->fmt.flags & FTQ_FLAG_ROT_OUT_128) && !t->signs_out) return FTQ_ERROR_CORRUPT;
+    if (!t->lut) return FTQ_ERROR_INVALID_ARG;
 
-    if (t->fmt.flags & FTQ_F_CUSTOM_LUT) {
+    if (t->fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
         if (!ftq_internal::is_lut_int8(t->fmt.lut_kind)) {
-            if (((uintptr_t)t->lut & 1u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+            if (((uintptr_t)t->lut & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
             uint32_t M = ftq_internal::lut_entry_count(t->fmt.lut_kind);
             const uint8_t *raw = static_cast<const uint8_t *>(t->lut);
             for (uint32_t i = 0; i < 2u * M; i++) {
                 float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(raw + 2u * i));
-                if (!std::isfinite(v)) return FTQ_E_CORRUPT;
+                if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
             }
         } else {
             uint32_t M = ftq_internal::lut_entry_count(t->fmt.lut_kind);
             const int8_t *p = static_cast<const int8_t *>(t->lut);
             for (uint32_t i = 0; i < 2u * M; i++) {
-                if (p[i] < 0) return FTQ_E_CORRUPT; /* Positive-quadrant INT8 magnitudes must be in [0..127] */
+                if (p[i] < 0) return FTQ_ERROR_CORRUPT; /* Positive-quadrant INT8 magnitudes must be in [0..127] */
             }
         }
     } else {
         const void *expected = ftq_builtin_lut_resolve(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version);
-        if (!expected) return FTQ_E_UNSUPPORTED;
+        if (!expected) return FTQ_ERROR_UNSUPPORTED;
         size_t lb = ftq_lut_byte_size(t->fmt.lut_kind);
         if (!ftq_internal::is_lut_int8(t->fmt.lut_kind) && (((uintptr_t)t->lut & 1u) != 0u))
-            return FTQ_E_BAD_ALIGNMENT;
+            return FTQ_ERROR_BAD_ALIGNMENT;
         if (t->lut != expected && std::memcmp(t->lut, expected, lb) != 0)
-            return FTQ_E_CORRUPT;
+            return FTQ_ERROR_CORRUPT;
     }
 
-    if (t->fmt.flags & FTQ_F_VAR_RATE) {
-        if (!t->row_meta) return FTQ_E_CORRUPT;
-        if (((uintptr_t)t->row_meta & (alignof(ftq_row_meta) - 1u)) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
+        if (!t->row_meta) return FTQ_ERROR_CORRUPT;
+        if (((uintptr_t)t->row_meta & (alignof(ftq_row_meta) - 1u)) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
         uint64_t expect_off = 0;
         for (uint32_t tr = 0; tr < tile_rows; tr++) {
             ftq_row_meta rm{};
             std::memcpy(&rm, reinterpret_cast<const uint8_t *>(t->row_meta) + (size_t)tr * sizeof(ftq_row_meta),
                         sizeof(ftq_row_meta));
-            if (rm.reserved[0] != 0u || rm.reserved[1] != 0u) return FTQ_E_CORRUPT;
-            if (rm.rate_q3 < FTQ_RATE_Q3_MIN || rm.rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_E_CORRUPT;
-            if (!std::isfinite(rm.fine_delta) || rm.fine_delta < 0.0f) return FTQ_E_CORRUPT;
-            if (rm.byte_offset != expect_off) return FTQ_E_CORRUPT;
+            if (rm.reserved[0] != 0u || rm.reserved[1] != 0u) return FTQ_ERROR_CORRUPT;
+            if (rm.rate_q3 < FTQ_RATE_Q3_MIN || rm.rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_ERROR_CORRUPT;
+            if (!std::isfinite(rm.fine_delta) || rm.fine_delta < 0.0f) return FTQ_ERROR_CORRUPT;
+            if (rm.byte_offset != expect_off) return FTQ_ERROR_CORRUPT;
             expect_off += (uint64_t)tiles_per_row * 4u * (uint64_t)rm.rate_q3;
         }
-        if (t->payload_bytes < expect_off) return FTQ_E_CORRUPT;
+        if (t->payload_bytes < expect_off) return FTQ_ERROR_CORRUPT;
     } else {
         uint64_t need = (uint64_t)tile_rows * (uint64_t)tiles_per_row * 4u * (uint64_t)t->fmt.rate_q3;
-        if (t->payload_bytes < need) return FTQ_E_CORRUPT;
+        if (t->payload_bytes < need) return FTQ_ERROR_CORRUPT;
     }
     return FTQ_OK;
 }
@@ -439,7 +439,7 @@ static uint64_t exact_payload_bytes(const ftq_tensor *t) {
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
     uint32_t tile_rows = pr / FTQ_TILE_DIM;
     uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
-    if (t->fmt.flags & FTQ_F_VAR_RATE) {
+    if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         uint64_t total = 0;
         for (uint32_t tr = 0; tr < tile_rows; tr++)
             total += (uint64_t)tiles_per_row * 4u * (uint64_t)t->row_meta[tr].rate_q3;
@@ -456,20 +456,20 @@ static uint64_t exact_scales_bytes(const ftq_tensor *t) {
 FTQ_API ftq_status ftq_blob_size(const ftq_tensor *t, uint64_t *out_bytes) {
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK) return st;
-    if (!out_bytes) return FTQ_E_INVALID_ARG;
+    if (!out_bytes) return FTQ_ERROR_INVALID_ARG;
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
     uint64_t pb = exact_payload_bytes(t);
     uint64_t sb = exact_scales_bytes(t);
     uint64_t off = 64u;
-    if (!add_align16_u64(off, pb)) return FTQ_E_BAD_SHAPE;
-    if (!add_align16_u64(off, sb)) return FTQ_E_BAD_SHAPE;
-    if ((t->fmt.flags & FTQ_F_CUSTOM_LUT) && !add_align16_u64(off, ftq_lut_byte_size(t->fmt.lut_kind)))
-        return FTQ_E_BAD_SHAPE;
-    if ((t->fmt.flags & FTQ_F_ROT_IN_128) && !add_align16_u64(off, pc / 8u)) return FTQ_E_BAD_SHAPE;
-    if ((t->fmt.flags & FTQ_F_ROT_OUT_128) && !add_align16_u64(off, pr / 8u)) return FTQ_E_BAD_SHAPE;
-    if ((t->fmt.flags & FTQ_F_VAR_RATE) && !add_align16_u64(off, (uint64_t)(pr / FTQ_TILE_DIM) * sizeof(ftq_row_meta)))
-        return FTQ_E_BAD_SHAPE;
+    if (!add_align16_u64(off, pb)) return FTQ_ERROR_BAD_SHAPE;
+    if (!add_align16_u64(off, sb)) return FTQ_ERROR_BAD_SHAPE;
+    if ((t->fmt.flags & FTQ_FLAG_CUSTOM_LUT) && !add_align16_u64(off, ftq_lut_byte_size(t->fmt.lut_kind)))
+        return FTQ_ERROR_BAD_SHAPE;
+    if ((t->fmt.flags & FTQ_FLAG_ROT_IN_128) && !add_align16_u64(off, pc / 8u)) return FTQ_ERROR_BAD_SHAPE;
+    if ((t->fmt.flags & FTQ_FLAG_ROT_OUT_128) && !add_align16_u64(off, pr / 8u)) return FTQ_ERROR_BAD_SHAPE;
+    if ((t->fmt.flags & FTQ_FLAG_VAR_RATE) && !add_align16_u64(off, (uint64_t)(pr / FTQ_TILE_DIM) * sizeof(ftq_row_meta)))
+        return FTQ_ERROR_BAD_SHAPE;
     *out_bytes = off;
     return FTQ_OK;
 }
@@ -478,17 +478,17 @@ FTQ_API ftq_status ftq_blob_write(const ftq_tensor *t, uint8_t *dst, uint64_t ds
     uint64_t need = 0;
     ftq_status st = ftq_blob_size(t, &need);
     if (st != FTQ_OK) return st;
-    if (!dst || dst_cap < need) return FTQ_E_BUFFER_TOO_SMALL;
+    if (!dst || dst_cap < need) return FTQ_ERROR_BUFFER_TOO_SMALL;
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
     uint64_t pb = exact_payload_bytes(t);
     uint64_t sb = exact_scales_bytes(t);
-    const bool has_custom_lut = (t->fmt.flags & FTQ_F_CUSTOM_LUT) != 0u;
+    const bool has_custom_lut = (t->fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
     size_t lb = has_custom_lut ? ftq_lut_byte_size(t->fmt.lut_kind) : 0u;
-    uint64_t sin_b  = (t->fmt.flags & FTQ_F_ROT_IN_128)  ? (pc / 8u) : 0u;
-    uint64_t sout_b = (t->fmt.flags & FTQ_F_ROT_OUT_128) ? (pr / 8u) : 0u;
-    uint64_t rm_b   = (t->fmt.flags & FTQ_F_VAR_RATE)    ? (uint64_t)(pr / FTQ_TILE_DIM) * sizeof(ftq_row_meta) : 0u;
+    uint64_t sin_b  = (t->fmt.flags & FTQ_FLAG_ROT_IN_128)  ? (pc / 8u) : 0u;
+    uint64_t sout_b = (t->fmt.flags & FTQ_FLAG_ROT_OUT_128) ? (pr / 8u) : 0u;
+    uint64_t rm_b   = (t->fmt.flags & FTQ_FLAG_VAR_RATE)    ? (uint64_t)(pr / FTQ_TILE_DIM) * sizeof(ftq_row_meta) : 0u;
 
     /* Reject destination aliasing with any source segment before zeroing dst */
     if (ftq_internal::ranges_overlap(dst, need, t->payload, pb) ||
@@ -497,7 +497,7 @@ FTQ_API ftq_status ftq_blob_write(const ftq_tensor *t, uint8_t *dst, uint64_t ds
         (sin_b && ftq_internal::ranges_overlap(dst, need, t->signs_in, sin_b)) ||
         (sout_b && ftq_internal::ranges_overlap(dst, need, t->signs_out, sout_b)) ||
         (rm_b && ftq_internal::ranges_overlap(dst, need, t->row_meta, rm_b))) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
 
     std::memset(dst, 0, (size_t)need);
@@ -544,7 +544,7 @@ FTQ_API ftq_status ftq_blob_write(const ftq_tensor *t, uint8_t *dst, uint64_t ds
 FTQ_API ftq_status ftq_tensor_from_sections(const ftq_format *fmt,
                                             const ftq_section_spans *spans,
                                             ftq_tensor *out) {
-    if (!fmt || !spans || !out) return FTQ_E_INVALID_ARG;
+    if (!fmt || !spans || !out) return FTQ_ERROR_INVALID_ARG;
     ftq_status st = ftq_format_validate(fmt);
     if (st != FTQ_OK) return st;
 
@@ -552,8 +552,8 @@ FTQ_API ftq_status ftq_tensor_from_sections(const ftq_format *fmt,
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
     uint32_t tile_rows = pr / FTQ_TILE_DIM;
     uint64_t need_scales = (uint64_t)pr * (fmt->scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
-    if (!spans->payload || !spans->scales) return FTQ_E_INVALID_ARG;
-    if (spans->scales_bytes != need_scales) return FTQ_E_CORRUPT;
+    if (!spans->payload || !spans->scales) return FTQ_ERROR_INVALID_ARG;
+    if (spans->scales_bytes != need_scales) return FTQ_ERROR_CORRUPT;
 
     std::memset(out, 0, sizeof(*out));
     out->fmt = *fmt;
@@ -562,42 +562,42 @@ FTQ_API ftq_status ftq_tensor_from_sections(const ftq_format *fmt,
     out->scales = spans->scales;
     out->scales_bytes = spans->scales_bytes;
 
-    if (fmt->flags & FTQ_F_CUSTOM_LUT) {
+    if (fmt->flags & FTQ_FLAG_CUSTOM_LUT) {
         size_t lb = ftq_lut_byte_size(fmt->lut_kind);
-        if (!spans->lut || spans->lut_bytes != lb) return FTQ_E_CORRUPT;
+        if (!spans->lut || spans->lut_bytes != lb) return FTQ_ERROR_CORRUPT;
         out->lut = spans->lut;
     } else {
         const void *builtin = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
-        if (!builtin) return FTQ_E_UNSUPPORTED;
+        if (!builtin) return FTQ_ERROR_UNSUPPORTED;
         if (spans->lut || spans->lut_bytes != 0u) {
             size_t lb = ftq_lut_byte_size(fmt->lut_kind);
-            if (!spans->lut || spans->lut_bytes != lb) return FTQ_E_CORRUPT;
+            if (!spans->lut || spans->lut_bytes != lb) return FTQ_ERROR_CORRUPT;
             out->lut = spans->lut;
         } else {
             out->lut = builtin;
         }
     }
 
-    if (fmt->flags & FTQ_F_ROT_IN_128) {
-        if (!spans->signs_in || spans->signs_in_bytes != (uint64_t)(pc / 8u)) return FTQ_E_CORRUPT;
+    if (fmt->flags & FTQ_FLAG_ROT_IN_128) {
+        if (!spans->signs_in || spans->signs_in_bytes != (uint64_t)(pc / 8u)) return FTQ_ERROR_CORRUPT;
         out->signs_in = static_cast<const uint8_t *>(spans->signs_in);
     } else if (spans->signs_in || spans->signs_in_bytes != 0u) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
 
-    if (fmt->flags & FTQ_F_ROT_OUT_128) {
-        if (!spans->signs_out || spans->signs_out_bytes != (uint64_t)(pr / 8u)) return FTQ_E_CORRUPT;
+    if (fmt->flags & FTQ_FLAG_ROT_OUT_128) {
+        if (!spans->signs_out || spans->signs_out_bytes != (uint64_t)(pr / 8u)) return FTQ_ERROR_CORRUPT;
         out->signs_out = static_cast<const uint8_t *>(spans->signs_out);
     } else if (spans->signs_out || spans->signs_out_bytes != 0u) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
 
-    if (fmt->flags & FTQ_F_VAR_RATE) {
+    if (fmt->flags & FTQ_FLAG_VAR_RATE) {
         uint64_t need_rm = (uint64_t)tile_rows * sizeof(ftq_row_meta);
-        if (!spans->row_meta || spans->row_meta_bytes != need_rm) return FTQ_E_CORRUPT;
+        if (!spans->row_meta || spans->row_meta_bytes != need_rm) return FTQ_ERROR_CORRUPT;
         out->row_meta = static_cast<const ftq_row_meta *>(spans->row_meta);
     } else if (spans->row_meta || spans->row_meta_bytes != 0u) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
 
     st = ftq_tensor_validate(out);
@@ -607,23 +607,23 @@ FTQ_API ftq_status ftq_tensor_from_sections(const ftq_format *fmt,
     }
     if (out->payload_bytes != exact_payload_bytes(out)) {
         std::memset(out, 0, sizeof(*out));
-        return FTQ_E_CORRUPT;
+        return FTQ_ERROR_CORRUPT;
     }
     return FTQ_OK;
 }
 
 FTQ_API ftq_status ftq_blob_parse_header(const uint8_t hdr64[64], uint64_t blob_bytes,
                                          ftq_blob_layout *out) {
-    if (!hdr64 || !out || blob_bytes < 64u) return FTQ_E_CORRUPT;
+    if (!hdr64 || !out || blob_bytes < 64u) return FTQ_ERROR_CORRUPT;
     ftq_status st = ftq_internal::parse_blob_header_bounded(hdr64, blob_bytes, out);
     if (st != FTQ_OK) return st;
-    if (out->blob_bytes != blob_bytes) return FTQ_E_CORRUPT;
+    if (out->blob_bytes != blob_bytes) return FTQ_ERROR_CORRUPT;
     return FTQ_OK;
 }
 
 FTQ_API ftq_status ftq_blob_read(const uint8_t *blob, uint64_t blob_bytes, ftq_tensor *out) {
-    if (!blob || !out || blob_bytes < 64u) return FTQ_E_CORRUPT;
-    if (((uintptr_t)blob & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!blob || !out || blob_bytes < 64u) return FTQ_ERROR_CORRUPT;
+    if (((uintptr_t)blob & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
     ftq_blob_layout lay{};
     ftq_status st = ftq_blob_parse_header(blob, blob_bytes, &lay);
@@ -634,7 +634,7 @@ FTQ_API ftq_status ftq_blob_read(const uint8_t *blob, uint64_t blob_bytes, ftq_t
     uint32_t actual_crc = ftq_internal::crc32_update(0u, blob, 56u);
     actual_crc = ftq_internal::crc32_update(actual_crc, zero4, 4u);
     actual_crc = ftq_internal::crc32_update(actual_crc, blob + 60u, (size_t)(blob_bytes - 60u));
-    if (lay.crc32 != actual_crc) return FTQ_E_CORRUPT;
+    if (lay.crc32 != actual_crc) return FTQ_ERROR_CORRUPT;
 
     ftq_section_spans sp{};
     sp.payload = blob + lay.payload_offset;

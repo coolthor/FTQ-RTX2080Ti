@@ -40,7 +40,7 @@ constexpr unsigned full = 0xffffffffu;
 
 inline ftq_status status(cudaError_t e) {
     if (e == cudaSuccess) return FTQ_OK;
-    return e == cudaErrorMemoryAllocation ? FTQ_E_OUT_OF_MEMORY : FTQ_E_BACKEND;
+    return e == cudaErrorMemoryAllocation ? FTQ_ERROR_OUT_OF_MEMORY : FTQ_ERROR_BACKEND;
 }
 
 // Every allocation has one owner, including partially constructed tensors.
@@ -59,7 +59,7 @@ template<class T> struct Buffer {
         return *this;
     }
     ftq_status alloc(size_t n) {
-        if (n > SIZE_MAX / sizeof(T)) return FTQ_E_OUT_OF_MEMORY;
+        if (n > SIZE_MAX / sizeof(T)) return FTQ_ERROR_OUT_OF_MEMORY;
         return status(cudaMalloc(reinterpret_cast<void **>(&p), n * sizeof(T)));
     }
     ftq_status upload(const T *src, size_t n) {
@@ -1968,12 +1968,12 @@ struct ftq_cuda_moe_table {
 namespace ftq_cuda_internal {
 
 inline ftq_status bind(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w, DeviceGuard &guard) {
-    if (!ctx || !w || ctx->device != w->device) return FTQ_E_INVALID_ARG;
+    if (!ctx || !w || ctx->device != w->device) return FTQ_ERROR_INVALID_ARG;
     return guard.enter(ctx->device);
 }
 
 inline ftq_status bind_moe(::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl, DeviceGuard &guard) {
-    if (!ctx || !tbl || ctx != tbl->owner_ctx || ctx->device != tbl->device) return FTQ_E_INVALID_ARG;
+    if (!ctx || !tbl || ctx != tbl->owner_ctx || ctx->device != tbl->device) return FTQ_ERROR_INVALID_ARG;
     return guard.enter(ctx->device);
 }
 

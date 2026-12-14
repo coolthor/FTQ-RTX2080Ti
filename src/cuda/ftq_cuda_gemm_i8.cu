@@ -727,7 +727,7 @@ ftq_status launch_gemm_f32_simt_strided(
         }
         return status(cudaGetLastError());
     }
-    return FTQ_E_INVALID_ARG;
+    return FTQ_ERROR_INVALID_ARG;
 }
 
 } // namespace ftq_cuda_internal
@@ -740,45 +740,45 @@ ftq_status ftq_cuda_quantize_x_i8_device(
     const void *d_x, uint32_t x_dtype, ptrdiff_t x_row_stride_bytes,
     int8_t *d_qx, float *d_x_scales, ftq_act_i8_desc *act_out_desc,
     void *cuda_stream) {
-    if (!ctx) return FTQ_E_INVALID_ARG;
+    if (!ctx) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     if (w_rot_ref) {
         FTQ_RETURN_IF_ERROR(bind(ctx, w_rot_ref, guard));
     } else {
         FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
     }
-    if (cols == 0u || (w_rot_ref && cols != w_rot_ref->fmt.cols)) return FTQ_E_BAD_SHAPE;
+    if (cols == 0u || (w_rot_ref && cols != w_rot_ref->fmt.cols)) return FTQ_ERROR_BAD_SHAPE;
 
     size_t elem_bytes = 0u;
     if (x_dtype == FTQ_ACT_DTYPE_FP32) elem_bytes = sizeof(float);
     else if (x_dtype == FTQ_ACT_DTYPE_FP16) elem_bytes = sizeof(uint16_t);
-    else return FTQ_E_UNSUPPORTED;
+    else return FTQ_ERROR_UNSUPPORTED;
 
-    if (x_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
-    if ((size_t(x_row_stride_bytes) % elem_bytes) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (x_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
+    if ((size_t(x_row_stride_bytes) % elem_bytes) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     size_t min_x_bytes = 0u;
-    if (!ftq_internal::safe_mul_size(size_t(cols), elem_bytes, &min_x_bytes)) return FTQ_E_BAD_SHAPE;
-    if (x_row_stride_bytes != 0 && size_t(x_row_stride_bytes) < min_x_bytes) return FTQ_E_INVALID_ARG;
+    if (!ftq_internal::safe_mul_size(size_t(cols), elem_bytes, &min_x_bytes)) return FTQ_ERROR_BAD_SHAPE;
+    if (x_row_stride_bytes != 0 && size_t(x_row_stride_bytes) < min_x_bytes) return FTQ_ERROR_INVALID_ARG;
 
-    const bool apply_rot = (w_rot_ref != nullptr) && ((w_rot_ref->fmt.flags & FTQ_F_ROT_IN_128) != 0u);
+    const bool apply_rot = (w_rot_ref != nullptr) && ((w_rot_ref->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u);
     const uint32_t out_cols = apply_rot ? w_rot_ref->pc : cols;
     const uint32_t out_domain = apply_rot ? FTQ_ACT_DOMAIN_STORED : FTQ_ACT_DOMAIN_LOGICAL;
-    if (out_cols < cols) return FTQ_E_BAD_SHAPE;
-    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+    if (out_cols < cols) return FTQ_ERROR_BAD_SHAPE;
+    if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
 
     const size_t eff_x_stride_bytes = x_row_stride_bytes ? size_t(x_row_stride_bytes) : min_x_bytes;
     uint64_t span_x = 0u, span_qx = 0u, span_xs = 0u;
     if (!strided_span_bytes(batch, eff_x_stride_bytes, min_x_bytes, &span_x) ||
         !strided_span_bytes(batch, size_t(out_cols), size_t(out_cols), &span_qx) ||
         !strided_span_bytes(batch, sizeof(float), sizeof(float), &span_xs)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     uint32_t caller_cap = 0u;
     if (act_out_desc) {
         caller_cap = act_out_desc->struct_size;
         if (caller_cap < uint32_t(sizeof(ftq_act_i8_desc)) || caller_cap > 4096u) {
-            return FTQ_E_ABI_MISMATCH;
+            return FTQ_ERROR_ABI_MISMATCH;
         }
     }
 
@@ -798,15 +798,15 @@ ftq_status ftq_cuda_quantize_x_i8_device(
         return FTQ_OK;
     }
 
-    if (!d_x || !d_qx || !d_x_scales) return FTQ_E_INVALID_ARG;
+    if (!d_x || !d_qx || !d_x_scales) return FTQ_ERROR_INVALID_ARG;
     if ((reinterpret_cast<uintptr_t>(d_x) % elem_bytes) != 0u ||
         (reinterpret_cast<uintptr_t>(d_x_scales) & 3u) != 0u) {
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
     if (ftq_internal::ranges_overlap(d_x, span_x, d_qx, span_qx) ||
         ftq_internal::ranges_overlap(d_x, span_x, d_x_scales, span_xs) ||
         ftq_internal::ranges_overlap(d_qx, span_qx, d_x_scales, span_xs)) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
 
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
@@ -841,71 +841,71 @@ ftq_status ftq_cuda_gemm_i8_device(
     float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t gemm_flags, void *cuda_stream) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
-    if (!act) return FTQ_E_INVALID_ARG;
+    if (!act) return FTQ_ERROR_INVALID_ARG;
     if (act->struct_size < uint32_t(sizeof(ftq_act_i8_desc)) || act->struct_size > 4096u) {
-        return FTQ_E_ABI_MISMATCH;
+        return FTQ_ERROR_ABI_MISMATCH;
     }
     const uint8_t *act_bytes = reinterpret_cast<const uint8_t *>(act);
     for (uint32_t i = uint32_t(sizeof(ftq_act_i8_desc)); i < act->struct_size; ++i) {
-        if (act_bytes[i] != 0u) return FTQ_E_UNSUPPORTED;
+        if (act_bytes[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     if (act->domain != FTQ_ACT_DOMAIN_LOGICAL && act->domain != FTQ_ACT_DOMAIN_STORED) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (act->group_size != 0u || act->scale_kind != FTQ_SCALE_FP32) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
 
-    const bool has_rot_in = (w->fmt.flags & FTQ_F_ROT_IN_128) != 0u;
+    const bool has_rot_in = (w->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u;
     const uint32_t domain_cols = (act->domain == FTQ_ACT_DOMAIN_STORED) ? w->pc : w->fmt.cols;
     const uint32_t effective_cols = (act->domain == FTQ_ACT_DOMAIN_STORED && has_rot_in) ? w->pc : w->fmt.cols;
     const uint64_t k_pad32_u64 = (uint64_t(w->pc) + 31ull) & ~31ull;
 
     if (act->q_row_stride_bytes != 0u && act->q_row_stride_bytes < uint64_t(domain_cols)) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
-    if (act->q_row_stride_bytes > uint64_t(SIZE_MAX)) return FTQ_E_BAD_SHAPE;
+    if (act->q_row_stride_bytes > uint64_t(SIZE_MAX)) return FTQ_ERROR_BAD_SHAPE;
     const size_t eff_q_stride_bytes = act->q_row_stride_bytes ? size_t(act->q_row_stride_bytes) : size_t(domain_cols);
 
     if (act->scale_row_stride_bytes != 0u && (act->scale_row_stride_bytes & 3u) != 0u) {
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
-    if (act->scale_row_stride_bytes > uint64_t(SIZE_MAX)) return FTQ_E_BAD_SHAPE;
+    if (act->scale_row_stride_bytes > uint64_t(SIZE_MAX)) return FTQ_ERROR_BAD_SHAPE;
     const size_t eff_xs_stride_elems = act->scale_row_stride_bytes ? size_t(act->scale_row_stride_bytes / 4u) : 1u;
 
-    if (y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
-    if ((y_row_stride_bytes & 3) != 0) return FTQ_E_BAD_ALIGNMENT;
+    if (y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
+    if ((y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.rows)
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
-    if (ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
+    if (ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_ERROR_INVALID_ARG;
 
     const uint32_t allowed = FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16 | FTQ_GEMM_STRICT_INT8;
-    if ((gemm_flags & ~allowed) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((gemm_flags & ~allowed) != 0u) return FTQ_ERROR_UNSUPPORTED;
     const bool strict_i8 = (gemm_flags & FTQ_GEMM_STRICT_INT8) != 0u;
     const bool allow_w8 = (gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u;
     const bool allow_fp16 = (gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u;
-    if (strict_i8 && !allow_w8) return FTQ_E_INVALID_ARG;
+    if (strict_i8 && !allow_w8) return FTQ_ERROR_INVALID_ARG;
 
-    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+    if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
     uint64_t span_qx = 0u, span_xs = 0u, span_y = 0u;
     if (!strided_span_bytes(batch, eff_q_stride_bytes, size_t(domain_cols), &span_qx) ||
         !strided_span_bytes(batch, eff_xs_stride_elems * sizeof(float), sizeof(float), &span_xs) ||
         !strided_span_bytes(batch, size_t(ld_y) * sizeof(float), size_t(w->fmt.rows) * sizeof(float), &span_y)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     const bool domain_matched = (act->domain == FTQ_ACT_DOMAIN_STORED) || !has_rot_in;
     const bool w8_elig = ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32_u64 <= 1048576ull);
     const bool native_eligible = w8_elig && domain_matched;
     const bool use_native = allow_w8 && native_eligible;
-    if (strict_i8 && !native_eligible) return FTQ_E_UNSUPPORTED;
+    if (strict_i8 && !native_eligible) return FTQ_ERROR_UNSUPPORTED;
 
     if (batch == 0u) return FTQ_OK;
 
-    if (!d_qx || !d_x_scales || !d_y) return FTQ_E_INVALID_ARG;
+    if (!d_qx || !d_x_scales || !d_y) return FTQ_ERROR_INVALID_ARG;
     if ((reinterpret_cast<uintptr_t>(d_x_scales) & 3u) != 0u ||
         (reinterpret_cast<uintptr_t>(d_y) & 3u) != 0u) {
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
 
     const bool overlap_y = ftq_internal::ranges_overlap(d_qx, span_qx, d_y, span_y) ||
@@ -932,7 +932,7 @@ ftq_status ftq_cuda_gemm_i8_device(
             size_t qb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(batch), size_t(k_pad32), &qb) ||
                 !align256_size(qb, &in_buf_aligned)) {
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             }
         }
     } else if (use_path_2a) {
@@ -941,7 +941,7 @@ ftq_status ftq_cuda_gemm_i8_device(
             !align256_size(qb, &in_buf_aligned) ||
             !ftq_internal::safe_mul_size(size_t(batch), sizeof(float), &scb) ||
             !align256_size(scb, &rot_sc_aligned)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     } else if (use_path_2b) {
         const unsigned nx_16 = domain_matched ? effective_cols : w->pc;
@@ -949,7 +949,7 @@ ftq_status ftq_cuda_gemm_i8_device(
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(nx_16), &elems) ||
             !ftq_internal::safe_mul_size(elems, sizeof(uint16_t), &bytes) ||
             !align256_size(bytes, &in_buf_aligned)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     } else if (!domain_matched) {
         /* Path 2c (LOGICAL + ROT_IN) transforms to IEEE binary64[batch, w->pc]. */
@@ -957,7 +957,7 @@ ftq_status ftq_cuda_gemm_i8_device(
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc), &elems) ||
             !ftq_internal::safe_mul_size(elems, sizeof(double), &bytes) ||
             !align256_size(bytes, &in_buf_aligned)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     }
 
@@ -966,21 +966,21 @@ ftq_status ftq_cuda_gemm_i8_device(
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pr), &elems) ||
             !ftq_internal::safe_mul_size(elems, sizeof(double), &bytes) ||
             !align256_size(bytes, &out_aligned)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     } else if (need_f32_alias_out) {
         size_t elems = 0u, bytes = 0u;
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->fmt.rows), &elems) ||
             !ftq_internal::safe_mul_size(elems, sizeof(float), &bytes) ||
             !align256_size(bytes, &out_aligned)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     }
 
     size_t total_scratch = 0u;
     if (!ftq_internal::safe_add_size(in_buf_aligned, rot_sc_aligned, &total_scratch) ||
         !ftq_internal::safe_add_size(total_scratch, out_aligned, &total_scratch)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     void *tmp_raw = nullptr;

@@ -9,7 +9,7 @@
 - **Complete 1.000 – 8.000 bpw Rate Coverage (`0.125 bpw` granularity)**:
   - All 57 fixed-point rates (`rate_q3 = 8..64`, `bpw = rate_q3 / 8.0`) are selectable in exact `0.125 bpw` steps across the entire `1.000–8.000 bpw` range.
   - Unified split-trellis schedule: `16×16` tiles, `V = 2` weights/step, `L = 16`-bit **tail-biting ring**, `nc = 32` (1 coarse `uint32_t` word per 16-weight row) for every integer rate `2..8 bpw` + `0..6` plane-major coalesced fine bits (`4 * rate_q3` bytes/tile, zero padding).
-  - Supports both **static-rate** tensors and **per-tile-row variable-rate** mixed precision (`FTQ_F_VAR_RATE`).
+  - Supports both **static-rate** tensors and **per-tile-row variable-rate** mixed precision (`FTQ_FLAG_VAR_RATE`).
 - **Four Symmetric Codebooks (`INT8` Exact Grid + `FP16` High-Precision)**:
   - `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): positive integer magnitudes $q \in [0, 127]$ scaled by $2^{-6}$, mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical coarse codebooks; `dequant_i8` produces exact `stored_row_scale / 64` weights on eligible tile rows without `[-127, 127]` overflow, falling back per row to `absmax / 127` when off-grid or overflowing.
   - `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw` / `rate_q3 >= 44`, 4 KB) & `FTQ_LUT_FP16_512` (2 KB): closed-form Gaussian quantile `half2` codebooks for high-precision `5.5–8.0 bpw` or FP16/BF16 Prefill. Note for raw C callers: variable-rate tensors pick default LUT from `fmt.rate_q3`, and supplying an INT8 custom LUT at `rate_q3 >= 44` requires setting `fmt.lut_kind` explicitly after `ftq_format_init`.
@@ -17,7 +17,7 @@
 - **Exact & Fast Encoders + PyTorch / Triton GPU Encoder**:
   - 2-pass full-65,536-state tail-biting Viterbi (`FTQ_QUALITY_EXACT`), plus deterministic Beam-2048 (`BALANCED`) and Beam-512 (`FAST`) presets. Note: CPU `FTQ_QUALITY_EXACT` is exhaustive (`2^16` states/step) and intended for offline quantization or small matrices; use `FTQ_QUALITY_FAST`/`BALANCED` on CPU or `ftq.encode_torch` (Triton/CUDA) for full LLM layers (e.g., `256×2304` BF16 @ 4.0 bpw exact 2-iter encodes in `~0.39 s` on RTX PRO 6000 Blackwell).
   - **PyTorch (`>=2.10`) + Triton / MPS GPU encoder** (`ftq.encode_torch`) supporting `FP32` / `BF16` / `FP16` / `FP8 (E4M3/E5M2 + block-scale)` / `MXFP4` / `NVFP4`, GPU FWHT-128, and reverse-Cholesky block-LDLQ.
-  - Optional dual-sided or single-sided **FWHT-128** orthonormal Hadamard rotation (`FTQ_F_ROT_IN_128`, `FTQ_F_ROT_OUT_128`).
+  - Optional dual-sided or single-sided **FWHT-128** orthonormal Hadamard rotation (`FTQ_FLAG_ROT_IN_128`, `FTQ_FLAG_ROT_OUT_128`).
   - Optional diagonal importance (`FTQ_WEIGHT_DIAG`, imatrix / Hessian diagonal, block-mean rotated under `ROT_IN_128`) and reverse-Cholesky block-LDLQ error feedback (`FTQ_WEIGHT_LDLQ`).
 - **Clean C11 ABI & Multi-Language Bindings**:
   - Stable **C11 public ABI** ([include/ftq/ftq.h](include/ftq/ftq.h)) + **C++17 RAII wrapper** ([include/ftq/ftq.hpp](include/ftq/ftq.hpp)).
@@ -77,7 +77,7 @@ cmake --build --preset windows-msvc-cuda -j 4
 std::vector<float> W(128 * 256), x(256), y(128);
 ftq::ThreadPool pool(4);
 auto encoded = ftq::encode_f32(W.data(), 128, 256, FTQ_BPW_4_000,
-                               0u, FTQ_QUALITY_EXACT, &pool); // add FTQ_F_ROT_BOTH_128 to opt into FWHT-128
+                               0u, FTQ_QUALITY_EXACT, &pool); // add FTQ_FLAG_ROT_BOTH_128 to opt into FWHT-128
 auto tv = encoded.view();
 ftq::check(ftq_gemv_f32(&tv, x.data(), y.data(), nullptr));
 ```

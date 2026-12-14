@@ -90,28 +90,28 @@ extern "C" {
 
 typedef int32_t ftq_status;
 
-#define FTQ_OK                   0
-#define FTQ_E_INVALID_ARG       -1
-#define FTQ_E_ABI_MISMATCH      -2
-#define FTQ_E_BAD_RATE          -3
-#define FTQ_E_BAD_SHAPE         -4
-#define FTQ_E_BUFFER_TOO_SMALL  -5
-#define FTQ_E_BAD_ALIGNMENT     -6
-#define FTQ_E_CORRUPT           -7
-#define FTQ_E_UNSUPPORTED       -8
-#define FTQ_E_OUT_OF_MEMORY     -9
-#define FTQ_E_BACKEND           -10
+#define FTQ_OK                       0
+#define FTQ_ERROR_INVALID_ARG       -1
+#define FTQ_ERROR_ABI_MISMATCH      -2
+#define FTQ_ERROR_BAD_RATE          -3
+#define FTQ_ERROR_BAD_SHAPE         -4
+#define FTQ_ERROR_BUFFER_TOO_SMALL  -5
+#define FTQ_ERROR_BAD_ALIGNMENT     -6
+#define FTQ_ERROR_CORRUPT           -7
+#define FTQ_ERROR_UNSUPPORTED       -8
+#define FTQ_ERROR_OUT_OF_MEMORY     -9
+#define FTQ_ERROR_BACKEND           -10
 
 /* ========================================================================= */
 /* Enumerations & Flags                                                      */
 /* ========================================================================= */
 
 /* Format flags (bitmask in ftq_format.flags) */
-#define FTQ_F_ROT_IN_128     (1u << 0)  /* Input-side 128-pt FWHT + signs */
-#define FTQ_F_ROT_OUT_128    (1u << 1)  /* Output-side 128-pt FWHT + signs */
-#define FTQ_F_ROT_BOTH_128   (FTQ_F_ROT_IN_128 | FTQ_F_ROT_OUT_128)
-#define FTQ_F_VAR_RATE       (1u << 2)  /* Per-tile-row variable rate via row_meta */
-#define FTQ_F_CUSTOM_LUT     (1u << 3)  /* Tensor carries a custom LUT (size per ftq_lut_byte_size(lut_kind)) */
+#define FTQ_FLAG_ROT_IN_128     (1u << 0)  /* Input-side 128-pt FWHT + signs */
+#define FTQ_FLAG_ROT_OUT_128    (1u << 1)  /* Output-side 128-pt FWHT + signs */
+#define FTQ_FLAG_ROT_BOTH_128   (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)
+#define FTQ_FLAG_VAR_RATE       (1u << 2)  /* Per-tile-row variable rate via row_meta */
+#define FTQ_FLAG_CUSTOM_LUT     (1u << 3)  /* Tensor carries a custom LUT (size per ftq_lut_byte_size(lut_kind)) */
 
 /* LUT storage dtype (positive-quadrant magnitude pairs, signs folded via hash XOR 0x80008000u).
  * INT8 kinds store exact integer magnitudes in [0, 127]; decoded values are q_i8 * (1/64) in
@@ -132,9 +132,9 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
 /* Explicit codebook provenance (lut_id + lut_version in ftq_format and 64B .ftq header).
  * Built-in codebooks are always identified explicitly by (lut_kind, lut_id, lut_version) in the header
  * (zero blob table overhead) while ftq_tensor.lut always points to the resolved non-NULL table in memory.
- * Custom / empirical / learned codebooks use lut_id = FTQ_LUT_ID_CUSTOM, lut_version = 0, FTQ_F_CUSTOM_LUT,
+ * Custom / empirical / learned codebooks use lut_id = FTQ_LUT_ID_CUSTOM, lut_version = 0, FTQ_FLAG_CUSTOM_LUT,
  * and embed their table bytes in the .ftq [lut] section. */
-#define FTQ_LUT_ID_CUSTOM    0u  /* Embedded custom / empirical / learned LUT (requires FTQ_F_CUSTOM_LUT) */
+#define FTQ_LUT_ID_CUSTOM    0u  /* Embedded custom / empirical / learned LUT (requires FTQ_FLAG_CUSTOM_LUT) */
 #define FTQ_LUT_ID_GAUSS_FIB 1u  /* Built-in closed-form Gaussian golden-ratio positive-quadrant pair codebook */
 
 #define FTQ_LUT_VER_CUSTOM   0u  /* Required lut_version when lut_id == FTQ_LUT_ID_CUSTOM */
@@ -253,17 +253,17 @@ typedef struct ftq_format {
     uint32_t abi_version;     /* Must equal FTQ_ABI_VERSION */
     uint32_t rows;            /* Logical output features (N) */
     uint32_t cols;            /* Logical input features (K) */
-    uint32_t flags;           /* FTQ_F_* bitmask */
-    uint16_t rate_q3;         /* Static rate_q3 (8..64), or mean target if FTQ_F_VAR_RATE */
+    uint32_t flags;           /* FTQ_FLAG_* bitmask */
+    uint16_t rate_q3;         /* Static rate_q3 (8..64), or mean target if FTQ_FLAG_VAR_RATE */
     uint8_t  lut_kind;        /* FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, or FTQ_LUT_FP16_512 */
     uint8_t  scale_kind;      /* FTQ_SCALE_FP16 or FTQ_SCALE_FP32 */
-    float    fine_delta;      /* Static fine step (0.0f = canonical default; ignored when FTQ_F_VAR_RATE uses row_meta[tr].fine_delta) */
+    float    fine_delta;      /* Static fine step (0.0f = canonical default; ignored when FTQ_FLAG_VAR_RATE uses row_meta[tr].fine_delta) */
     uint16_t lut_id;          /* Explicit codebook ID: FTQ_LUT_ID_GAUSS_FIB (1) or FTQ_LUT_ID_CUSTOM (0) */
     uint16_t lut_version;     /* Explicit codebook revision: FTQ_LUT_VER_V1 (1) for built-in, 0 for custom */
 } ftq_format;
 
 /* Per-tile-row metadata (16 bytes, fixed POD).
- * Required for FTQ_F_VAR_RATE (num_tile_rows entries); ignored when FTQ_F_VAR_RATE is unset. */
+ * Required for FTQ_FLAG_VAR_RATE (num_tile_rows entries); ignored when FTQ_FLAG_VAR_RATE is unset. */
 typedef struct ftq_row_meta {
     uint64_t byte_offset;     /* Byte offset into payload for this tile-row's tiles */
     float    fine_delta;      /* Fine step for this tile-row (0.0f = canonical default when fine_bits > 0, or 0.0f when fine_bits == 0) */
@@ -281,7 +281,7 @@ typedef struct ftq_tensor {
     const void         *lut;            /* Non-NULL active LUT: resolved built-in pointer (ftq_builtin_lut_resolve) or custom LUT buffer */
     const uint8_t      *signs_in;       /* Packed bit signs (padded_cols / 8 bytes), if ROT_IN_128 */
     const uint8_t      *signs_out;      /* Packed bit signs (padded_rows / 8 bytes), if ROT_OUT_128 */
-    const ftq_row_meta *row_meta;       /* num_tile_rows entries when FTQ_F_VAR_RATE is set (ignored for static rate; may be NULL) */
+    const ftq_row_meta *row_meta;       /* num_tile_rows entries when FTQ_FLAG_VAR_RATE is set (ignored for static rate; may be NULL) */
 } ftq_tensor;
 
 /* ========================================================================= */
@@ -313,7 +313,7 @@ typedef struct ftq_encode_opts {
     uint32_t        struct_size;       /* Must equal sizeof(ftq_encode_opts) */
     uint32_t        quality;           /* FTQ_QUALITY_* */
     uint32_t        weight_kind;       /* FTQ_WEIGHT_* */
-    uint32_t        fit_custom_lut;    /* Non-zero: fit per-tensor empirical quantile LUT (sets FTQ_F_CUSTOM_LUT) */
+    uint32_t        fit_custom_lut;    /* Non-zero: fit per-tensor empirical quantile LUT (sets FTQ_FLAG_CUSTOM_LUT) */
     const float    *weights_imp;       /* Importance / Hessian per weight_kind, or NULL */
     const uint16_t *row_rates_q3;      /* Optional per-tile-row rate_q3[num_tile_rows] for VAR_RATE */
     uint64_t        sign_seed;         /* Deterministic seed for FWHT sign generation (if signs not pre-supplied) */
@@ -330,11 +330,11 @@ typedef struct ftq_encode_out {
     uint64_t      scales_bytes;        /* Out: bytes written */
     void         *lut_out;             /* Optional: buffer of ftq_lut_byte_size(fmt->lut_kind) bytes if fit_custom_lut != 0 */
     uint64_t      lut_cap;
-    uint8_t      *signs_in;            /* Caller-allocated if FTQ_F_ROT_IN_128 */
+    uint8_t      *signs_in;            /* Caller-allocated if FTQ_FLAG_ROT_IN_128 */
     uint64_t      signs_in_cap;
-    uint8_t      *signs_out;           /* Caller-allocated if FTQ_F_ROT_OUT_128 */
+    uint8_t      *signs_out;           /* Caller-allocated if FTQ_FLAG_ROT_OUT_128 */
     uint64_t      signs_out_cap;
-    ftq_row_meta *row_meta;            /* Caller-allocated if FTQ_F_VAR_RATE */
+    ftq_row_meta *row_meta;            /* Caller-allocated if FTQ_FLAG_VAR_RATE */
     uint64_t      row_meta_cap;        /* Capacity in number of ftq_row_meta entries */
     float         fitted_fine_delta;   /* Out: optimal tensor fine_delta (copy into fmt.fine_delta) */
 } ftq_encode_out;
@@ -372,7 +372,7 @@ FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt);
 FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *tensor);
 
 /* Query exact buffer sizes required for encoding / storing a tensor.
- * For FTQ_F_VAR_RATE, pass row_rates_q3[num_tile_rows] (or NULL for upper bound using fmt->rate_q3). */
+ * For FTQ_FLAG_VAR_RATE, pass row_rates_q3[num_tile_rows] (or NULL for upper bound using fmt->rate_q3). */
 FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3,
                                     ftq_buffer_sizes *out_sizes);
 
@@ -444,7 +444,7 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  * flags == 0: F32 activations and F32 accumulation at every batch size (matches ftq_gemm_f32).
  * FTQ_GEMM_ALLOW_FP16:  allows FP16 activation conversion & FP16 Tensor Core MMA when safe.
  *                       In ftq_cuda_gemm_f32_device / ftq_cuda_moe_gemm_f32_device, rows whose input
- *                       (or post-FWHT bound under FTQ_F_ROT_IN_128) could exceed FP16 max (65504)
+ *                       (or post-FWHT bound under FTQ_FLAG_ROT_IN_128) could exceed FP16 max (65504)
  *                       automatically apply an exact power-of-two per-row scale so arbitrary finite F32
  *                       inputs do not overflow. Omit only for strict unscaled FP32 rounding.
  * FTQ_GEMM_ALLOW_W8A8:   allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
@@ -452,7 +452,7 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  * FTQ_GEMM_STRICT_INT8:  dense ftq_cuda_gemm_i8_device only; requires FTQ_GEMM_ALLOW_W8A8 and forbids
  *                        dequant/requant fallbacks (byte repack/zero-pad allowed). Rejected on F32/F16/MoE.
  * FTQ_MOE_SKIP_MISSING:  MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
- * Unknown or inapplicable bits return FTQ_E_UNSUPPORTED. */
+ * Unknown or inapplicable bits return FTQ_ERROR_UNSUPPORTED. */
 #define FTQ_GEMM_DEFAULT      0u
 #define FTQ_GEMM_ALLOW_W8A8   (1u << 0)
 #define FTQ_MOE_SKIP_MISSING  (1u << 1)
@@ -471,12 +471,12 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  * Initialize with ftq_act_i8_desc_init() (or set both struct_size = sizeof(ftq_act_i8_desc)
  * and scale_kind = FTQ_SCALE_FP32; plain zero-initialization is rejected). Strides are BYTE strides (0 = tight). */
 typedef struct ftq_act_i8_desc {
-    uint32_t struct_size;            /* [32, 4096] -> else FTQ_E_ABI_MISMATCH; input non-zero tail -> UNSUPPORTED */
+    uint32_t struct_size;            /* [32, 4096] -> else FTQ_ERROR_ABI_MISMATCH; input non-zero tail -> UNSUPPORTED */
     uint32_t domain;                 /* FTQ_ACT_DOMAIN_LOGICAL or FTQ_ACT_DOMAIN_STORED */
-    uint32_t group_size;             /* v1: 0 only (per-token); non-zero -> FTQ_E_UNSUPPORTED */
-    uint32_t scale_kind;             /* v1: FTQ_SCALE_FP32 (=1) only; other -> FTQ_E_UNSUPPORTED */
+    uint32_t group_size;             /* v1: 0 only (per-token); non-zero -> FTQ_ERROR_UNSUPPORTED */
+    uint32_t scale_kind;             /* v1: FTQ_SCALE_FP32 (=1) only; other -> FTQ_ERROR_UNSUPPORTED */
     uint64_t q_row_stride_bytes;     /* 0 = tight (LOGICAL: cols; STORED: padded_cols); non-zero < domain_cols -> INVALID_ARG */
-    uint64_t scale_row_stride_bytes; /* 0 = tight (4B); non-zero not divisible by 4 -> FTQ_E_BAD_ALIGNMENT */
+    uint64_t scale_row_stride_bytes; /* 0 = tight (4B); non-zero not divisible by 4 -> FTQ_ERROR_BAD_ALIGNMENT */
 } ftq_act_i8_desc;                   /* 32 bytes, no padding */
 
 static inline void ftq_act_i8_desc_init(ftq_act_i8_desc *desc) {
@@ -493,7 +493,7 @@ static inline void ftq_act_i8_desc_init(ftq_act_i8_desc *desc) {
  * Zero-initialize, then set struct_size = sizeof(ftq_moe_gemm_desc).
  * All strides are BYTE strides (0 = tight; non-zero values must be element-size aligned). */
 typedef struct ftq_moe_gemm_desc {
-    uint32_t struct_size;            /* < 72 -> FTQ_E_ABI_MISMATCH; unknown tail bytes must be zero */
+    uint32_t struct_size;            /* < 72 -> FTQ_ERROR_ABI_MISMATCH; unknown tail bytes must be zero */
     uint32_t flags;                  /* FTQ_GEMM_* / FTQ_MOE_* */
     uint32_t n_tokens;
     uint32_t top_k;
@@ -529,11 +529,11 @@ typedef struct ftq_moe_gemm_desc {
 
 /* Post-GEMM epilogue descriptor (64 bytes, offsets 0/4/8/12/16/20/24/28/32/40/48/56).
  * Zero-initialize and set struct_size = sizeof(ftq_epilogue_desc) (or call ftq_epilogue_desc_init()).
- * bias_dtype == 0 or FTQ_ACT_DTYPE_FP32 selects float32 bias inputs; unknown flags/tail bytes -> FTQ_E_UNSUPPORTED.
+ * bias_dtype == 0 or FTQ_ACT_DTYPE_FP32 selects float32 bias inputs; unknown flags/tail bytes -> FTQ_ERROR_UNSUPPORTED.
  * For FTQ_GLU_SITU: glu_alpha is beta (must be finite and > 0.0f); glu_limit is linear_beta (must be finite and >= 0.0f;
  * 0.0f disables the linear-branch tanh). */
 typedef struct ftq_epilogue_desc {
-    uint32_t struct_size;                  /* [64, 4096] -> else FTQ_E_ABI_MISMATCH; non-zero tail -> UNSUPPORTED */
+    uint32_t struct_size;                  /* [64, 4096] -> else FTQ_ERROR_ABI_MISMATCH; non-zero tail -> UNSUPPORTED */
     uint32_t glu_op;                       /* FTQ_GLU_* */
     uint32_t flags;                        /* FTQ_EPILOGUE_* */
     uint32_t bias_kind;                    /* FTQ_BIAS_* for primary / up / residual add */
@@ -564,7 +564,7 @@ static inline void ftq_epilogue_desc_init(ftq_epilogue_desc *desc) {
 }
 
 /* Pure-F32 batched dense GEMM with optional fused bias/residual and dual/packed GLU epilogue (CPU reference). */
-FTQ_API ftq_status ftq_gemm_f32_ex(
+FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     const ftq_tensor *w,
     const ftq_tensor *w_gate,
     uint32_t batch,
@@ -589,10 +589,10 @@ FTQ_API void ftq_fwht128_f32(float *data, size_t n_blocks,
 typedef struct ftq_section_spans {
     const void *payload;          uint64_t payload_bytes;
     const void *scales;           uint64_t scales_bytes;
-    const void *lut;              uint64_t lut_bytes;       /* Required iff FTQ_F_CUSTOM_LUT; else may be NULL/0 */
-    const void *signs_in;         uint64_t signs_in_bytes;  /* Required iff FTQ_F_ROT_IN_128 */
-    const void *signs_out;        uint64_t signs_out_bytes; /* Required iff FTQ_F_ROT_OUT_128 */
-    const void *row_meta;         uint64_t row_meta_bytes;  /* Required iff FTQ_F_VAR_RATE */
+    const void *lut;              uint64_t lut_bytes;       /* Required iff FTQ_FLAG_CUSTOM_LUT; else may be NULL/0 */
+    const void *signs_in;         uint64_t signs_in_bytes;  /* Required iff FTQ_FLAG_ROT_IN_128 */
+    const void *signs_out;        uint64_t signs_out_bytes; /* Required iff FTQ_FLAG_ROT_OUT_128 */
+    const void *row_meta;         uint64_t row_meta_bytes;  /* Required iff FTQ_FLAG_VAR_RATE */
 } ftq_section_spans;
 
 /* Parsed 64-byte .ftq blob header & exact section byte offsets (for zero-copy CPU/GPU wrapping). */

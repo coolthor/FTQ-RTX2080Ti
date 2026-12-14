@@ -44,10 +44,10 @@ typedef struct ftq_cuda_device_spans {
     const uint8_t *d_payload;        uint64_t payload_bytes;
     uint64_t       tile_row_pitch_bytes; /* 0 = tightly packed; else byte stride between tile rows */
     const void    *d_scales;         uint64_t scales_bytes;   /* Device pointer (FP16 or FP32 per fmt.scale_kind) */
-    const void    *d_lut;            uint64_t lut_bytes;      /* Device pointer iff FTQ_F_CUSTOM_LUT; else NULL/0 */
-    const uint8_t *d_signs_in;       uint64_t signs_in_bytes; /* Device pointer iff FTQ_F_ROT_IN_128 */
-    const uint8_t *d_signs_out;      uint64_t signs_out_bytes;/* Device pointer iff FTQ_F_ROT_OUT_128 */
-    const void    *d_row_meta;       uint64_t row_meta_bytes; /* Device pointer iff FTQ_F_VAR_RATE */
+    const void    *d_lut;            uint64_t lut_bytes;      /* Device pointer iff FTQ_FLAG_CUSTOM_LUT; else NULL/0 */
+    const uint8_t *d_signs_in;       uint64_t signs_in_bytes; /* Device pointer iff FTQ_FLAG_ROT_IN_128 */
+    const uint8_t *d_signs_out;      uint64_t signs_out_bytes;/* Device pointer iff FTQ_FLAG_ROT_OUT_128 */
+    const void    *d_row_meta;       uint64_t row_meta_bytes; /* Device pointer iff FTQ_FLAG_VAR_RATE */
 } ftq_cuda_device_spans;
 
 /* Upload a host ftq_tensor to CUDA device memory (FTQ owns the device copies). */
@@ -151,7 +151,7 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device(
 
 /* Direct-F32 batched dense GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
  * epilogue == NULL is equivalent to ftq_cuda_gemm_f32_device (requires w_gate == d_bias == d_gate_bias == NULL). */
-FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device_ex(
+FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device_with_epilogue(
     ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, const ftq_cuda_tensor *w_gate, uint32_t batch,
     const float *d_x, ptrdiff_t x_row_stride_bytes,
     const void *d_bias, const void *d_gate_bias,
@@ -163,8 +163,8 @@ FTQ_CUDA_API ftq_status ftq_cuda_gemm_f32_device_ex(
  * per-token int8_t codes d_qx[batch, out_cols] and FP32 row scales d_x_scales[batch].
  *   w_rot_ref:
  *     - NULL: enters ctx->device (restoring caller CUDA device on return), LOGICAL domain (out_cols = cols).
- *     - non-NULL: must belong to ctx->device (else FTQ_E_INVALID_ARG) and satisfy w_rot_ref->fmt.cols == cols
- *       (else FTQ_E_BAD_SHAPE). If (w_rot_ref->fmt.flags & FTQ_F_ROT_IN_128), computes 7-stage IEEE binary64
+ *     - non-NULL: must belong to ctx->device (else FTQ_ERROR_INVALID_ARG) and satisfy w_rot_ref->fmt.cols == cols
+ *       (else FTQ_ERROR_BAD_SHAPE). If (w_rot_ref->fmt.flags & FTQ_FLAG_ROT_IN_128), computes 7-stage IEEE binary64
  *       unnormalized H128 * diag(w_rot_ref->signs_in) * pad0(x) and sets out_cols = padded_cols,
  *       domain = FTQ_ACT_DOMAIN_STORED (1/sqrt(128) is folded into row scales only); else LOGICAL, out_cols = cols.
  *   act_out_desc (optional in/out):
@@ -191,7 +191,7 @@ FTQ_CUDA_API ftq_status ftq_cuda_quantize_x_i8_device(
 /* Batched dense GEMM from pre-quantized per-token INT8 activations on device pointers: Y = X_q * W^T.
  *   d_qx / d_x_scales: d_qx may be 1B-aligned and accepts full two's-complement int8_t [-128, +127];
  *     d_x_scales must be 4B-aligned; d_qx and d_x_scales may overlap (e.g. interleaved {scale, q[]}).
- *   act: non-NULL host descriptor (input tail [32, struct_size) must be zero -> else FTQ_E_UNSUPPORTED).
+ *   act: non-NULL host descriptor (input tail [32, struct_size) must be zero -> else FTQ_ERROR_UNSUPPORTED).
  *     For FTQ_ACT_DOMAIN_STORED with ROT_IN weights, caller guarantees d_qx shares w's signs_in basis;
  *     when weights lack ROT_IN, effective_cols = cols (tail [cols, padded_cols) is ignored across all paths).
  *   d_y: 4B-aligned; may overlap d_qx or d_x_scales (writes deferred via internal scratch).
@@ -257,7 +257,7 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device(
 
 /* Routing-driven MoE GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
  * Missing slots (resolved slot < 0) zero d_y (unless FTQ_MOE_SKIP_MISSING) without reading bias/gate_bias. */
-FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device_ex(
+FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
     ftq_cuda_ctx *ctx,
     const ftq_cuda_moe_table *tbl,
     const ftq_cuda_moe_table *tbl_gate,

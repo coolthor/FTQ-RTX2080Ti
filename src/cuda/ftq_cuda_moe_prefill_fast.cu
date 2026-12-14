@@ -619,9 +619,9 @@ ftq_status launch_moe_grouped_w8a8_fast(
     const int8_t *d_qx, unsigned k_pad32, const float *d_xsc,
     float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream) {
     if (!tbl || !d_tiles || !d_bucket_begin || !d_bucket_count || !d_pair_ids || !d_qx || !d_xsc) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
-    if (!d_y_rot && !d_y) return FTQ_E_INVALID_ARG;
+    if (!d_y_rot && !d_y) return FTQ_ERROR_INVALID_ARG;
     if (g_tiles.x == 0u || g_tiles.y == 0u) return FTQ_OK;
     const PfW8Launch a{tbl->d_experts.p, tbl->d_expert_pr.p, d_tiles, d_bucket_begin, d_bucket_count,
                        d_pair_ids, top_k, n_x_slots, x_is_sorted, d_qx, k_pad32, d_xsc,
@@ -649,7 +649,7 @@ bool moe_packed_glu_prefill_supported(
 ftq_status launch_moe_grouped_packed_glu_prefill(
     const ::ftq_cuda_moe_table *tbl, const MoePrefillFastPlan &plan, const MoePrefillFastActs &acts,
     const MoePrefillFastGlu &glu, bool *handled, cudaStream_t stream) {
-    if (!handled) return FTQ_E_INVALID_ARG;
+    if (!handled) return FTQ_ERROR_INVALID_ARG;
     *handled = false;
     if (!moe_packed_glu_prefill_supported(tbl, plan.want_w8a8, plan.need_f16_mma, plan.need_simt,
                                           glu.glu_op, glu.bias_kind, glu.gate_bias_kind)) {

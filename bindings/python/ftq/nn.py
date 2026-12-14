@@ -11,8 +11,8 @@ Demonstrates the Decode (m = 1) and Rotated Prefill (m > 1) execution contracts:
     per-row absmax INT8 quantization (`absmax / 127`).
   - Decode (`batch == 1` on CPU): executes directly via native `ftq.Tensor.gemv`.
   - Prefill (`batch > 1`, or GPU): pads activations `X[M, K]` -> `[M, padded_K]`, applies input
-    FWHT-128 (if `FTQ_F_ROT_IN_128`), executes stored-domain GEMM against the FULL padded stored
-    weight matrix (`[padded_N, padded_K]`), applies output inverse FWHT-128 (if `FTQ_F_ROT_OUT_128`),
+    FWHT-128 (if `FTQ_FLAG_ROT_IN_128`), executes stored-domain GEMM against the FULL padded stored
+    weight matrix (`[padded_N, padded_K]`), applies output inverse FWHT-128 (if `FTQ_FLAG_ROT_OUT_128`),
     and crops back to `[M, N]` — matching Decode GEMV even on non-128-multiple shapes (e.g. 17x19).
 """
 
@@ -24,7 +24,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from . import FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, Tensor
+from . import FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, Tensor
 from .torch_encode import _fwht128_rows
 
 
@@ -47,8 +47,8 @@ class FTQLinear(nn.Module):
         self.ftq_tensor = ftq_tensor
         self.out_features, self.in_features = ftq_tensor.shape
         flags = int(ftq_tensor.fmt.flags)
-        self.rot_in = bool(flags & FTQ_F_ROT_IN_128)
-        self.rot_out = bool(flags & FTQ_F_ROT_OUT_128)
+        self.rot_in = bool(flags & FTQ_FLAG_ROT_IN_128)
+        self.rot_out = bool(flags & FTQ_FLAG_ROT_OUT_128)
 
         # Dequantize FULL stored padded INT8 matrix into stored-domain INT8 codes + dst_row_scales (`w_scales_padded`).
         q8_pad, sc_pad = ftq_tensor.dequant_i8(padded=True)

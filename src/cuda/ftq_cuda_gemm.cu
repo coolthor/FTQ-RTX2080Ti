@@ -1018,7 +1018,7 @@ template<bool SplitK, int H2_WARPS, class X, class Y>
 ftq_status dispatch_gemv_h2_rate(Weights v, dim3 g, const X *x, unsigned nx,
                                  Y *y, unsigned ny, cudaStream_t stream,
                                  float *splitk_partials = nullptr, uint32_t *splitk_counters = nullptr) {
-    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
     auto launch = [&](auto rate, auto lb) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
@@ -1107,7 +1107,7 @@ ftq_status launch_gemm_f16_mma(Weights v, unsigned pr, uint32_t batch,
         gemm_f16_mma<0, -1, false, N_CHUNKS><<<g, gemv_threads, 0, stream>>>(
             v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     } else {
-        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
         using Rates = std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>;
         auto launch = [&](auto rate) {
             constexpr int NC = decltype(rate)::nc;
@@ -1222,7 +1222,7 @@ ftq_status launch_gemm_w8a8_mma(Weights v, unsigned pr, uint32_t batch,
                 v, batch, q_x, qx_row_stride_bytes, x_scales, x_scale_stride_elems, x_scale_post, x_scale_post_stride_elems, y, ld_y, ny, ieee_f64_epilogue);
         }
     } else {
-        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
         using Rates = std::conditional_t<std::is_same_v<Y, float>, Rate20, Rate14>;
         auto launch = [&](auto rate) {
             constexpr int NC = decltype(rate)::nc;
@@ -1365,7 +1365,7 @@ extern "C" {
 
 ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                              const float *x, float *y) {
-    if (!x || !y) return FTQ_E_INVALID_ARG;
+    if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     Buffer<float> dx, dy;
@@ -1386,7 +1386,7 @@ ftq_status ftq_cuda_gemv_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
 
 ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                     const uint16_t *x, uint16_t *y, void *cuda_stream) {
-    if (!x || !y) return FTQ_E_INVALID_ARG;
+    if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
@@ -1454,17 +1454,17 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                     uint32_t gemm_flags, void *cuda_stream) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
-    if ((x_row_stride_bytes & 1) != 0 || (y_row_stride_bytes & 1) != 0) return FTQ_E_BAD_ALIGNMENT;
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
+    if ((x_row_stride_bytes & 1) != 0 || (y_row_stride_bytes & 1) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols)
                                                      : (x_row_stride_bytes / ptrdiff_t(sizeof(uint16_t)));
     const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.rows)
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(uint16_t)));
-    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_ERROR_INVALID_ARG;
     if (batch == 0u) return FTQ_OK;
-    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
-    if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
+    if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
+    if (!d_x || !d_y) return FTQ_ERROR_INVALID_ARG;
     if (batch == 1u) return ftq_cuda_gemv_f16_device(ctx, w, d_x, d_y, cuda_stream);
 
     size_t span_x_elems = 0, span_y_elems = 0;
@@ -1472,19 +1472,19 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         span_x_elems > SIZE_MAX - size_t(w->fmt.cols) ||
         !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y), &span_y_elems) ||
         span_y_elems > SIZE_MAX - size_t(w->fmt.rows)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     span_x_elems += size_t(w->fmt.cols);
     span_y_elems += size_t(w->fmt.rows);
     if (span_x_elems > UINT64_MAX / sizeof(uint16_t) || span_y_elems > UINT64_MAX / sizeof(uint16_t)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const bool overlap = ftq_internal::ranges_overlap(d_x, uint64_t(span_x_elems) * sizeof(uint16_t),
                                                       d_y, uint64_t(span_y_elems) * sizeof(uint16_t));
     const unsigned k_pad32 = (w->pc + 31u) & ~31u;
-    if (k_pad32 < w->pc) return FTQ_E_BAD_SHAPE;
+    if (k_pad32 < w->pc) return FTQ_ERROR_BAD_SHAPE;
     const bool want_w8a8 = ((gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u) &&
                            ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
 
@@ -1498,7 +1498,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
             !ftq_internal::safe_add_size(qx_aligned, xsc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, packed_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, out_aligned, &total_bytes)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
 
         void *tmp_raw = nullptr;
@@ -1549,7 +1549,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if (w->signs_in_ptr) {
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc), &packed_elems) ||
             !ftq_internal::safe_mul_size(packed_elems, sizeof(uint16_t), &packed_bytes)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     }
 
@@ -1572,7 +1572,7 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pr), &out_elems) ||
         !ftq_internal::safe_mul_size(out_elems, sizeof(float), &out_bytes) ||
         out_bytes > SIZE_MAX - packed_bytes) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     void *tmp_raw = nullptr;
@@ -1613,29 +1613,29 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                     uint32_t gemm_flags, void *cuda_stream) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
-    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_E_BAD_ALIGNMENT;
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
+    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols)
                                                      : (x_row_stride_bytes / ptrdiff_t(sizeof(float)));
     const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.rows)
                                                      : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
-    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_E_INVALID_ARG;
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(w->fmt.rows)) return FTQ_ERROR_INVALID_ARG;
     if (batch == 0u) return FTQ_OK;
-    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
-    if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
+    if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
+    if (!d_x || !d_y) return FTQ_ERROR_INVALID_ARG;
 
     size_t span_x_elems = 0, span_y_elems = 0;
     if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x), &span_x_elems) ||
         span_x_elems > SIZE_MAX - size_t(w->fmt.cols) ||
         !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y), &span_y_elems) ||
         span_y_elems > SIZE_MAX - size_t(w->fmt.rows)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     span_x_elems += size_t(w->fmt.cols);
     span_y_elems += size_t(w->fmt.rows);
     if (span_x_elems > UINT64_MAX / sizeof(float) || span_y_elems > UINT64_MAX / sizeof(float)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
@@ -1651,10 +1651,10 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         }
         const bool need_out = (w->signs_out_ptr != nullptr) || overlap;
         size_t out_aligned = 0u, packed_aligned = 0u;
-        if (need_out && !align256_size(size_t(w->pr) * sizeof(float), &out_aligned)) return FTQ_E_BAD_SHAPE;
-        if (w->signs_in_ptr && !align256_size(size_t(w->pc) * sizeof(float), &packed_aligned)) return FTQ_E_BAD_SHAPE;
+        if (need_out && !align256_size(size_t(w->pr) * sizeof(float), &out_aligned)) return FTQ_ERROR_BAD_SHAPE;
+        if (w->signs_in_ptr && !align256_size(size_t(w->pc) * sizeof(float), &packed_aligned)) return FTQ_ERROR_BAD_SHAPE;
         size_t total_bytes = 0u;
-        if (!ftq_internal::safe_add_size(out_aligned, packed_aligned, &total_bytes)) return FTQ_E_BAD_SHAPE;
+        if (!ftq_internal::safe_add_size(out_aligned, packed_aligned, &total_bytes)) return FTQ_ERROR_BAD_SHAPE;
         void *tmp_raw = nullptr;
         FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
         float *out = out_aligned ? static_cast<float *>(tmp_raw) : nullptr;
@@ -1692,7 +1692,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     }
 
     const unsigned k_pad32 = (w->pc + 31u) & ~31u;
-    if (k_pad32 < w->pc) return FTQ_E_BAD_SHAPE;
+    if (k_pad32 < w->pc) return FTQ_ERROR_BAD_SHAPE;
     const bool want_w8a8 = ((gemm_flags & FTQ_GEMM_ALLOW_W8A8) != 0u) &&
                            ftq_cuda_tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
     const bool allow_f16_mma = (!want_w8a8) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u) &&
@@ -1708,7 +1708,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
             !ftq_internal::safe_add_size(qx_aligned, xsc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, packed_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, out_aligned, &total_bytes)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
 
         void *tmp_raw = nullptr;
@@ -1759,7 +1759,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
             !ftq_internal::safe_add_size(x16_aligned, f16_sc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, f16_sc_aligned, &total_bytes) ||
             !ftq_internal::safe_add_size(total_bytes, out_aligned, &total_bytes)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
         const size_t f16_inv_aligned = f16_sc_aligned;
 
@@ -1816,7 +1816,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if ((w->signs_in_ptr && !mul_align256_size(size_t(batch), size_t(w->pc), sizeof(float), &packed_aligned)) ||
         (need_f32_out && !mul_align256_size(size_t(batch), size_t(w->pr), sizeof(float), &out_aligned)) ||
         !ftq_internal::safe_add_size(packed_aligned, out_aligned, &total_bytes)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     void *tmp_raw = nullptr;
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
@@ -1857,7 +1857,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
 
 ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                uint32_t iters, double *best_us, double *out_payload_gbytes_per_sec) {
-    if (!iters || !best_us || !out_payload_gbytes_per_sec) return FTQ_E_INVALID_ARG;
+    if (!iters || !best_us || !out_payload_gbytes_per_sec) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     size_t target = std::max(size_t(512) << 20, size_t(ctx->prop.l2CacheSize) * 2);
@@ -1866,7 +1866,7 @@ ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     // Otherwise a tiny tensor can share an L2 line with the previous sample.
     size_t lanes = 1 + 255 / w->packed_payload_bytes;
     copies = ((copies + lanes - 1) / lanes) * lanes;
-    if (copies > SIZE_MAX / w->payload_storage_bytes) return FTQ_E_OUT_OF_MEMORY;
+    if (copies > SIZE_MAX / w->payload_storage_bytes) return FTQ_ERROR_OUT_OF_MEMORY;
     Buffer<uint8_t> pool;
     Buffer<uint16_t> x, y;
     FTQ_RETURN_IF_ERROR(pool.alloc(copies * w->payload_storage_bytes));
@@ -1887,7 +1887,7 @@ ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         used += take;
     }
     std::unique_ptr<uint16_t[]> ones(new (std::nothrow) uint16_t[w->pc]);
-    if (!ones) return FTQ_E_OUT_OF_MEMORY;
+    if (!ones) return FTQ_ERROR_OUT_OF_MEMORY;
     std::fill_n(ones.get(), w->pc, uint16_t(0x3c00));
     FTQ_RETURN_IF_ERROR(x.upload(ones.get(), w->pc));
     FTQ_RETURN_IF_ERROR(y.alloc(w->pr));
@@ -1924,7 +1924,7 @@ ftq_status ftq_cuda_bench_gemv(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         FTQ_CUDA_RETURN_IF_ERROR(cudaEventElapsedTime(&ms, start.e, stop.e));
         if (ms > 0) best = std::min(best, double(ms) * 1000 / batchCopies);
     }
-    if (!std::isfinite(best)) return FTQ_E_BACKEND;
+    if (!std::isfinite(best)) return FTQ_ERROR_BACKEND;
     FTQ_RETURN_IF_ERROR(stop.release());
     FTQ_RETURN_IF_ERROR(start.release());
     FTQ_RETURN_IF_ERROR(y.release());

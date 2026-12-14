@@ -72,7 +72,7 @@ class BindingSafetyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ftq.encode(self.w, hadamard=True, **{key: [value] * 8})
         t_default = ftq.encode(self.w, quality=ftq.FTQ_QUALITY_FAST)
-        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_F_ROT_BOTH_128, 0)
+        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_FLAG_ROT_BOTH_128, 0)
         self.assertIsNone(t_default.signs_in)
         self.assertIsNone(t_default.signs_out)
         self.assertEqual(ftq.blob_size_for_format(17, 17), len(t_default.to_bytes()))

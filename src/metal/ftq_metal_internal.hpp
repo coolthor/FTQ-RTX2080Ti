@@ -287,7 +287,7 @@ inline void stage_barrier(Encoder e, bool concurrent, id<MTLResource> r0, id<MTL
 inline ftq_status finish(Command cmd) {
     [cmd commit];
     [cmd waitUntilCompleted];
-    return cmd.status == MTLCommandBufferStatusCompleted ? FTQ_OK : FTQ_E_BACKEND;
+    return cmd.status == MTLCommandBufferStatusCompleted ? FTQ_OK : FTQ_ERROR_BACKEND;
 }
 
 inline void dispatch_end(Encoder e, bool owned, size_t x, size_t y, unsigned threads) {

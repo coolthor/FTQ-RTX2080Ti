@@ -23,15 +23,15 @@ import numpy as np
 import torch
 
 from . import (
-    FTQ_F_CUSTOM_LUT,
+    FTQ_FLAG_CUSTOM_LUT,
     FTQ_LUT_ID_CUSTOM,
     FTQ_LUT_ID_GAUSS_FIB,
     FTQ_LUT_VER_CUSTOM,
     FTQ_LUT_VER_V1,
-    FTQ_F_ROT_BOTH_128,
-    FTQ_F_ROT_IN_128,
-    FTQ_F_ROT_OUT_128,
-    FTQ_F_VAR_RATE,
+    FTQ_FLAG_ROT_BOTH_128,
+    FTQ_FLAG_ROT_IN_128,
+    FTQ_FLAG_ROT_OUT_128,
+    FTQ_FLAG_VAR_RATE,
     FTQ_LUT_FIB512,
     FTQ_LUT_FIB1024,
     FTQ_LUT_FP16_512,
@@ -494,11 +494,11 @@ def encode_torch(
     use_rot_out = hadamard if rot_out is None else bool(rot_out)
     flags = 0
     if use_rot_in:
-        flags |= FTQ_F_ROT_IN_128
+        flags |= FTQ_FLAG_ROT_IN_128
     if use_rot_out:
-        flags |= FTQ_F_ROT_OUT_128
+        flags |= FTQ_FLAG_ROT_OUT_128
     if use_custom_lut:
-        flags |= FTQ_F_CUSTOM_LUT
+        flags |= FTQ_FLAG_CUSTOM_LUT
 
     rmult = 128 if use_rot_out else 16
     cmult = 128 if use_rot_in else 16
@@ -614,7 +614,7 @@ def encode_torch(
     w_sum = float(col_imp.sum().item())
     row_scales = torch.sqrt(((stored_weights * stored_weights) * col_imp[None, :]).sum(dim=1) / max(w_sum, 1e-12)) / max(lut_rms, 1e-12)
     row_scales = row_scales * row_valid_mask
-    if flags & FTQ_F_ROT_BOTH_128 == 0:
+    if flags & FTQ_FLAG_ROT_BOTH_128 == 0:
         max_span = lut_max + (0.5 * ((1 << fb) - 1) * delta if fb > 0 else 0.0)
         amax = stored_weights.abs().max(dim=1).values
         need_prot = (amax > 2.0 * max_span * row_scales) & (row_valid_mask > 0)

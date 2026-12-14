@@ -59,7 +59,7 @@ public:
 #else
         if (posix_memalign(&ptr_, align, padded) != 0) ptr_ = nullptr;
 #endif
-        if (!ptr_) throw Error(FTQ_E_OUT_OF_MEMORY);
+        if (!ptr_) throw Error(FTQ_ERROR_OUT_OF_MEMORY);
         cap_ = padded;
         align_ = align;
     }
@@ -133,8 +133,8 @@ inline OwnedTensor encode_f32(
         opts.quality = quality;
     }
 
-    if ((flags & FTQ_F_CUSTOM_LUT) && !opts.fit_custom_lut) opts.fit_custom_lut = 1u;
-    if (out.fmt.flags & FTQ_F_CUSTOM_LUT) {
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) && !opts.fit_custom_lut) opts.fit_custom_lut = 1u;
+    if (out.fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
         out.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         out.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
     }
@@ -143,7 +143,7 @@ inline OwnedTensor encode_f32(
     check(ftq_encode_sizes(&out.fmt, opts.row_rates_q3, &sz));
     out.payload.resize(sz.payload_bytes);
     out.scales.resize(sz.scales_bytes);
-    if (opts.fit_custom_lut || (flags & FTQ_F_CUSTOM_LUT)) out.custom_lut.resize(sz.lut_bytes);
+    if (opts.fit_custom_lut || (flags & FTQ_FLAG_CUSTOM_LUT)) out.custom_lut.resize(sz.lut_bytes);
     if (sz.signs_in_bytes) out.signs_in.resize(sz.signs_in_bytes);
     if (sz.signs_out_bytes) out.signs_out.resize(sz.signs_out_bytes);
     if (sz.row_meta_entries) out.row_meta.resize(sz.row_meta_entries);
@@ -176,7 +176,7 @@ inline OwnedTensor encode_f32(
     check(ftq_encode_f32(&out.fmt, &opts, w, (ptrdiff_t)cols * (ptrdiff_t)sizeof(float), &eo, &ex));
     out.fmt.fine_delta = eo.fitted_fine_delta;
     if (opts.fit_custom_lut) {
-        out.fmt.flags |= FTQ_F_CUSTOM_LUT;
+        out.fmt.flags |= FTQ_FLAG_CUSTOM_LUT;
         out.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         out.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
     }

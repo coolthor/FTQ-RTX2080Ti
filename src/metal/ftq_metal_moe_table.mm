@@ -34,11 +34,11 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
                                           : nil;
         if (moe_tensor_uniform && (moe_tensor_uniform.threadExecutionWidth != 32 || moe_tensor_uniform.maxTotalThreadsPerThreadgroup < 128))
             moe_tensor_uniform = nil;
-        if (!moe_gemv_uniform || !moe_gemv_uniform_norot || !moe_mma_uniform) return FTQ_E_BACKEND;
+        if (!moe_gemv_uniform || !moe_gemv_uniform_norot || !moe_mma_uniform) return FTQ_ERROR_BACKEND;
         if (moe_gemv_uniform.threadExecutionWidth != 32 || moe_gemv_uniform.maxTotalThreadsPerThreadgroup < 128 ||
             moe_gemv_uniform_norot.threadExecutionWidth != 32 || moe_gemv_uniform_norot.maxTotalThreadsPerThreadgroup < 128 ||
             moe_mma_uniform.threadExecutionWidth != 32 || moe_mma_uniform.maxTotalThreadsPerThreadgroup < 128)
-            return FTQ_E_UNSUPPORTED;
+            return FTQ_ERROR_UNSUPPORTED;
         pipelines = @[ moe_gemv_uniform, moe_mma_uniform, (moe_tensor_uniform ? (id)moe_tensor_uniform : (id)[NSNull null]),
                        moe_gemv_uniform_norot ];
         c->moeCache[key] = pipelines;
@@ -55,24 +55,24 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
     ftq_metal_ctx *c, uint32_t n_slots, const uint8_t *host_headers64,
     void *mtl_buf, size_t base_byte_offset, uint64_t blob_stride_bytes,
     ftq_metal_moe_table **out_table) {
-    if (!out_table) return FTQ_E_INVALID_ARG;
+    if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
-    if (!c || n_slots == 0u || !host_headers64 || !mtl_buf) return FTQ_E_INVALID_ARG;
-    if ((base_byte_offset & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!c || n_slots == 0u || !host_headers64 || !mtl_buf) return FTQ_ERROR_INVALID_ARG;
+    if ((base_byte_offset & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     if (blob_stride_bytes != 0ull) {
-        if (blob_stride_bytes < 64ull) return FTQ_E_INVALID_ARG;
-        if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+        if (blob_stride_bytes < 64ull) return FTQ_ERROR_INVALID_ARG;
+        if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
     }
     @autoreleasepool {
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buf;
-        if (buf.device != c->device) return FTQ_E_INVALID_ARG;
-        if (buf.storageMode != MTLStorageModeShared) return FTQ_E_UNSUPPORTED;
+        if (buf.device != c->device) return FTQ_ERROR_INVALID_ARG;
+        if (buf.storageMode != MTLStorageModeShared) return FTQ_ERROR_UNSUPPORTED;
         const uint8_t *base_ptr = static_cast<const uint8_t *>(buf.contents);
-        if (!base_ptr) return FTQ_E_UNSUPPORTED;
-        if (base_byte_offset > buf.length) return FTQ_E_BUFFER_TOO_SMALL;
+        if (!base_ptr) return FTQ_ERROR_UNSUPPORTED;
+        if (base_byte_offset > buf.length) return FTQ_ERROR_BUFFER_TOO_SMALL;
 
         std::unique_ptr<ftq_metal_moe_table> tbl(new (std::nothrow) ftq_metal_moe_table{});
-        if (!tbl) return FTQ_E_OUT_OF_MEMORY;
+        if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner = c;
         tbl->max_slots = n_slots;
         tbl->blob_buf = buf;
@@ -102,20 +102,20 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 
             uint64_t rel_off = 0ull;
             if (blob_stride_bytes > 0ull) {
-                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_E_BAD_SHAPE;
+                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_ERROR_BAD_SHAPE;
                 rel_off = uint64_t(e) * blob_stride_bytes;
             } else {
                 rel_off = running_off;
-                if (lay.blob_bytes > UINT64_MAX - running_off) return FTQ_E_BAD_SHAPE;
+                if (lay.blob_bytes > UINT64_MAX - running_off) return FTQ_ERROR_BAD_SHAPE;
                 running_off += lay.blob_bytes;
             }
-            if (rel_off > UINT64_MAX - base_byte_offset) return FTQ_E_BUFFER_TOO_SMALL;
+            if (rel_off > UINT64_MAX - base_byte_offset) return FTQ_ERROR_BUFFER_TOO_SMALL;
             const uint64_t end_base = base_byte_offset + rel_off;
             if (end_base > buf.length || lay.blob_bytes > buf.length - end_base) {
-                return FTQ_E_BUFFER_TOO_SMALL;
+                return FTQ_ERROR_BUFFER_TOO_SMALL;
             }
             const size_t blob_off = size_t(base_byte_offset + rel_off);
-            if ((blob_off & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+            if ((blob_off & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
             const uint8_t *bp = base_ptr + blob_off;
             ftq_section_spans sp{};
@@ -135,25 +135,25 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
                 tbl->rows = tv.fmt.rows;
                 tbl->cols = tv.fmt.cols;
             } else if (tv.fmt.rows != tbl->rows || tv.fmt.cols != tbl->cols) {
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             }
             const uint32_t pr = ftq_internal::padded_rows_for(tv.fmt);
             const uint32_t pc = ftq_internal::padded_cols_for(tv.fmt);
-            if (pr < tv.fmt.rows || pc < tv.fmt.cols) return FTQ_E_BAD_SHAPE;
+            if (pr < tv.fmt.rows || pc < tv.fmt.cols) return FTQ_ERROR_BAD_SHAPE;
             tbl->pr_max = std::max(tbl->pr_max, pr);
             tbl->pc_max = std::max(tbl->pc_max, pc);
-            if (tv.fmt.flags & FTQ_F_ROT_IN_128) tbl->has_rot_in = true;
-            if (tv.fmt.flags & FTQ_F_ROT_OUT_128) tbl->has_rot_out = true;
+            if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) tbl->has_rot_in = true;
+            if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) tbl->has_rot_out = true;
 
             const size_t scales_off_elems = h_scales.size();
             h_scales.resize(scales_off_elems + size_t(pr));
             for (uint32_t r = 0u; r < pr; ++r) {
                 float sv = ftq_internal::load_row_scale(&tv, r);
-                if (!std::isfinite(sv) || sv < 0.0f) return FTQ_E_CORRUPT;
+                if (!std::isfinite(sv) || sv < 0.0f) return FTQ_ERROR_CORRUPT;
                 h_scales[scales_off_elems + r] = sv;
             }
 
-            const bool var = (tv.fmt.flags & FTQ_F_VAR_RATE) != 0u;
+            const bool var = (tv.fmt.flags & FTQ_FLAG_VAR_RATE) != 0u;
             const size_t row_rates_off_elems = h_rates.size();
             const uint32_t nr = pr / 16u;
             h_rates.resize(row_rates_off_elems + size_t(nr));
@@ -163,7 +163,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             for (uint32_t i = 0u; i < nr; ++i) {
                 ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
                 float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
-                if (!std::isfinite(delta) || delta < 0.0f) return FTQ_E_CORRUPT;
+                if (!std::isfinite(delta) || delta < 0.0f) return FTQ_ERROR_CORRUPT;
                 float eff_delta = delta > 0.0f ? delta : spec.default_delta;
                 h_rates[row_rates_off_elems + i] = {packed_payload / 4ull, eff_delta, spec.nc, spec.fine_bits};
                 packed_payload += uint64_t(pc / 16u) * spec.tile_bytes;
@@ -175,7 +175,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
             uint32_t lut_h2_entries = 0u;
             ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &lut_h2_entries);
-            const bool custom_lut = (tv.fmt.flags & FTQ_F_CUSTOM_LUT) != 0u;
+            const bool custom_lut = (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
             bool found_builtin = false;
             if (!custom_lut) {
                 for (const BuiltinLutKey &bk : builtin_luts) {
@@ -224,7 +224,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             sl.signs_out_off_bytes = lay.signs_out_bytes ? uint64_t(blob_off + size_t(lay.signs_out_offset)) : 0ull;
             sl.pr = pr;
             sl.pc = pc;
-            sl.flags = tv.fmt.flags & FTQ_F_ROT_BOTH_128;
+            sl.flags = tv.fmt.flags & FTQ_FLAG_ROT_BOTH_128;
             sl.lut_shift = (lut.entries == 1024u) ? 21u : 22u;
             sl.lut_mask = lut.entries - 1u;
             sl.nc = var ? 0u : spec.nc;
@@ -253,7 +253,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         tbl->lut_half2_pool = allocate(c, h_luts_h2.size() * sizeof(uint32_t), h_luts_h2.data());
         if (!tbl->slots_buf || !tbl->row_rates_pool || !tbl->scales_pool ||
             !tbl->lut_pool || !tbl->lut_half2_pool) {
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         }
 
         *out_table = tbl.release();

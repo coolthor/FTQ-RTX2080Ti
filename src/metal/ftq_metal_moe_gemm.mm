@@ -24,28 +24,28 @@ static ftq_status encode_moe_gemm_f32_impl(
     bool raw_out, const ftq_metal_bridge::MoeRawPrep *shared_prep,
     ftq_metal_bridge::MoeRawPrep *out_prep) {
     if (out_prep) *out_prep = ftq_metal_bridge::MoeRawPrep{};
-    if (!desc) return FTQ_E_INVALID_ARG;
+    if (!desc) return FTQ_ERROR_INVALID_ARG;
     if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) {
-        return FTQ_E_ABI_MISMATCH;
+        return FTQ_ERROR_ABI_MISMATCH;
     }
     const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
     for (uint32_t i = sizeof(ftq_moe_gemm_desc); i < desc->struct_size; ++i) {
-        if (raw_desc[i] != 0u) return FTQ_E_UNSUPPORTED;
+        if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
     if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
-    if (!c || !tbl || tbl->owner != c || !mtl_cmd_buf) return FTQ_E_INVALID_ARG;
-    if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_E_INVALID_ARG;
-    if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_E_INVALID_ARG;
+    if (!c || !tbl || tbl->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
+    if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
+    if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_ERROR_INVALID_ARG;
     if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
         (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
         (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
         (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
         (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
         (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
 
     const uint32_t n_tokens = desc->n_tokens;
@@ -54,32 +54,32 @@ static ftq_status encode_moe_gemm_f32_impl(
     const uint32_t n_logical_experts = desc->n_logical_experts;
     @autoreleasepool {
         Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
-        if (cmd.device != c->device) return FTQ_E_INVALID_ARG;
+        if (cmd.device != c->device) return FTQ_ERROR_INVALID_ARG;
         if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
-        if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_E_INVALID_ARG;
-        if (!mtl_buf_ids || !mtl_buf_x || !mtl_buf_y) return FTQ_E_INVALID_ARG;
+        if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_ERROR_INVALID_ARG;
+        if (!mtl_buf_ids || !mtl_buf_x || !mtl_buf_y) return FTQ_ERROR_INVALID_ARG;
 
         const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
-        if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_E_BAD_SHAPE;
+        if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_ERROR_BAD_SHAPE;
         const uint64_t ids_tok_min_b = uint64_t(top_k) * ids_slot_b;
         const uint64_t ids_tok_b = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : ids_tok_min_b;
-        if (ids_tok_b < ids_tok_min_b) return FTQ_E_INVALID_ARG;
+        if (ids_tok_b < ids_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
         const uint64_t x_slot_min_b = uint64_t(tbl->cols) * sizeof(float);
         const uint64_t x_slot_b = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : x_slot_min_b;
-        if (x_slot_b < x_slot_min_b) return FTQ_E_INVALID_ARG;
-        if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_E_BAD_SHAPE;
+        if (x_slot_b < x_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+        if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_ERROR_BAD_SHAPE;
         const uint64_t x_tok_min_b = uint64_t(n_x_slots) * x_slot_b;
         const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
-        if (x_tok_b < x_tok_min_b) return FTQ_E_INVALID_ARG;
+        if (x_tok_b < x_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
         const uint64_t y_slot_min_b = uint64_t(raw_out ? tbl->pr_max : tbl->rows) * sizeof(float);
         const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
-        if (y_slot_b < y_slot_min_b) return FTQ_E_INVALID_ARG;
-        if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_E_BAD_SHAPE;
+        if (y_slot_b < y_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+        if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_ERROR_BAD_SHAPE;
         const uint64_t y_tok_min_b = uint64_t(top_k) * y_slot_b;
         const uint64_t y_tok_b = desc->y_token_stride_bytes ? desc->y_token_stride_bytes : y_tok_min_b;
-        if (y_tok_b < y_tok_min_b) return FTQ_E_INVALID_ARG;
+        if (y_tok_b < y_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
         const uint64_t tail_ids_b = uint64_t(top_k - 1u) * ids_slot_b + sizeof(int32_t);
         const uint64_t tail_x_b = uint64_t(n_x_slots - 1u) * x_slot_b + x_slot_min_b;
@@ -88,19 +88,19 @@ static ftq_status encode_moe_gemm_f32_impl(
             (uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_ids_b) / ids_tok_b ||
              uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_x_b) / x_tok_b ||
              uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_y_b) / y_tok_b)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
         const uint64_t span_ids_b = uint64_t(n_tokens - 1u) * ids_tok_b + tail_ids_b;
         const uint64_t span_x_b = uint64_t(n_tokens - 1u) * x_tok_b + tail_x_b;
         const uint64_t span_y_b = uint64_t(n_tokens - 1u) * y_tok_b + tail_y_b;
         if (span_ids_b > SIZE_MAX || span_x_b > SIZE_MAX || span_y_b > SIZE_MAX) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
 
         size_t n_pairs_sz = 0u;
         if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) ||
             n_pairs_sz > (UINT32_MAX - 256u)) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
         const uint32_t n_pairs = uint32_t(n_pairs_sz);
 
@@ -110,23 +110,23 @@ static ftq_status encode_moe_gemm_f32_impl(
         id<MTLBuffer> by   = (__bridge id<MTLBuffer>)mtl_buf_y;
         if (bids.device != c->device || bx.device != c->device || by.device != c->device ||
             (be2s && be2s.device != c->device)) {
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         }
         if ((off_ids & 3u) != 0u || (off_x & 3u) != 0u || (off_y & 3u) != 0u ||
             (be2s && (off_expert_to_slot & 3u) != 0u)) {
-            return FTQ_E_BAD_ALIGNMENT;
+            return FTQ_ERROR_BAD_ALIGNMENT;
         }
         if (!check_mtl_span(bids, c->device, off_ids, size_t(span_ids_b), 4u) ||
             !check_mtl_span(bx, c->device, off_x, size_t(span_x_b), 4u) ||
             !check_mtl_span(by, c->device, off_y, size_t(span_y_b), 4u)) {
-            return FTQ_E_BUFFER_TOO_SMALL;
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
         }
         size_t e2s_bytes = 0u;
         if (be2s) {
             if (!ftq_internal::safe_mul_size(size_t(n_logical_experts), sizeof(int32_t), &e2s_bytes))
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             if (!check_mtl_span(be2s, c->device, off_expert_to_slot, e2s_bytes, 4u))
-                return FTQ_E_BUFFER_TOO_SMALL;
+                return FTQ_ERROR_BUFFER_TOO_SMALL;
         }
 
         const bool overlap = (bx == by) &&
@@ -135,7 +135,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         const bool y_aliases_routing =
             ((by == bids) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_ids, span_ids_b)) ||
             (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_expert_to_slot, (uint64_t)e2s_bytes));
-        if (y_aliases_routing) return FTQ_E_INVALID_ARG;
+        if (y_aliases_routing) return FTQ_ERROR_INVALID_ARG;
         const bool need_y_buf = !raw_out && (tbl->has_rot_out || overlap);
 
         const bool use_grouped_mma =
@@ -198,28 +198,28 @@ static ftq_status encode_moe_gemm_f32_impl(
             size_t xf_elems = 0u, xf_bytes = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pc_max), &xf_elems) ||
                 !ftq_internal::safe_mul_size(xf_elems, sizeof(uint16_t), &xf_bytes))
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
 
             const bool has_shared =
                 (shared_prep != nullptr && shared_prep->grouped && shared_prep->work != nil &&
                  shared_prep->x_sorted_f16 != nil);
             Buffer work = has_shared ? shared_prep->work : checkout_scratch(c, cmd, work_bytes);
             Buffer x_sorted_f16 = has_shared ? shared_prep->x_sorted_f16 : checkout_scratch(c, cmd, xf_bytes);
-            if (!work || !x_sorted_f16) return FTQ_E_OUT_OF_MEMORY;
+            if (!work || !x_sorted_f16) return FTQ_ERROR_OUT_OF_MEMORY;
 
             Buffer y_rot = nil;
             if (need_y_buf) {
                 size_t ye = 0u, yb = 0u;
                 if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pr_max), &ye) ||
                     !ftq_internal::safe_mul_size(ye, sizeof(float), &yb))
-                    return FTQ_E_BAD_SHAPE;
+                    return FTQ_ERROR_BAD_SHAPE;
                 y_rot = checkout_scratch(c, cmd, yb);
-                if (!y_rot) return FTQ_E_OUT_OF_MEMORY;
+                if (!y_rot) return FTQ_ERROR_OUT_OF_MEMORY;
             }
 
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
-            if (!e) return FTQ_E_BACKEND;
+            if (!e) return FTQ_ERROR_BACKEND;
 
             if (!has_shared) {
                 if (tbl->max_slots <= 256u && n_pairs <= 65536u) {
@@ -362,22 +362,22 @@ static ftq_status encode_moe_gemm_f32_impl(
             size_t xe = 0u, xb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pc_max), &xe) ||
                 !ftq_internal::safe_mul_size(xe, sizeof(float), &xb))
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             x_rot = checkout_scratch(c, cmd, xb);
-            if (!x_rot) return FTQ_E_OUT_OF_MEMORY;
+            if (!x_rot) return FTQ_ERROR_OUT_OF_MEMORY;
         }
         if (need_y_buf) {
             size_t ye = 0u, yb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pr_max), &ye) ||
                 !ftq_internal::safe_mul_size(ye, sizeof(float), &yb))
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             y_rot = checkout_scratch(c, cmd, yb);
-            if (!y_rot) return FTQ_E_OUT_OF_MEMORY;
+            if (!y_rot) return FTQ_ERROR_OUT_OF_MEMORY;
         }
 
         bool enc_owned = true, enc_conc = false;
         Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
-        if (!e) return FTQ_E_BACKEND;
+        if (!e) return FTQ_ERROR_BACKEND;
 
         if (tbl->has_rot_in && !fuse_moe_rot_in) {
             [e setComputePipelineState:c->moeFwhtPrePairsF32];

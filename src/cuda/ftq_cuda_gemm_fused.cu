@@ -22,26 +22,26 @@ struct ResolvedBias {
 
 static inline ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
     static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
-    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    if (ep->struct_size < 64u || ep->struct_size > 4096u) return FTQ_ERROR_ABI_MISMATCH;
     const uint8_t *raw = reinterpret_cast<const uint8_t *>(ep);
     for (uint32_t i = 64u; i < ep->struct_size; ++i) {
-        if (raw[i] != 0u) return FTQ_E_UNSUPPORTED;
+        if (raw[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
-    if ((ep->flags & ~known_flags) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((ep->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
-    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_E_UNSUPPORTED;
+    if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
     if (ep->glu_op == FTQ_GLU_SITU &&
         !(std::isfinite(ep->glu_alpha) && ep->glu_alpha > 0.0f &&
           std::isfinite(ep->glu_limit) && ep->glu_limit >= 0.0f)) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
-    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_E_UNSUPPORTED;
-    if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_E_UNSUPPORTED;
+    if (ep->bias_dtype != 0u && ep->bias_dtype != FTQ_ACT_DTYPE_FP32) return FTQ_ERROR_UNSUPPORTED;
+    if (ep->bias_kind > FTQ_BIAS_EXPERT || ep->gate_bias_kind > FTQ_BIAS_EXPERT) return FTQ_ERROR_UNSUPPORTED;
     if (!is_moe && (ep->bias_kind == FTQ_BIAS_EXPERT || ep->gate_bias_kind == FTQ_BIAS_EXPERT)) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     return FTQ_OK;
 }
@@ -53,57 +53,57 @@ static inline ftq_status validate_bias_spec(
     *out = ResolvedBias{};
     out->kind = kind;
     if (kind == FTQ_BIAS_NONE) {
-        if (ptr != nullptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (ptr != nullptr || row_stride != 0ull || tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         return FTQ_OK;
     }
-    if (ptr == nullptr) return FTQ_E_INVALID_ARG;
+    if (ptr == nullptr) return FTQ_ERROR_INVALID_ARG;
     out->ptr = static_cast<const float *>(ptr);
     const uint64_t min_row_b = uint64_t(out_rows) * sizeof(float);
     if (kind == FTQ_BIAS_BCAST) {
-        if (row_stride != 0ull || tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (row_stride != 0ull || tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         out->span_bytes = min_row_b;
         return FTQ_OK;
     }
-    if ((row_stride & 3ull) != 0ull || (tok_stride & 3ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+    if ((row_stride & 3ull) != 0ull || (tok_stride & 3ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
     const uint64_t eff_row_b = (row_stride == 0ull) ? min_row_b : row_stride;
-    if (eff_row_b < min_row_b) return FTQ_E_INVALID_ARG;
-    if ((eff_row_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    if (eff_row_b < min_row_b) return FTQ_ERROR_INVALID_ARG;
+    if ((eff_row_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
     out->row_stride_bytes = eff_row_b;
     out->row_stride_elems = ptrdiff_t(eff_row_b / sizeof(float));
 
     if (kind == FTQ_BIAS_EXPERT) {
-        if (!is_moe) return FTQ_E_UNSUPPORTED;
-        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (!is_moe) return FTQ_ERROR_UNSUPPORTED;
+        if (tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         if (n_expert_entries > 1u && uint64_t(n_expert_entries - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
         out->span_bytes = (n_expert_entries > 1u ? uint64_t(n_expert_entries - 1u) * eff_row_b : 0ull) + min_row_b;
-        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_ERROR_BAD_SHAPE : FTQ_OK;
     }
 
     /* FTQ_BIAS_FULL */
     if (!is_moe) {
-        if (tok_stride != 0ull) return FTQ_E_INVALID_ARG;
+        if (tok_stride != 0ull) return FTQ_ERROR_INVALID_ARG;
         if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - min_row_b) / eff_row_b) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
         out->span_bytes = (n_tokens > 1u ? uint64_t(n_tokens - 1u) * eff_row_b : 0ull) + min_row_b;
-        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+        return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_ERROR_BAD_SHAPE : FTQ_OK;
     }
-    if (uint64_t(top_k) > UINT64_MAX / eff_row_b) return FTQ_E_BAD_SHAPE;
+    if (uint64_t(top_k) > UINT64_MAX / eff_row_b) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t min_tok_b = uint64_t(top_k) * eff_row_b;
     const uint64_t eff_tok_b = (tok_stride == 0ull) ? min_tok_b : tok_stride;
-    if (eff_tok_b < min_tok_b) return FTQ_E_INVALID_ARG;
-    if ((eff_tok_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+    if (eff_tok_b < min_tok_b) return FTQ_ERROR_INVALID_ARG;
+    if ((eff_tok_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
     out->tok_stride_bytes = eff_tok_b;
     out->tok_stride_elems = ptrdiff_t(eff_tok_b / sizeof(float));
     if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
     const uint64_t tail_b = uint64_t(top_k - 1u) * eff_row_b + min_row_b;
     if (n_tokens > 1u && uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_b) / eff_tok_b) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     out->span_bytes = uint64_t(n_tokens - 1u) * eff_tok_b + tail_b;
-    return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_E_BAD_SHAPE : FTQ_OK;
+    return ((out->span_bytes / sizeof(float)) > uint64_t(PTRDIFF_MAX)) ? FTQ_ERROR_BAD_SHAPE : FTQ_OK;
 }
 
 static inline ftq_status check_bias_y_aliasing(
@@ -115,11 +115,11 @@ static inline ftq_status check_bias_y_aliasing(
             ? (b.row_stride_bytes == y_row_stride_b && b.tok_stride_bytes == y_tok_stride_b)
             : (b.row_stride_bytes == y_row_stride_b);
         if (!(b.ptr == d_y && b.kind == FTQ_BIAS_FULL && glu_op == FTQ_GLU_NONE && stride_ok)) {
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         }
     }
     if (gb.ptr != nullptr && ftq_internal::ranges_overlap(gb.ptr, gb.span_bytes, d_y, span_y_b)) {
-        return FTQ_E_INVALID_ARG;
+        return FTQ_ERROR_INVALID_ARG;
     }
     return FTQ_OK;
 }
@@ -869,7 +869,7 @@ static ftq_status dispatch_gemv_h2_bias_rate(
     Weights v, dim3 g, const float *x, unsigned nx, const float *d_bias,
     float *y, unsigned ny, cudaStream_t stream,
     float *splitk_p = nullptr, uint32_t *splitk_c = nullptr) {
-    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
     auto launch = [&](auto rate, auto lb) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
@@ -946,7 +946,7 @@ static ftq_status dispatch_gemv_h2_glu_rate(
             glu_op, glu_alpha, glu_limit, y, splitk_p, splitk_c);
         return status(cudaGetLastError());
     }
-    if (vg.fixed.nc == 32u && vg.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    if (vg.fixed.nc == 32u && vg.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
     const bool same_mask = (vg.lut_mask == vu.lut_mask);
     auto launch = [&](auto rate, auto lb) {
         constexpr int NC = decltype(rate)::nc;
@@ -1096,7 +1096,7 @@ static ftq_status dispatch_moe_glu_warps(
 
 extern "C" {
 
-ftq_status ftq_cuda_gemm_f32_device_ex(
+ftq_status ftq_cuda_gemm_f32_device_with_epilogue(
     ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w, const ftq_cuda_tensor *w_gate, uint32_t batch,
     const float *d_x, ptrdiff_t x_row_stride_bytes,
     const void *d_bias, const void *d_gate_bias,
@@ -1104,38 +1104,38 @@ ftq_status ftq_cuda_gemm_f32_device_ex(
     float *d_y, ptrdiff_t y_row_stride_bytes,
     uint32_t gemm_flags, void *cuda_stream) {
     if (epilogue == nullptr) {
-        if (w_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        if (w_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_ERROR_INVALID_ARG;
         return ftq_cuda_gemm_f32_device(ctx, w, batch, d_x, x_row_stride_bytes, d_y, y_row_stride_bytes, gemm_flags, cuda_stream);
     }
 
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
-    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_E_UNSUPPORTED;
+    if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     FTQ_RETURN_IF_ERROR(validate_epilogue_header(epilogue, false));
 
     const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
     const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
     uint32_t out_rows = w->fmt.rows;
     if (epilogue->glu_op == FTQ_GLU_NONE) {
-        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (is_packed) return FTQ_ERROR_UNSUPPORTED;
         if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || d_gate_bias != nullptr) {
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         }
     } else if (is_packed) {
-        if (w_gate != nullptr) return FTQ_E_INVALID_ARG;
-        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_E_BAD_SHAPE;
+        if (w_gate != nullptr) return FTQ_ERROR_INVALID_ARG;
+        if ((w->fmt.rows & 1u) != 0u || w->fmt.rows < 2u) return FTQ_ERROR_BAD_SHAPE;
         out_rows = w->fmt.rows / 2u;
     } else {
-        if (w_gate == nullptr || w_gate->device != ctx->device) return FTQ_E_INVALID_ARG;
-        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_E_BAD_SHAPE;
+        if (w_gate == nullptr || w_gate->device != ctx->device) return FTQ_ERROR_INVALID_ARG;
+        if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
     }
 
-    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_E_INVALID_ARG;
-    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_E_BAD_ALIGNMENT;
+    if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0) return FTQ_ERROR_INVALID_ARG;
+    if ((x_row_stride_bytes & 3) != 0 || (y_row_stride_bytes & 3) != 0) return FTQ_ERROR_BAD_ALIGNMENT;
     const ptrdiff_t ld_x = (x_row_stride_bytes == 0) ? ptrdiff_t(w->fmt.cols) : (x_row_stride_bytes / ptrdiff_t(sizeof(float)));
     const ptrdiff_t ld_y = (y_row_stride_bytes == 0) ? ptrdiff_t(out_rows) : (y_row_stride_bytes / ptrdiff_t(sizeof(float)));
-    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(out_rows)) return FTQ_E_INVALID_ARG;
-    if (batch > UINT32_MAX - 15u) return FTQ_E_BAD_SHAPE;
+    if (ld_x < ptrdiff_t(w->fmt.cols) || ld_y < ptrdiff_t(out_rows)) return FTQ_ERROR_INVALID_ARG;
+    if (batch > UINT32_MAX - 15u) return FTQ_ERROR_BAD_SHAPE;
 
     ResolvedBias rb{}, rgb{};
     FTQ_RETURN_IF_ERROR(validate_bias_spec(
@@ -1146,18 +1146,18 @@ ftq_status ftq_cuda_gemm_f32_device_ex(
         out_rows, batch, 1u, 0u, false, &rgb));
 
     if (batch == 0u) return FTQ_OK;
-    if (!d_x || !d_y) return FTQ_E_INVALID_ARG;
+    if (!d_x || !d_y) return FTQ_ERROR_INVALID_ARG;
 
     size_t span_x_elems = 0u, span_y_elems = 0u;
     if (!ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_x), &span_x_elems) ||
         span_x_elems > SIZE_MAX - size_t(w->fmt.cols) ||
         !ftq_internal::safe_mul_size(size_t(batch - 1u), size_t(ld_y), &span_y_elems) ||
         span_y_elems > SIZE_MAX - size_t(out_rows)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     span_x_elems += size_t(w->fmt.cols);
     span_y_elems += size_t(out_rows);
-    if (span_x_elems > UINT64_MAX / sizeof(float) || span_y_elems > UINT64_MAX / sizeof(float)) return FTQ_E_BAD_SHAPE;
+    if (span_x_elems > UINT64_MAX / sizeof(float) || span_y_elems > UINT64_MAX / sizeof(float)) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t span_x_b = uint64_t(span_x_elems) * sizeof(float);
     const uint64_t span_y_b = uint64_t(span_y_elems) * sizeof(float);
     const uint64_t eff_y_stride_b = uint64_t(ld_y) * sizeof(float);
@@ -1199,7 +1199,7 @@ ftq_status ftq_cuda_gemm_f32_device_ex(
         }
         size_t tmp_elems = 0u, tmp_bytes = 0u;
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &tmp_elems) ||
-            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_E_BAD_SHAPE;
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_ERROR_BAD_SHAPE;
         float *tmp_y = nullptr;
         FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_y), tmp_bytes, stream));
         auto run_inplace = [&]() -> ftq_status {
@@ -1219,12 +1219,12 @@ ftq_status ftq_cuda_gemm_f32_device_ex(
 
     size_t wu_elems = 0u, wu_bytes = 0u, wg_elems = 0u, wg_bytes = 0u, total_bytes = 0u;
     if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->fmt.rows), &wu_elems) ||
-        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_E_BAD_SHAPE;
+        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_ERROR_BAD_SHAPE;
     if (!is_packed) {
         if (!ftq_internal::safe_mul_size(size_t(batch), size_t(out_rows), &wg_elems) ||
-            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_E_BAD_SHAPE;
+            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_ERROR_BAD_SHAPE;
     }
-    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_E_BAD_SHAPE;
+    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_ERROR_BAD_SHAPE;
     float *tmp_wu = nullptr;
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_wu), total_bytes, stream));
     float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
@@ -1251,7 +1251,7 @@ ftq_status ftq_cuda_gemm_f32_device_ex(
     return res == FTQ_OK ? cl : res;
 }
 
-ftq_status ftq_cuda_moe_gemm_f32_device_ex(
+ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
     ftq_cuda_ctx *ctx, const ftq_cuda_moe_table *tbl, const ftq_cuda_moe_table *tbl_gate,
     const ftq_moe_gemm_desc *desc,
     const int32_t *d_ids, const int32_t *d_expert_to_slot,
@@ -1259,52 +1259,52 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
     const ftq_epilogue_desc *epilogue,
     float *d_y, void *cuda_stream) {
     if (epilogue == nullptr) {
-        if (tbl_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_E_INVALID_ARG;
+        if (tbl_gate != nullptr || d_bias != nullptr || d_gate_bias != nullptr) return FTQ_ERROR_INVALID_ARG;
         return ftq_cuda_moe_gemm_f32_device(ctx, tbl, desc, d_ids, d_expert_to_slot, d_x, d_y, cuda_stream);
     }
 
-    if (!desc) return FTQ_E_INVALID_ARG;
-    if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) return FTQ_E_ABI_MISMATCH;
+    if (!desc) return FTQ_ERROR_INVALID_ARG;
+    if (desc->struct_size < sizeof(ftq_moe_gemm_desc) || desc->struct_size > 4096u) return FTQ_ERROR_ABI_MISMATCH;
     const uint8_t *raw_desc = reinterpret_cast<const uint8_t *>(desc);
     for (uint32_t i = sizeof(ftq_moe_gemm_desc); i < desc->struct_size; ++i) {
-        if (raw_desc[i] != 0u) return FTQ_E_UNSUPPORTED;
+        if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
     if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
     FTQ_RETURN_IF_ERROR(validate_epilogue_header(epilogue, true));
 
-    if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_E_INVALID_ARG;
+    if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
     if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
         (desc->ids_token_stride_bytes % sizeof(int32_t)) != 0ull ||
         (desc->x_slot_stride_bytes % sizeof(float)) != 0ull ||
         (desc->x_token_stride_bytes % sizeof(float)) != 0ull ||
         (desc->y_slot_stride_bytes % sizeof(float)) != 0ull ||
         (desc->y_token_stride_bytes % sizeof(float)) != 0ull) {
-        return FTQ_E_BAD_ALIGNMENT;
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
 
     const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
     const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
     uint32_t out_rows = tbl->rows;
     if (epilogue->glu_op == FTQ_GLU_NONE) {
-        if (is_packed) return FTQ_E_UNSUPPORTED;
+        if (is_packed) return FTQ_ERROR_UNSUPPORTED;
         if (tbl_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || d_gate_bias != nullptr) {
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         }
     } else if (is_packed) {
-        if (tbl_gate != nullptr) return FTQ_E_INVALID_ARG;
-        if ((tbl->rows & 1u) != 0u || tbl->rows < 2u) return FTQ_E_BAD_SHAPE;
+        if (tbl_gate != nullptr) return FTQ_ERROR_INVALID_ARG;
+        if ((tbl->rows & 1u) != 0u || tbl->rows < 2u) return FTQ_ERROR_BAD_SHAPE;
         out_rows = tbl->rows / 2u;
     } else {
         if (tbl_gate == nullptr || tbl_gate->owner_ctx != ctx || tbl_gate->device != ctx->device) {
-            return FTQ_E_INVALID_ARG;
+            return FTQ_ERROR_INVALID_ARG;
         }
         if (tbl_gate->max_slots != tbl->max_slots || tbl_gate->rows != tbl->rows || tbl_gate->cols != tbl->cols) {
-            return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
         }
     }
 
@@ -1323,30 +1323,30 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
         out_rows, n_tokens, top_k, n_exp_entries, true, &rgb));
 
     if (n_tokens == 0u || top_k == 0u) return FTQ_OK;
-    if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_E_INVALID_ARG;
-    if (!d_ids || !d_x || !d_y) return FTQ_E_INVALID_ARG;
+    if (n_x_slots == 0u || (top_k % n_x_slots) != 0u) return FTQ_ERROR_INVALID_ARG;
+    if (!d_ids || !d_x || !d_y) return FTQ_ERROR_INVALID_ARG;
 
     const uint64_t ids_slot_b = desc->ids_slot_stride_bytes ? desc->ids_slot_stride_bytes : uint64_t(sizeof(int32_t));
-    if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_E_BAD_SHAPE;
+    if (uint64_t(top_k) > UINT64_MAX / ids_slot_b) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t ids_tok_min_b = uint64_t(top_k) * ids_slot_b;
     const uint64_t ids_tok_b = desc->ids_token_stride_bytes ? desc->ids_token_stride_bytes : ids_tok_min_b;
-    if (ids_tok_b < ids_tok_min_b) return FTQ_E_INVALID_ARG;
+    if (ids_tok_b < ids_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
     const uint64_t x_slot_min_b = uint64_t(tbl->cols) * sizeof(float);
     const uint64_t x_slot_b = desc->x_slot_stride_bytes ? desc->x_slot_stride_bytes : x_slot_min_b;
-    if (x_slot_b < x_slot_min_b) return FTQ_E_INVALID_ARG;
-    if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_E_BAD_SHAPE;
+    if (x_slot_b < x_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+    if (uint64_t(n_x_slots) > UINT64_MAX / x_slot_b) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t x_tok_min_b = uint64_t(n_x_slots) * x_slot_b;
     const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
-    if (x_tok_b < x_tok_min_b) return FTQ_E_INVALID_ARG;
+    if (x_tok_b < x_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
     const uint64_t y_slot_min_b = uint64_t(out_rows) * sizeof(float);
     const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
-    if (y_slot_b < y_slot_min_b) return FTQ_E_INVALID_ARG;
-    if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_E_BAD_SHAPE;
+    if (y_slot_b < y_slot_min_b) return FTQ_ERROR_INVALID_ARG;
+    if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t y_tok_min_b = uint64_t(top_k) * y_slot_b;
     const uint64_t y_tok_b = desc->y_token_stride_bytes ? desc->y_token_stride_bytes : y_tok_min_b;
-    if (y_tok_b < y_tok_min_b) return FTQ_E_INVALID_ARG;
+    if (y_tok_b < y_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
     const uint64_t ids_slot_e = ids_slot_b / sizeof(int32_t);
     const uint64_t ids_tok_e = ids_tok_b / sizeof(int32_t);
@@ -1356,7 +1356,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
     const uint64_t y_tok_e = y_tok_b / sizeof(float);
     if (ids_slot_e > uint64_t(PTRDIFF_MAX) || ids_tok_e > uint64_t(PTRDIFF_MAX) ||
         x_slot_e > uint64_t(PTRDIFF_MAX) || x_tok_e > uint64_t(PTRDIFF_MAX) ||
-        y_slot_e > uint64_t(PTRDIFF_MAX) || y_tok_e > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+        y_slot_e > uint64_t(PTRDIFF_MAX) || y_tok_e > uint64_t(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
 
     const uint64_t tail_ids_b = uint64_t(top_k - 1u) * ids_slot_b + sizeof(int32_t);
     const uint64_t tail_x_b = uint64_t(n_x_slots - 1u) * x_slot_b + x_slot_min_b;
@@ -1364,12 +1364,12 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
     if (n_tokens > 1u &&
         (uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_ids_b) / ids_tok_b ||
          uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_x_b) / x_tok_b ||
-         uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_y_b) / y_tok_b)) return FTQ_E_BAD_SHAPE;
+         uint64_t(n_tokens - 1u) > (UINT64_MAX - tail_y_b) / y_tok_b)) return FTQ_ERROR_BAD_SHAPE;
     const uint64_t span_x_b = uint64_t(n_tokens - 1u) * x_tok_b + tail_x_b;
     const uint64_t span_y_b = uint64_t(n_tokens - 1u) * y_tok_b + tail_y_b;
     if ((uint64_t(n_tokens - 1u) * ids_tok_e + uint64_t(top_k - 1u) * ids_slot_e) > uint64_t(PTRDIFF_MAX) ||
         (span_x_b / sizeof(float)) > uint64_t(PTRDIFF_MAX) ||
-        (span_y_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_E_BAD_SHAPE;
+        (span_y_b / sizeof(float)) > uint64_t(PTRDIFF_MAX)) return FTQ_ERROR_BAD_SHAPE;
 
     FTQ_RETURN_IF_ERROR(check_bias_y_aliasing(rb, rgb, epilogue->glu_op, d_y, span_y_b, y_slot_b, y_tok_b, true));
 
@@ -1379,7 +1379,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
 
     size_t n_pairs_sz = 0u;
     if (!ftq_internal::safe_mul_size(size_t(n_tokens), size_t(top_k), &n_pairs_sz) || n_pairs_sz > (UINT32_MAX - 256u)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
     const uint32_t n_pairs = uint32_t(n_pairs_sz);
     const ptrdiff_t ids_slot_s = ptrdiff_t(ids_slot_e);
@@ -1477,7 +1477,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
         }
         size_t tmp_elems = 0u, tmp_bytes = 0u;
         if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &tmp_elems) ||
-            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_E_BAD_SHAPE;
+            !ftq_internal::safe_mul_size(tmp_elems, sizeof(float), &tmp_bytes)) return FTQ_ERROR_BAD_SHAPE;
         float *tmp_y = nullptr;
         FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_y), tmp_bytes, stream));
         ftq_moe_gemm_desc sub_desc = *desc;
@@ -1501,12 +1501,12 @@ ftq_status ftq_cuda_moe_gemm_f32_device_ex(
 
     size_t wu_elems = 0u, wu_bytes = 0u, wg_elems = 0u, wg_bytes = 0u, total_bytes = 0u;
     if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->rows), &wu_elems) ||
-        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_E_BAD_SHAPE;
+        !ftq_internal::safe_mul_size(wu_elems, sizeof(float), &wu_bytes)) return FTQ_ERROR_BAD_SHAPE;
     if (!is_packed) {
         if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(out_rows), &wg_elems) ||
-            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_E_BAD_SHAPE;
+            !ftq_internal::safe_mul_size(wg_elems, sizeof(float), &wg_bytes)) return FTQ_ERROR_BAD_SHAPE;
     }
-    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_E_BAD_SHAPE;
+    if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_ERROR_BAD_SHAPE;
     float *tmp_wu = nullptr;
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_wu), total_bytes, stream));
     float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);

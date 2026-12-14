@@ -19,7 +19,7 @@ int ftq_test_metal_suite(void) {
     {
         ftq_metal_ctx *mctx = nullptr;
         ftq_status mst = ftq_metal_create(&mctx);
-        if (mst == FTQ_E_UNSUPPORTED && std::getenv("FTQ_ALLOW_NO_GPU") != nullptr) {
+        if (mst == FTQ_ERROR_UNSUPPORTED && std::getenv("FTQ_ALLOW_NO_GPU") != nullptr) {
             printf("[SKIP] 6. Metal GPU unavailable in headless environment (FTQ_ALLOW_NO_GPU=1)\n");
         } else {
         CHECK(mst == FTQ_OK, "metal_create");
@@ -28,7 +28,7 @@ int ftq_test_metal_suite(void) {
         for (size_t ri_idx = 0; ri_idx < sizeof(mrates) / sizeof(mrates[0]); ++ri_idx) {
             uint16_t q3 = mrates[ri_idx];
             uint8_t lk = (uint8_t)(ri_idx & 3u); /* truly cycles all 4 LUT kinds: INT8_1024, INT8_512, FP16_1024, FP16_512 */
-            uint32_t flg = (q3 == 20u) ? FTQ_F_ROT_IN_128 : (q3 == 24u ? FTQ_F_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_F_ROT_BOTH_128));
+            uint32_t flg = (q3 == 20u) ? FTQ_FLAG_ROT_IN_128 : (q3 == 24u ? FTQ_FLAG_ROT_OUT_128 : ((q3 == 8u || q3 == 16u || q3 == 32u) ? 0u : FTQ_FLAG_ROT_BOTH_128));
             uint32_t mR = (q3 == 8u) ? 50u : ((q3 == 16u || q3 == 32u) ? 17u : R);
             uint32_t mC = (q3 == 8u) ? 70u : ((q3 == 16u || q3 == 32u) ? 19u : C);
             auto enc = ftq::encode_f32(W.data(), mR, mC, q3, flg, FTQ_QUALITY_FAST, &pool, nullptr, lk);
@@ -103,7 +103,7 @@ int ftq_test_metal_suite(void) {
             uint16_t tile_row_rates_q3[2] = { 16u, 32u };
             ftq_encode_opts vo{}; ftq_encode_opts_init(&vo);
             vo.quality = FTQ_QUALITY_FAST; vo.row_rates_q3 = tile_row_rates_q3;
-            auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            auto enc = ftq::encode_f32(W.data(), 32, 32, 32, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST, &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc.row_meta[0].fine_delta = 0.0f; /* q3=16 exact INT8 grid */
             enc.row_meta[1].fine_delta = 0.1f; /* off-grid due to fine_delta=0.1f -> row absmax fallback on tile-row 1 */
             auto tv = enc.view();

@@ -74,7 +74,7 @@ FTQ_API ftq_status ftq_metal_encode_gemv_f32(ftq_metal_ctx *ctx, const ftq_metal
                                              void *mtl_buf_y, size_t off_y);
 /* Direct-F32 dense GEMM on caller MTLBuffers (overflow-safe true FP32 accumulation; accepts
  * FTQ_GEMM_ALLOW_FP16 / FTQ_GEMM_ALLOW_W8A8 while computing in overflow-safe F32; rejects
- * FTQ_MOE_SKIP_MISSING, FTQ_GEMM_STRICT_INT8, and unknown bits with FTQ_E_UNSUPPORTED).
+ * FTQ_MOE_SKIP_MISSING, FTQ_GEMM_STRICT_INT8, and unknown bits with FTQ_ERROR_UNSUPPORTED).
  * Byte row strides == 0 default to tight cols*4 / rows*4; non-zero must be 4B-aligned. */
 FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                              void *mtl_cmd_buf, uint32_t batch,
@@ -84,11 +84,11 @@ FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal
                                              ptrdiff_t y_row_stride_bytes,
                                              uint32_t gemm_flags);
 /* Batched dense GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
- * Contract mirrors ftq_gemm_f32_ex / ftq_epilogue_desc (64B POD): epilogue == NULL delegates to
+ * Contract mirrors ftq_gemm_f32_with_epilogue / ftq_epilogue_desc (64B POD): epilogue == NULL delegates to
  * ftq_metal_encode_gemm_f32 (w_gate / bias / gate_bias buffers must then be NULL). Bias buffers are
  * float32 MTLBuffers (NULL with offset 0 when the matching kind is FTQ_BIAS_NONE); FTQ_BIAS_FULL may
  * alias y only as an exact in-place residual (same buffer/offset/stride, FTQ_GLU_NONE). */
-FTQ_API ftq_status ftq_metal_encode_gemm_f32_ex(
+FTQ_API ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
     ftq_metal_ctx *ctx, const ftq_metal_tensor *w, const ftq_metal_tensor *w_gate,
     void *mtl_cmd_buf, uint32_t batch,
     void *mtl_buf_x, size_t off_x, ptrdiff_t x_row_stride_bytes,
@@ -162,7 +162,7 @@ FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
 /* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O in caller MTLBuffers.
  * Contract mirrors ftq_cuda_moe_gemm_f32_device and ftq_moe_gemm_desc (72B POD, byte strides, 0 = tight).
  * Accepts FTQ_MOE_SKIP_MISSING, FTQ_GEMM_ALLOW_FP16, and FTQ_GEMM_ALLOW_W8A8 (computing in overflow-safe F32);
- * rejects FTQ_GEMM_STRICT_INT8 and unknown bits with FTQ_E_UNSUPPORTED.
+ * rejects FTQ_GEMM_STRICT_INT8 and unknown bits with FTQ_ERROR_UNSUPPORTED.
  * mtl_buf_expert_to_slot must be NULL (with off_expert_to_slot == 0) iff desc->n_logical_experts == 0. */
 FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32(
     ftq_metal_ctx *ctx,
@@ -175,10 +175,10 @@ FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32(
     void *mtl_buf_y, size_t off_y);
 
 /* Routed MoE GEMM with optional fused bias/residual add and dual/packed GLU epilogue.
- * Contract mirrors ftq_cuda_moe_gemm_f32_device_ex: y[t, s, out_rows]; FTQ_BIAS_EXPERT is indexed by the
+ * Contract mirrors ftq_cuda_moe_gemm_f32_device_with_epilogue: y[t, s, out_rows]; FTQ_BIAS_EXPERT is indexed by the
  * raw d_ids[t, s] value; missing pairs are zeroed (or left untouched with FTQ_MOE_SKIP_MISSING).
  * tbl_gate (dual GLU) must match tbl in rows, cols and slot count. */
-FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_ex(
+FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
     ftq_metal_ctx *ctx, const ftq_metal_moe_table *tbl, const ftq_metal_moe_table *tbl_gate,
     void *mtl_cmd_buf, const ftq_moe_gemm_desc *desc,
     void *mtl_buf_ids, size_t off_ids,

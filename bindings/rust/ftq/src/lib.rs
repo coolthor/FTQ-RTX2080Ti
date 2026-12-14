@@ -170,7 +170,7 @@ impl OwnedTensor {
         let raw = &view.raw;
         let mut sizes = sys::ftq_buffer_sizes::default();
         let mut fmt = raw.fmt;
-        if fmt.flags & sys::FTQ_F_VAR_RATE != 0 {
+        if fmt.flags & sys::FTQ_FLAG_VAR_RATE != 0 {
             // Only the non-payload section sizes are needed here.
             fmt.rate_q3 = sys::FTQ_RATE_Q3_MIN;
         }
@@ -193,7 +193,7 @@ impl OwnedTensor {
             payload_bytes: raw.payload_bytes,
             scales: words(raw.scales.cast(), raw.scales_bytes),
             scales_bytes: raw.scales_bytes,
-            lut: (raw.fmt.flags & sys::FTQ_F_CUSTOM_LUT != 0)
+            lut: (raw.fmt.flags & sys::FTQ_FLAG_CUSTOM_LUT != 0)
                 .then(|| words(raw.lut.cast(), sizes.lut_bytes)),
             signs_in: signs(raw.signs_in, sizes.signs_in_bytes),
             signs_out: signs(raw.signs_out, sizes.signs_out_bytes),
@@ -264,16 +264,16 @@ impl OwnedTensor {
         let mut fmt = sys::ftq_format::default();
         unsafe { sys::ftq_format_init(&mut fmt, rows, cols, opts.rate_q3) };
         if opts.rot_in {
-            fmt.flags |= sys::FTQ_F_ROT_IN_128;
+            fmt.flags |= sys::FTQ_FLAG_ROT_IN_128;
         }
         if opts.rot_out {
-            fmt.flags |= sys::FTQ_F_ROT_OUT_128;
+            fmt.flags |= sys::FTQ_FLAG_ROT_OUT_128;
         }
         if tile_row_rates_q3.is_some() {
-            fmt.flags |= sys::FTQ_F_VAR_RATE;
+            fmt.flags |= sys::FTQ_FLAG_VAR_RATE;
         }
         if opts.fit_custom_lut {
-            fmt.flags |= sys::FTQ_F_CUSTOM_LUT;
+            fmt.flags |= sys::FTQ_FLAG_CUSTOM_LUT;
             fmt.lut_id = sys::FTQ_LUT_ID_CUSTOM;
             fmt.lut_version = sys::FTQ_LUT_VER_CUSTOM;
         }
@@ -432,8 +432,8 @@ impl<'a> TensorView<'a> {
             return Err(Error::InvalidArg);
         }
         if padded {
-            let rm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_OUT_128) != 0 { 128usize } else { 16usize };
-            let cm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_IN_128) != 0 { 128usize } else { 16usize };
+            let rm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_OUT_128) != 0 { 128usize } else { 16usize };
+            let cm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_IN_128) != 0 { 128usize } else { 16usize };
             Ok((
                 (self.raw.fmt.rows as usize).div_ceil(rm) * rm,
                 (self.raw.fmt.cols as usize).div_ceil(cm) * cm,
@@ -482,8 +482,8 @@ impl<'a> TensorView<'a> {
     pub fn dequant_i8(&self, decode_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
         let padded = (decode_flags & sys::FTQ_DECODE_PADDED) != 0;
         let (rows, cols) = if padded {
-            let rm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_OUT_128) != 0 { 128usize } else { 16usize };
-            let cm = if (self.raw.fmt.flags & sys::FTQ_F_ROT_IN_128) != 0 { 128usize } else { 16usize };
+            let rm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_OUT_128) != 0 { 128usize } else { 16usize };
+            let cm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_IN_128) != 0 { 128usize } else { 16usize };
             (
                 (self.raw.fmt.rows as usize).div_ceil(rm) * rm,
                 (self.raw.fmt.cols as usize).div_ceil(cm) * cm,
@@ -573,7 +573,7 @@ mod tests {
             let t = OwnedTensor::encode_f32(&weights, 17, 16, &opts, Some(&vec![16; count])).unwrap();
             let format: &sys::ftq_format = t.fmt();
             assert_eq!((t.rows(), t.cols(), t.rate_q3()), (17, 16, opts.rate_q3));
-            assert_eq!(format.flags & sys::FTQ_F_VAR_RATE, sys::FTQ_F_VAR_RATE);
+            assert_eq!(format.flags & sys::FTQ_FLAG_VAR_RATE, sys::FTQ_FLAG_VAR_RATE);
         }
     }
 
@@ -583,7 +583,7 @@ mod tests {
         let default_opts = EncodeOptions::default();
         assert!(!default_opts.rot_in && !default_opts.rot_out);
         let t_default = OwnedTensor::encode_f32(&w, 17, 16, &default_opts, None).unwrap();
-        assert_eq!(t_default.fmt().flags & sys::FTQ_F_ROT_BOTH_128, 0);
+        assert_eq!(t_default.fmt().flags & sys::FTQ_FLAG_ROT_BOTH_128, 0);
 
         let opts = EncodeOptions {
             rot_in: true,

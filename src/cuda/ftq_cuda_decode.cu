@@ -865,7 +865,7 @@ ftq_status launch_gemm_f16_bm(Weights v, unsigned pr, uint32_t batch,
         gemm_f16_fused<0, -1, false, BM><<<g, gemv_threads, 0, stream>>>(
             v, batch, x, ld_x, nx, y, ld_y, ny, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     } else {
-        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+        if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
         auto launch = [&](auto rate) {
             constexpr int NC = decltype(rate)::nc;
             constexpr int FB = decltype(rate)::fb;
@@ -980,7 +980,7 @@ __global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, 
 template<bool SplitK, class X, class Y>
 ftq_status dispatch_gemv_rate(Weights v, dim3 g, const X *x, unsigned nx,
                               Y *y, unsigned ny, cudaStream_t stream) {
-    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_E_UNSUPPORTED;
+    if (v.fixed.nc == 32u && v.fixed.fine_bits > 6u) return FTQ_ERROR_UNSUPPORTED;
     auto launch = [&](auto rate, auto lb) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
@@ -1081,7 +1081,7 @@ ftq_status launch_gemm_f16_bm2_strided(
         return launch_gemm_f16_bm<2>(v, pr, batch, x, ld_x, nx, static_cast<double *>(y),
                                      ld_y, ny, stream, x_scales, x_scale_stride_elems, ieee_f64_epilogue);
     }
-    return FTQ_E_INVALID_ARG;
+    return FTQ_ERROR_INVALID_ARG;
 }
 
 // Unified (NC, FB) template dispatch helper covering all nc=32 and nc=40 fine_bits variants (Rate14), with a generic fallback for others/var-rate.
@@ -1092,7 +1092,7 @@ static ftq_status dispatch_decode_rate(const ftq_cuda_tensor *w, Launch &&launch
         return FTQ_OK;
     }
     if (w->fixed.nc == 32u && w->fixed.fine_bits > 6u) {
-        return FTQ_E_UNSUPPORTED;
+        return FTQ_ERROR_UNSUPPORTED;
     }
     if (!dispatch_rate<Rate14>(w->fixed.nc, w->fixed.fine_bits, launch)) {
         launch(RateTag<0, -1>{});
@@ -1106,11 +1106,11 @@ extern "C" {
 
 ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                float *dst, uint32_t flags) {
-    if (!dst) return FTQ_E_INVALID_ARG;
-    if ((flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
+    if (!dst) return FTQ_ERROR_INVALID_ARG;
+    if ((flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     const bool keep_rot = (flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
     const bool padded   = (flags & FTQ_DECODE_PADDED) != 0u;
-    if (padded && !keep_rot) return FTQ_E_INVALID_ARG;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     Buffer<float> m;
@@ -1133,8 +1133,8 @@ ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
 ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                       int8_t *d_q8, ptrdiff_t dst_row_stride_bytes,
                                       float *d_row_scales, uint32_t decode_flags, void *cuda_stream) {
-    if (!d_q8 || !d_row_scales) return FTQ_E_INVALID_ARG;
-    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
+    if (!d_q8 || !d_row_scales) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
@@ -1198,11 +1198,11 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
 ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                       uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
                                       uint32_t decode_flags, void *cuda_stream) {
-    if (!d_f16) return FTQ_E_INVALID_ARG;
-    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_E_UNSUPPORTED;
+    if (!d_f16) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
     const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
-    if (padded && !keep_rot) return FTQ_E_INVALID_ARG;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     const unsigned rows = padded ? w->pr : w->fmt.rows;
@@ -1229,7 +1229,7 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     size_t count = 0, tmp_bytes = 0;
     if (!ftq_internal::safe_mul_size(size_t(w->pr), size_t(w->pc), &count) ||
         !ftq_internal::safe_mul_size(count, sizeof(float), &tmp_bytes))
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp), tmp_bytes, stream));
     auto enqueue = [&]() -> ftq_status {
         decode_f32_stored<<<grid2d_tiles(tpr, total_tr), threads, 0, stream>>>(
@@ -1249,7 +1249,7 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
 
 ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                int8_t *dst, float *scales) {
-    if (!dst || !scales) return FTQ_E_INVALID_ARG;
+    if (!dst || !scales) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
     const unsigned rows = w->fmt.rows;

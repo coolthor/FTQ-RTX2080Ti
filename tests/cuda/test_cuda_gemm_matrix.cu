@@ -44,7 +44,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             for (uint16_t q3 : f32_rates) {
                 ftq_format fmt{};
                 ftq_format_init(&fmt, R, C, q3);
-                fmt.flags = FTQ_F_CUSTOM_LUT;
+                fmt.flags = FTQ_FLAG_CUSTOM_LUT;
                 fmt.lut_kind = FTQ_LUT_FP16_1024;
                 fmt.lut_id = FTQ_LUT_ID_CUSTOM;
                 fmt.lut_version = FTQ_LUT_VER_CUSTOM;
@@ -79,7 +79,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         const uint32_t R = 16u, C = 17u, PC = 32u;
         ftq_format fmt{};
         ftq_format_init(&fmt, R, C, 28u); /* nc=40, fb=1 (eligible grid_may_overflow) */
-        fmt.flags = FTQ_F_CUSTOM_LUT;
+        fmt.flags = FTQ_FLAG_CUSTOM_LUT;
         fmt.lut_kind = FTQ_LUT_INT8_1024;
         fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         fmt.lut_version = FTQ_LUT_VER_CUSTOM;
@@ -155,7 +155,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         const uint16_t rates_q3[3] = {16u, 40u, 32u};
         ftq_format fmt{};
         ftq_format_init(&fmt, R, C, 32u);
-        fmt.flags = FTQ_F_VAR_RATE;
+        fmt.flags = FTQ_FLAG_VAR_RATE;
         fmt.lut_kind = FTQ_LUT_INT8_1024;
         fmt.scale_kind = FTQ_SCALE_FP32;
         std::vector<ftq_row_meta> rm(3);
@@ -229,12 +229,12 @@ int ftq_test_cuda_gemm_matrix(void) {
         struct RotCase { uint32_t R, C, flags; bool test_overlap; };
         const RotCase cases[] = {
             {256u, 256u, 0u,                true},
-            {256u, 256u, FTQ_F_ROT_IN_128,  true},
-            {256u, 256u, FTQ_F_ROT_OUT_128, true},
-            {256u, 256u, FTQ_F_ROT_BOTH_128,true},
-            {17u,  19u,  FTQ_F_ROT_IN_128,  false},
-            {17u,  19u,  FTQ_F_ROT_OUT_128, false},
-            {17u,  19u,  FTQ_F_ROT_BOTH_128,false},
+            {256u, 256u, FTQ_FLAG_ROT_IN_128,  true},
+            {256u, 256u, FTQ_FLAG_ROT_OUT_128, true},
+            {256u, 256u, FTQ_FLAG_ROT_BOTH_128,true},
+            {17u,  19u,  FTQ_FLAG_ROT_IN_128,  false},
+            {17u,  19u,  FTQ_FLAG_ROT_OUT_128, false},
+            {17u,  19u,  FTQ_FLAG_ROT_BOTH_128,false},
         };
         for (const auto &rc : cases) {
             std::vector<float> W((size_t)rc.R * rc.C);
@@ -383,7 +383,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         ftq_encode_opts eo{};
         ftq_encode_opts_init(&eo);
         eo.quality = FTQ_QUALITY_FAST;
-        const uint32_t rot_flags[] = {FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, FTQ_F_ROT_BOTH_128};
+        const uint32_t rot_flags[] = {FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, FTQ_FLAG_ROT_BOTH_128};
         for (uint32_t fl : rot_flags) {
             for (auto shp : std::vector<std::pair<uint32_t, uint32_t>>{{256u, 256u}, {17u, 19u}}) {
                 std::vector<float> W((size_t)shp.first * shp.second);
@@ -405,7 +405,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             const uint16_t rates_q3[3] = {16u, 40u, 32u};
             ftq_format fmt{};
             ftq_format_init(&fmt, R, C, 32u);
-            fmt.flags = FTQ_F_VAR_RATE;
+            fmt.flags = FTQ_FLAG_VAR_RATE;
             fmt.lut_kind = FTQ_LUT_INT8_1024;
             fmt.scale_kind = FTQ_SCALE_FP16;
             std::vector<ftq_row_meta> rm(3);
@@ -460,7 +460,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             const bool expect_elig =
                 (tv.fmt.lut_kind == FTQ_LUT_INT8_1024 || tv.fmt.lut_kind == FTQ_LUT_INT8_512) &&
                 std::fabs(tv.fmt.fine_delta - 0.1f) > 1e-4f;
-            if (expect_elig && !(tv.fmt.flags & FTQ_F_VAR_RATE)) {
+            if (expect_elig && !(tv.fmt.flags & FTQ_FLAG_VAR_RATE)) {
                 CCHECK(ftq_cuda_tensor_is_w8a8_eligible(ct) == 1, tag);
             }
 
@@ -520,7 +520,7 @@ int ftq_test_cuda_gemm_matrix(void) {
                     qnorm2 += rqv * rqv;
                 }
                 CCHECK(std::sqrt(err2 / (norm2 + 1e-12)) < tol, tag);
-                if ((tv.fmt.flags & FTQ_F_ROT_IN_128) == 0u && !(tv.fmt.flags & FTQ_F_VAR_RATE)) {
+                if ((tv.fmt.flags & FTQ_FLAG_ROT_IN_128) == 0u && !(tv.fmt.flags & FTQ_FLAG_VAR_RATE)) {
                     CCHECK(std::sqrt(qerr2 / (qnorm2 + 1e-12)) < 1.5e-3, tag);
                 }
             }
@@ -599,7 +599,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             uint16_t mix_q3[2] = {16u, 32u};
             ftq_encode_opts mo = eo;
             mo.row_rates_q3 = mix_q3;
-            auto enc_mix = ftq::encode_f32(W.data(), 32u, 32u, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST, &pool, &mo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
+            auto enc_mix = ftq::encode_f32(W.data(), 32u, 32u, 32u, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST, &pool, &mo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             enc_mix.row_meta[1].fine_delta = 0.1f;
             auto tv_mix = enc_mix.view();
             ftq_cuda_tensor *ct_mix = nullptr;
@@ -644,7 +644,7 @@ int ftq_test_cuda_gemm_matrix(void) {
             uint16_t row_q3[4] = {16u, 40u, 32u, 22u};
             ftq_encode_opts vo = eo;
             vo.row_rates_q3 = row_q3;
-            auto enc_odd = ftq::encode_f32(Wodd.data(), R, C, 32u, FTQ_F_VAR_RATE, FTQ_QUALITY_FAST,
+            auto enc_odd = ftq::encode_f32(Wodd.data(), R, C, 32u, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST,
                                            &pool, &vo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16);
             if (verify_w8a8(enc_odd.view(), 35u, 70 + 3, 50 + 5, false, true, 1.5e-3, true, "w8a8 var_rate 50x70") != 0)
                 return 1;
@@ -653,7 +653,7 @@ int ftq_test_cuda_gemm_matrix(void) {
         /* Rotations (ROT_IN, ROT_OUT, ROT_BOTH) + Gaussian activations */
         std::mt19937 rng_w(42u);
         std::normal_distribution<float> nd_w(0.0f, 1.0f);
-        const uint32_t rot_flags[] = {FTQ_F_ROT_IN_128, FTQ_F_ROT_OUT_128, FTQ_F_ROT_BOTH_128};
+        const uint32_t rot_flags[] = {FTQ_FLAG_ROT_IN_128, FTQ_FLAG_ROT_OUT_128, FTQ_FLAG_ROT_BOTH_128};
         for (uint32_t fl : rot_flags) {
             for (auto shp : std::vector<std::pair<uint32_t, uint32_t>>{{256u, 256u}, {50u, 70u}}) {
                 std::vector<float> W((size_t)shp.first * shp.second);

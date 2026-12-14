@@ -51,7 +51,7 @@ inline int build_exact_tensor(
     fmt.scale_kind = FTQ_SCALE_FP32;
     if (fine_delta_override > 0.0f) fmt.fine_delta = fine_delta_override;
     if (custom_lut_vals) {
-        fmt.flags |= FTQ_F_CUSTOM_LUT;
+        fmt.flags |= FTQ_FLAG_CUSTOM_LUT;
         fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         fmt.lut_version = FTQ_LUT_VER_CUSTOM;
     }
@@ -86,11 +86,11 @@ inline int build_exact_tensor(
         sp.lut = custom_lut.data();
         sp.lut_bytes = custom_lut.size();
     }
-    if (flags & FTQ_F_ROT_IN_128) {
+    if (flags & FTQ_FLAG_ROT_IN_128) {
         sp.signs_in = si.data();
         sp.signs_in_bytes = si.size();
     }
-    if (flags & FTQ_F_ROT_OUT_128) {
+    if (flags & FTQ_FLAG_ROT_OUT_128) {
         sp.signs_out = so.data();
         sp.signs_out_bytes = so.size();
     }
@@ -132,7 +132,7 @@ int ftq_test_cuda_gemm_i8(void) {
         std::vector<float> W_rot(32u * 128u, 0.5f);
         auto enc_i8_norot = ftq::encode_f32(W_small.data(), 32u, 32u, 16u, 0u, FTQ_QUALITY_FAST, &pool, &eo,
                                             FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
-        auto enc_i8_rotin = ftq::encode_f32(W_rot.data(), 32u, 128u, 16u, FTQ_F_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo,
+        auto enc_i8_rotin = ftq::encode_f32(W_rot.data(), 32u, 128u, 16u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo,
                                             FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
         auto enc_fp16_lut = ftq::encode_f32(W_small.data(), 32u, 32u, 48u, 0u, FTQ_QUALITY_FAST, &pool, &eo,
                                             FTQ_LUT_FP16_1024, FTQ_SCALE_FP32);
@@ -154,43 +154,43 @@ int ftq_test_cuda_gemm_i8(void) {
 
         /* Errors MUST NOT modify act_out_desc */
         CCHECK(ftq_cuda_quantize_x_i8_device(nullptr, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_INVALID_ARG,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx null ctx");
         CCHECK(std::memcmp(&desc_buf, &saved_dirty, sizeof(desc_buf)) == 0, "act_out_desc untouched on err");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 0u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_BAD_SHAPE,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_BAD_SHAPE,
                "qx cols=0");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, ct_norot, 0u, 16u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_BAD_SHAPE,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_BAD_SHAPE,
                "qx w_rot_ref cols mismatch");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, 0u, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_UNSUPPORTED,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_UNSUPPORTED,
                "qx x_dtype=0 rejected");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_SCALE_FP32, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_UNSUPPORTED,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_UNSUPPORTED,
                "qx x_dtype=FTQ_SCALE_FP32 rejected");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, -4,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_INVALID_ARG,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx negative stride");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 6,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_BAD_ALIGNMENT,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_BAD_ALIGNMENT,
                "qx unaligned stride");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 64,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_INVALID_ARG,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx short stride");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, UINT32_MAX - 14u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_E_BAD_SHAPE,
+                                             nullptr, nullptr, &desc_buf.hdr, stream) == FTQ_ERROR_BAD_SHAPE,
                "qx batch overflow");
         CCHECK(std::memcmp(&desc_buf, &saved_dirty, sizeof(desc_buf)) == 0, "act_out_desc still untouched");
 
         ftq_act_i8_desc bad_cap{};
         bad_cap.struct_size = 31u;
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &bad_cap, stream) == FTQ_E_ABI_MISMATCH,
+                                             nullptr, nullptr, &bad_cap, stream) == FTQ_ERROR_ABI_MISMATCH,
                "qx out cap < 32");
         bad_cap.struct_size = 4097u;
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                             nullptr, nullptr, &bad_cap, stream) == FTQ_E_ABI_MISMATCH,
+                                             nullptr, nullptr, &bad_cap, stream) == FTQ_ERROR_ABI_MISMATCH,
                "qx out cap > 4096");
 
         /* batch == 0 with dirty tail capacity 64 MUST succeed, zero tail, and set struct_size = 32 */
@@ -204,46 +204,46 @@ int ftq_test_cuda_gemm_i8(void) {
 
         /* gemm_i8_device validation before batch == 0 */
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, nullptr, nullptr, 0,
-                                       FTQ_GEMM_DEFAULT, stream) == FTQ_E_INVALID_ARG,
+                                       FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_INVALID_ARG,
                "gi8 null act");
         BigDesc in_desc{};
         ftq_act_i8_desc_init(&in_desc.hdr);
         in_desc.hdr.struct_size = 64u;
         in_desc.tail[5] = 1u;
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_DEFAULT, stream) == FTQ_E_UNSUPPORTED,
+                                       FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_UNSUPPORTED,
                "gi8 non-zero input tail");
         in_desc.tail[5] = 0u;
         in_desc.hdr.struct_size = 32u;
         in_desc.hdr.domain = 2u;
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_DEFAULT, stream) == FTQ_E_UNSUPPORTED,
+                                       FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_UNSUPPORTED,
                "gi8 invalid domain");
         in_desc.hdr.domain = FTQ_ACT_DOMAIN_LOGICAL;
         in_desc.hdr.scale_row_stride_bytes = 2u;
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_DEFAULT, stream) == FTQ_E_BAD_ALIGNMENT,
+                                       FTQ_GEMM_DEFAULT, stream) == FTQ_ERROR_BAD_ALIGNMENT,
                "gi8 scale_row_stride_bytes=2 unaligned");
         in_desc.hdr.scale_row_stride_bytes = 0u;
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING, stream) == FTQ_E_UNSUPPORTED,
+                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING, stream) == FTQ_ERROR_UNSUPPORTED,
                "gi8 skip missing rejected");
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_norot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_STRICT_INT8, stream) == FTQ_E_INVALID_ARG,
+                                       FTQ_GEMM_STRICT_INT8, stream) == FTQ_ERROR_INVALID_ARG,
                "gi8 strict without allow_w8a8");
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_fp16, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_E_UNSUPPORTED,
+                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_ERROR_UNSUPPORTED,
                "gi8 strict on ineligible fp16 lut even at batch=0");
         CCHECK(ftq_cuda_gemm_i8_device(ctx, ct_rot, 0u, nullptr, nullptr, &in_desc.hdr, nullptr, 0,
-                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_E_UNSUPPORTED,
+                                       FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_STRICT_INT8, stream) == FTQ_ERROR_UNSUPPORTED,
                "gi8 strict on LOGICAL+ROT_IN even at batch=0");
 
         /* Strict flag rejected by legacy f32 / f16 entries too */
         CCHECK(ftq_cuda_gemm_f32_device(ctx, ct_norot, 0u, nullptr, 0, nullptr, 0,
-                                        FTQ_GEMM_STRICT_INT8, stream) == FTQ_E_UNSUPPORTED,
+                                        FTQ_GEMM_STRICT_INT8, stream) == FTQ_ERROR_UNSUPPORTED,
                "f32 rejects STRICT_INT8");
         CCHECK(ftq_cuda_gemm_f16_device(ctx, ct_norot, 0u, nullptr, 0, nullptr, 0,
-                                        FTQ_GEMM_STRICT_INT8, stream) == FTQ_E_UNSUPPORTED,
+                                        FTQ_GEMM_STRICT_INT8, stream) == FTQ_ERROR_UNSUPPORTED,
                "f16 rejects STRICT_INT8");
 
         /* Overlap rejection in quantize_x_i8_device when batch > 0 */
@@ -251,16 +251,16 @@ int ftq_test_cuda_gemm_i8(void) {
         CCHECK(cudaMalloc(&tmp_dev, 4096u) == cudaSuccess, "malloc overlap");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 2u, 32u, tmp_dev, FTQ_ACT_DTYPE_FP32, 0,
                                              static_cast<int8_t *>(tmp_dev),
-                                             static_cast<float *>(tmp_dev) + 128u, nullptr, stream) == FTQ_E_INVALID_ARG,
+                                             static_cast<float *>(tmp_dev) + 128u, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx dx==dqx rejected");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 2u, 32u, tmp_dev, FTQ_ACT_DTYPE_FP32, 0,
                                              static_cast<int8_t *>(tmp_dev) + 512u,
-                                             static_cast<float *>(tmp_dev), nullptr, stream) == FTQ_E_INVALID_ARG,
+                                             static_cast<float *>(tmp_dev), nullptr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx dx==dxs rejected");
         CCHECK(ftq_cuda_quantize_x_i8_device(ctx, nullptr, 2u, 32u, tmp_dev, FTQ_ACT_DTYPE_FP32, 0,
                                              static_cast<int8_t *>(tmp_dev) + 512u,
                                              reinterpret_cast<float *>(static_cast<uint8_t *>(tmp_dev) + 512u),
-                                             nullptr, stream) == FTQ_E_INVALID_ARG,
+                                             nullptr, stream) == FTQ_ERROR_INVALID_ARG,
                "qx dqx==dxs rejected");
 
         /* Multi-GPU cross-device check + DeviceGuard restore if dev_count >= 2 */
@@ -268,7 +268,7 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_cuda_ctx *ctx1 = nullptr;
             CCHECK(ftq_cuda_create(1, &ctx1) == FTQ_OK && ctx1 != nullptr, "ctx1");
             CCHECK(ftq_cuda_quantize_x_i8_device(ctx1, ct_norot, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
-                                                 nullptr, nullptr, nullptr, stream) == FTQ_E_INVALID_ARG,
+                                                 nullptr, nullptr, nullptr, stream) == FTQ_ERROR_INVALID_ARG,
                    "cross device w_rot_ref");
             CCHECK(cudaSetDevice(0) == cudaSuccess, "set dev 0");
             CCHECK(ftq_cuda_quantize_x_i8_device(ctx1, nullptr, 0u, 32u, nullptr, FTQ_ACT_DTYPE_FP32, 0,
@@ -362,7 +362,7 @@ int ftq_test_cuda_gemm_i8(void) {
             BlobTensor own_rot;
             std::vector<uint8_t> pos_signs(16u * 2u, 0u); /* 256 cols -> 2 blocks */
             std::vector<float> rs(16u, 1.0f);
-            CCHECK(build_exact_tensor(16u, 256u, 16u, FTQ_F_ROT_IN_128, FTQ_LUT_INT8_1024, 0.0f,
+            CCHECK(build_exact_tensor(16u, 256u, 16u, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, 0.0f,
                                       nullptr, rs.data(), pos_signs.data(), nullptr, nullptr, own_rot) == 0,
                    "own_rot 256");
             ftq_cuda_tensor *ct_r = nullptr;
@@ -428,9 +428,9 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_encode_opts eo_a = eo, eo_b = eo;
             eo_a.sign_seed = 0x1111111111111111ULL;
             eo_b.sign_seed = 0x2222222222222222ULL;
-            auto e_a = ftq::encode_f32(W.data(), 32u, 128u, 32u, FTQ_F_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo_a,
+            auto e_a = ftq::encode_f32(W.data(), 32u, 128u, 32u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo_a,
                                        FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
-            auto e_b = ftq::encode_f32(W.data(), 32u, 128u, 32u, FTQ_F_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo_b,
+            auto e_b = ftq::encode_f32(W.data(), 32u, 128u, 32u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo_b,
                                        FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
             ftq_tensor tv_a = e_a.view();
             ftq_tensor tv_b = e_b.view();
@@ -525,7 +525,7 @@ int ftq_test_cuda_gemm_i8(void) {
             CCHECK(build_exact_tensor(16u, 1u, 16u, 0u, FTQ_LUT_INT8_1024, 0.0f,
                                       clut_const.data(), rs_2p20.data(), nullptr, nullptr, nullptr, own_w8_c1) == 0,
                    "own_w8_c1");
-            CCHECK(build_exact_tensor(128u, 1u, 16u, FTQ_F_ROT_OUT_128, FTQ_LUT_INT8_1024, 0.0f,
+            CCHECK(build_exact_tensor(128u, 1u, 16u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_INT8_1024, 0.0f,
                                       clut_const.data(), rs_2p125.data(), nullptr, zero_so.data(), nullptr, own_rotout) == 0,
                    "own_rotout");
             /* Build FTQ_LUT_FP16_1024 custom? No, builtin FTQ_LUT_FP16_1024 with encode_f32(W=[1,0...]) at rate_q3=48! */
@@ -709,7 +709,7 @@ int ftq_test_cuda_gemm_i8(void) {
             ftq_format_init(&fmt_k, R, K, 16u); /* nc=32, fb=0, 64B/tile */
             fmt_k.lut_kind = FTQ_LUT_INT8_512;
             fmt_k.scale_kind = FTQ_SCALE_FP32;
-            fmt_k.flags = FTQ_F_CUSTOM_LUT;
+            fmt_k.flags = FTQ_FLAG_CUSTOM_LUT;
             fmt_k.lut_id = FTQ_LUT_ID_CUSTOM;
             fmt_k.lut_version = FTQ_LUT_VER_CUSTOM;
             ftq_buffer_sizes sz_k{};
@@ -776,7 +776,7 @@ int ftq_test_cuda_gemm_i8(void) {
         {
             std::vector<float> W(16u * 128u, 0.0f);
             for (uint32_t r = 0; r < 16u; ++r) W[r * 128u + r] = 1.0f;
-            auto enc = ftq::encode_f32(W.data(), 16u, 128u, 32u, FTQ_F_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo,
+            auto enc = ftq::encode_f32(W.data(), 16u, 128u, 32u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool, &eo,
                                        FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
             ftq_tensor tv_2a = enc.view();
             ftq_cuda_tensor *ct = nullptr;

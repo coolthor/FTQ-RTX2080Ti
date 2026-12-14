@@ -729,7 +729,7 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
         uint8_t *tr_payload = c->payload + c->tile_row_byte_offsets[tr];
 
         if (!c->keep_initial_scales) {
-            bool unrotated = (c->fmt->flags & FTQ_F_ROT_BOTH_128) == 0u;
+            bool unrotated = (c->fmt->flags & FTQ_FLAG_ROT_BOTH_128) == 0u;
             float max_span = c->st->max_abs + (rs.fine_bits ? 0.5f * (float)((1u << rs.fine_bits) - 1u) * delta : 0.0f);
             for (uint32_t r = 0; r < 16u; r++) {
                 if (c->unrotated_rows && (row0 + r >= c->fmt->rows)) {
@@ -859,45 +859,45 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
                                   ftq_encode_out *out, const ftq_exec *exec) {
     ftq_status st = ftq_format_validate(fmt);
     if (st != FTQ_OK) return st;
-    if (!src || !out || !out->payload || !out->scales) return FTQ_E_INVALID_ARG;
+    if (!src || !out || !out->payload || !out->scales) return FTQ_ERROR_INVALID_ARG;
     st = ftq_internal::validate_row_stride_bytes(src_row_stride_bytes, sizeof(float), fmt->cols, fmt->rows);
     if (st != FTQ_OK) return st;
-    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_E_INVALID_ARG;
+    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
 
     ftq_encode_opts opts{};
     if (opts_in) {
-        if (opts_in->struct_size != sizeof(ftq_encode_opts)) return FTQ_E_ABI_MISMATCH;
-        if (opts_in->reserved != 0u) return FTQ_E_INVALID_ARG;
+        if (opts_in->struct_size != sizeof(ftq_encode_opts)) return FTQ_ERROR_ABI_MISMATCH;
+        if (opts_in->reserved != 0u) return FTQ_ERROR_INVALID_ARG;
         opts = *opts_in;
     } else {
         ftq_encode_opts_init(&opts);
     }
-    if (opts.quality > FTQ_QUALITY_FAST || opts.weight_kind > FTQ_WEIGHT_LDLQ) return FTQ_E_INVALID_ARG;
+    if (opts.quality > FTQ_QUALITY_FAST || opts.weight_kind > FTQ_WEIGHT_LDLQ) return FTQ_ERROR_INVALID_ARG;
 
     ftq_buffer_sizes sz{};
     st = ftq_encode_sizes(fmt, opts.row_rates_q3, &sz);
     if (st != FTQ_OK) return st;
     if (out->payload_cap < sz.payload_bytes || out->scales_cap < sz.scales_bytes)
-        return FTQ_E_BUFFER_TOO_SMALL;
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
     if (sz.signs_in_bytes && (!out->signs_in || out->signs_in_cap < sz.signs_in_bytes))
-        return FTQ_E_BUFFER_TOO_SMALL;
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
     if (sz.signs_out_bytes && (!out->signs_out || out->signs_out_cap < sz.signs_out_bytes))
-        return FTQ_E_BUFFER_TOO_SMALL;
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
     if (sz.row_meta_entries && (!out->row_meta || out->row_meta_cap < sz.row_meta_entries))
-        return FTQ_E_BUFFER_TOO_SMALL;
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
     if (opts.fit_custom_lut && (!out->lut_out || out->lut_cap < sz.lut_bytes))
-        return FTQ_E_BUFFER_TOO_SMALL;
-    if (!opts.fit_custom_lut && (fmt->flags & FTQ_F_CUSTOM_LUT)) {
-        if (!out->lut_out || out->lut_cap < sz.lut_bytes) return FTQ_E_BUFFER_TOO_SMALL;
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    if (!opts.fit_custom_lut && (fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
+        if (!out->lut_out || out->lut_cap < sz.lut_bytes) return FTQ_ERROR_BUFFER_TOO_SMALL;
         uint32_t M = ftq_internal::lut_entry_count(fmt->lut_kind);
         if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
             const int8_t *p = static_cast<const int8_t *>(out->lut_out);
-            for (uint32_t i = 0; i < 2u * M; i++) if (p[i] < 0) return FTQ_E_INVALID_ARG;
+            for (uint32_t i = 0; i < 2u * M; i++) if (p[i] < 0) return FTQ_ERROR_INVALID_ARG;
         } else {
             const uint8_t *raw = static_cast<const uint8_t *>(out->lut_out);
             for (uint32_t i = 0; i < 2u * M; i++) {
                 if (!std::isfinite(ftq_internal::fp16_to_fp32(ftq_internal::load_le16(raw + 2u * i))))
-                    return FTQ_E_INVALID_ARG;
+                    return FTQ_ERROR_INVALID_ARG;
             }
         }
     }
@@ -914,18 +914,18 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     for (uint32_t r = 0; r < fmt->rows; r++) {
         const float *sr = src + (ptrdiff_t)r * sstride;
         for (uint32_t c = 0; c < fmt->cols; c++) {
-            if (!std::isfinite(sr[c])) return FTQ_E_INVALID_ARG;
+            if (!std::isfinite(sr[c])) return FTQ_ERROR_INVALID_ARG;
         }
     }
     if (opts.weight_kind == FTQ_WEIGHT_DIAG && opts.weights_imp) {
         for (uint32_t c = 0; c < fmt->cols; c++) {
-            if (!std::isfinite(opts.weights_imp[c]) || opts.weights_imp[c] < 0.0f) return FTQ_E_INVALID_ARG;
+            if (!std::isfinite(opts.weights_imp[c]) || opts.weights_imp[c] < 0.0f) return FTQ_ERROR_INVALID_ARG;
         }
     } else if (has_ldlq) {
         size_t h_elems = 0;
-        if (!ftq_internal::safe_mul_size((size_t)fmt->cols, (size_t)fmt->cols, &h_elems)) return FTQ_E_BAD_SHAPE;
+        if (!ftq_internal::safe_mul_size((size_t)fmt->cols, (size_t)fmt->cols, &h_elems)) return FTQ_ERROR_BAD_SHAPE;
         for (size_t i = 0; i < h_elems; i++) {
-            if (!std::isfinite(opts.weights_imp[i])) return FTQ_E_INVALID_ARG;
+            if (!std::isfinite(opts.weights_imp[i])) return FTQ_ERROR_INVALID_ARG;
         }
     }
 
@@ -937,7 +937,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         !ftq_internal::safe_add_size(w_bytes, 63u, &w_aligned) ||
         !ftq_internal::safe_mul_size((size_t)n_workers, per_worker, &workers_bytes) ||
         !ftq_internal::safe_add_size(w_aligned & ~63ull, workers_bytes, &need_ws))
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
 
     uint8_t *ws_raw = nullptr;
     bool own_ws = false;
@@ -945,7 +945,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         ws_raw = static_cast<uint8_t *>(exec->ws);
     } else {
         ws_raw = static_cast<uint8_t *>(std::malloc(need_ws + 64u));
-        if (!ws_raw) return FTQ_E_OUT_OF_MEMORY;
+        if (!ws_raw) return FTQ_ERROR_OUT_OF_MEMORY;
         own_ws = true;
     }
     uint8_t *ws_aligned = reinterpret_cast<uint8_t *>(((uintptr_t)ws_raw + 63u) & ~(uintptr_t)63u);
@@ -959,13 +959,13 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
 
     /* Optional Hadamard rotations: stored_weights = R_out * W * R_in^T, where R = H_128 diag(s) */
     const auto &kt = ftq_internal::get_kernels();
-    if (fmt->flags & FTQ_F_ROT_IN_128) {
+    if (fmt->flags & FTQ_FLAG_ROT_IN_128) {
         generate_packed_signs(opts.sign_seed ^ 0xA5A5A5A5A5A5A5A5ull, pc, out->signs_in);
         for (uint32_t r = 0; r < fmt->rows; r++) {
             kt.fwht128_f32(stored_weights + (size_t)r * pc, pc / FTQ_FWHT_BLOCK, out->signs_in, 1);
         }
     }
-    if (fmt->flags & FTQ_F_ROT_OUT_128) {
+    if (fmt->flags & FTQ_FLAG_ROT_OUT_128) {
         generate_packed_signs(opts.sign_seed ^ 0x5A5A5A5A5A5A5A5Aull, pr, out->signs_out);
         float col[FTQ_FWHT_BLOCK];
         for (uint32_t rb = 0; rb < pr / FTQ_FWHT_BLOCK; rb++) {
@@ -1000,18 +1000,18 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     };
 
     /* Prepare importance / LDLQ curvature weights (with zero-weight unrotated padding) */
-    const bool rot_in = (fmt->flags & FTQ_F_ROT_IN_128) != 0u;
-    const bool rot_out = (fmt->flags & FTQ_F_ROT_OUT_128) != 0u;
+    const bool rot_in = (fmt->flags & FTQ_FLAG_ROT_IN_128) != 0u;
+    const bool rot_out = (fmt->flags & FTQ_FLAG_ROT_OUT_128) != 0u;
     const bool has_col_pad = (!rot_in) && (pc > fmt->cols);
 
     if (has_ldlq) {
         size_t pc2 = 0;
-        if (!ftq_internal::safe_mul_size((size_t)pc, (size_t)pc, &pc2)) { cleanup(); return FTQ_E_BAD_SHAPE; }
+        if (!ftq_internal::safe_mul_size((size_t)pc, (size_t)pc, &pc2)) { cleanup(); return FTQ_ERROR_BAD_SHAPE; }
         float *H_use = static_cast<float *>(std::calloc(pc2, sizeof(float)));
         col_imp = static_cast<float *>(std::malloc((size_t)pc * sizeof(float)));
         U_ldlq  = static_cast<float *>(std::malloc(pc2 * sizeof(float)));
         tile_col_order = static_cast<uint32_t *>(std::malloc((size_t)tiles_per_row * sizeof(uint32_t)));
-        if (!H_use || !col_imp || !U_ldlq || !tile_col_order) { std::free(H_use); cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+        if (!H_use || !col_imp || !U_ldlq || !tile_col_order) { std::free(H_use); cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
         for (uint32_t r = 0; r < fmt->cols; r++) {
             std::memcpy(H_use + (size_t)r * pc, opts.weights_imp + (size_t)r * fmt->cols,
                         (size_t)fmt->cols * sizeof(float));
@@ -1032,13 +1032,13 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         }
         bool ok = factor_ldlq(H_use, pc, col_imp, U_ldlq, tile_col_order);
         std::free(H_use);
-        if (!ok) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+        if (!ok) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
         if (has_col_pad) {
             for (uint32_t c = fmt->cols; c < pc; c++) col_imp[c] = 0.0f;
         }
     } else if ((opts.weight_kind == FTQ_WEIGHT_DIAG && opts.weights_imp) || has_col_pad) {
         col_imp = static_cast<float *>(std::malloc((size_t)pc * sizeof(float)));
-        if (!col_imp) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+        if (!col_imp) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
         if (opts.weight_kind == FTQ_WEIGHT_DIAG && opts.weights_imp) {
             for (uint32_t c = 0; c < pc; c++) {
                 if (c < fmt->cols) col_imp[c] = opts.weights_imp[c] > 0.0f ? opts.weights_imp[c] : 1e-6f;
@@ -1062,7 +1062,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     tile_row_byte_offsets = static_cast<uint64_t *>(std::calloc(tile_rows, sizeof(uint64_t)));
     tile_row_fine_deltas  = static_cast<float *>(std::calloc(tile_rows, sizeof(float)));
     st_tab      = static_cast<StateTable *>(std::malloc(sizeof(StateTable)));
-    if (!row_scales || !tile_row_byte_offsets || !tile_row_fine_deltas || !st_tab) { cleanup(); return FTQ_E_OUT_OF_MEMORY; }
+    if (!row_scales || !tile_row_byte_offsets || !tile_row_fine_deltas || !st_tab) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
 
     const uint32_t valid_r = rot_out ? pr : fmt->rows;
     const uint32_t valid_c = rot_in  ? pc : fmt->cols;
@@ -1078,13 +1078,13 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         if (!fit_custom_quantile_lut(stored_weights, valid_r, valid_c, pr, pc, row_scales,
                                      fmt->lut_kind, out->lut_out, lut_f32)) {
             cleanup();
-            return FTQ_E_OUT_OF_MEMORY;
+            return FTQ_ERROR_OUT_OF_MEMORY;
         }
-    } else if ((fmt->flags & FTQ_F_CUSTOM_LUT) && out->lut_out) {
+    } else if ((fmt->flags & FTQ_FLAG_CUSTOM_LUT) && out->lut_out) {
         ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, out->lut_out, lut_f32);
     } else {
         const void *builtin_lut = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
-        if (!builtin_lut) { cleanup(); return FTQ_E_UNSUPPORTED; }
+        if (!builtin_lut) { cleanup(); return FTQ_ERROR_UNSUPPORTED; }
         ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, builtin_lut, lut_f32);
     }
 
@@ -1094,7 +1094,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     uint64_t acc_off = 0;
     for (uint32_t tr = 0; tr < tile_rows; tr++) {
         tile_row_byte_offsets[tr] = acc_off;
-        uint16_t rq = (fmt->flags & FTQ_F_VAR_RATE) ? (opts.row_rates_q3 ? opts.row_rates_q3[tr] : fmt->rate_q3) : fmt->rate_q3;
+        uint16_t rq = (fmt->flags & FTQ_FLAG_VAR_RATE) ? (opts.row_rates_q3 ? opts.row_rates_q3[tr] : fmt->rate_q3) : fmt->rate_q3;
         acc_off += (uint64_t)tiles_per_row * 4u * (uint64_t)rq;
     }
 
@@ -1110,7 +1110,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     ectx.pc = pc;
     ectx.tile_rows = tile_rows;
     ectx.tiles_per_row = tiles_per_row;
-    ectx.tile_row_rates_q3 = (fmt->flags & FTQ_F_VAR_RATE) ? opts.row_rates_q3 : nullptr;
+    ectx.tile_row_rates_q3 = (fmt->flags & FTQ_FLAG_VAR_RATE) ? opts.row_rates_q3 : nullptr;
     ectx.tile_row_byte_offsets = tile_row_byte_offsets;
     ectx.row_scales = row_scales;
     ectx.tile_row_fine_deltas = tile_row_fine_deltas;
@@ -1134,7 +1134,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     float final_delta = (fmt->fine_delta > 0.0f)
                       ? (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(fmt->fine_delta) : fmt->fine_delta)
                       : (use_i8_lut && rs_nom.fine_bits > 0u ? snap_int8_fine_delta(rs_nom.default_delta * st_tab->rms) : rs_nom.default_delta);
-    if (!(fmt->flags & FTQ_F_VAR_RATE) && rs_nom.fine_bits > 0u && fmt->fine_delta == 0.0f) {
+    if (!(fmt->flags & FTQ_FLAG_VAR_RATE) && rs_nom.fine_bits > 0u && fmt->fine_delta == 0.0f) {
         double dsum = 0.0;
         for (uint32_t tr = 0; tr < tile_rows; tr++) dsum += tile_row_fine_deltas[tr];
         final_delta = (float)(dsum / (double)tile_rows);
@@ -1164,7 +1164,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         }
     }
 
-    if (fmt->flags & FTQ_F_VAR_RATE) {
+    if (fmt->flags & FTQ_FLAG_VAR_RATE) {
         for (uint32_t tr = 0; tr < tile_rows; tr++) {
             out->row_meta[tr].byte_offset = tile_row_byte_offsets[tr];
             out->row_meta[tr].fine_delta  = tile_row_fine_deltas[tr];

@@ -25,7 +25,7 @@ Why not pure Rust for the core? Both **CUDA** (`nvcc`) and **Apple Metal** (`Obj
 2. **Single-Load Folded `half2` Emitter & Four Symmetric Versioned Codebooks**:
    - One 32-bit multiply (`0x61C88647u`), one 32-bit `half2` LUT read (from shared/threadgroup memory), and one sign XOR (`^ (h & 0x80008000u)`) decode two weights simultaneously.
    - Four symmetric built-in Gaussian pair tables explicitly versioned by `(lut_id, lut_version)`: `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) & `FTQ_LUT_INT8_512` (1 KB) with exact dyadic $2^{-6}$ integer magnitudes for exact INT8 grid `dequant_i8` (with per-row `absmax / 127` fallback on overflow or off-grid `fine_delta`) + zero-overhead `half2` decode; `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw`, 4 KB) & `FTQ_LUT_FP16_512` (2 KB) for high-precision `5.5–8.0 bpw` or FP16/BF16 prefill (with raw C `fmt.rate_q3 >= 44` custom-INT8 callers setting `fmt.lut_kind` explicitly).
-   - Supports per-tensor custom empirical or externally learned LUTs (`FTQ_F_CUSTOM_LUT`, `lut_id = 0`) for unrotated heavy-tail weight distributions.
+   - Supports per-tensor custom empirical or externally learned LUTs (`FTQ_FLAG_CUSTOM_LUT`, `lut_id = 0`) for unrotated heavy-tail weight distributions.
 3. **Zero-I2F High-Occupancy GPU Kernels**:
    - **Coalesced 16-lane row-per-lane mapping**: 16 consecutive lanes decode the 16 rows of one tile in lockstep; row `r` obtains row `(r - 1) & 15`'s coarse word via 1-cycle warp shuffle (`simd_shuffle` / `__shfl_sync`) with zero redundant global memory reads.
    - **Half2 fused coarse + fine dot**: fine sub-planes decompose algebraically via tiny shared-memory `half4`/`half2` LUTs (`f1[16]` 128 B, `f2[16]` 64 B, `f4[256]` 1 KB), eliminating scalar int-to-float conversions and bit-merging.

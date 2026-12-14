@@ -70,7 +70,7 @@ ftq_status resolve_lut_i8_u16(uint8_t lut_kind, uint32_t lut_id, uint32_t lut_ve
     }
     const uint32_t M = ftq_internal::lut_entry_count(lut_kind);
     const void *src = custom_lut ? custom_lut : ftq_builtin_lut_resolve(lut_kind, lut_id, lut_version);
-    if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return FTQ_E_UNSUPPORTED;
+    if (!src || M == 0u || M > FTQ_LUT_MAX_ENTRIES) return FTQ_ERROR_UNSUPPORTED;
     const int8_t *p = static_cast<const int8_t *>(src);
     for (uint32_t m = 0u; m < M; ++m) {
         int qa = p[2u * m + 0u]; if (qa < 0) qa = -qa; if (qa > 127) qa = 127;
@@ -85,7 +85,7 @@ bool probe_cpu_decode_uses_fma() {
     static const bool fused = [] {
         ftq_format fmt{};
         ftq_format_init(&fmt, 16u, 16u, 32u); /* nc=32, fb=2 */
-        fmt.flags = FTQ_F_CUSTOM_LUT;
+        fmt.flags = FTQ_FLAG_CUSTOM_LUT;
         fmt.lut_kind = FTQ_LUT_FP16_1024;
         fmt.lut_id = FTQ_LUT_ID_CUSTOM;
         fmt.lut_version = FTQ_LUT_VER_CUSTOM;
@@ -185,18 +185,18 @@ static void preallocate_splitk_pool(SplitKPool *pool, int device) {
 ftq_status try_acquire_splitk_slot(
     ftq_cuda_ctx *ctx, unsigned tr_count, unsigned split_k, unsigned partials_per_tr_sk,
     SplitKScratch *out, bool *out_acquired, cudaStream_t stream) {
-    if (!out || !out_acquired) return FTQ_E_INVALID_ARG;
+    if (!out || !out_acquired) return FTQ_ERROR_INVALID_ARG;
     *out = SplitKScratch{};
     *out_acquired = false;
-    if (!ctx || !ctx->splitk_pool) return FTQ_E_UNSUPPORTED;
-    if (tr_count == 0u || split_k < 2u || partials_per_tr_sk == 0u) return FTQ_E_INVALID_ARG;
+    if (!ctx || !ctx->splitk_pool) return FTQ_ERROR_UNSUPPORTED;
+    if (tr_count == 0u || split_k < 2u || partials_per_tr_sk == 0u) return FTQ_ERROR_INVALID_ARG;
     size_t p_elems = 0u, p_bytes = 0u, p_aligned = 0u, c_bytes = 0u;
     if (!ftq_internal::safe_mul_size(size_t(tr_count), size_t(split_k), &p_elems) ||
         !ftq_internal::safe_mul_size(p_elems, size_t(partials_per_tr_sk), &p_elems) ||
         !ftq_internal::safe_mul_size(p_elems, sizeof(float), &p_bytes) ||
         !align256_size(p_bytes, &p_aligned) ||
         !ftq_internal::safe_mul_size(size_t(tr_count), sizeof(uint32_t), &c_bytes)) {
-        return FTQ_E_BAD_SHAPE;
+        return FTQ_ERROR_BAD_SHAPE;
     }
 
     SplitKPool *pool = ctx->splitk_pool.get();
@@ -300,7 +300,7 @@ ftq_status probe_actual_i8_overflow(const ftq_cuda_tensor &w, bool *out_ovf) {
 }
 
 ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
-    if (!ctx) return FTQ_E_INVALID_ARG;
+    if (!ctx) return FTQ_ERROR_INVALID_ARG;
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
     if (ctx->builtin_luts.empty()) {
         static constexpr uint8_t kKinds[4] = {
@@ -311,9 +311,9 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
         for (uint32_t k = 0; k < 4u; ++k) {
             uint8_t lk = kKinds[k];
             const void *raw = ftq_builtin_lut_resolve(lk, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
-            if (!raw) return FTQ_E_UNSUPPORTED;
+            if (!raw) return FTQ_ERROR_UNSUPPORTED;
             std::unique_ptr<BuiltinLutCacheEntry> e(new(std::nothrow) BuiltinLutCacheEntry{});
-            if (!e) return FTQ_E_OUT_OF_MEMORY;
+            if (!e) return FTQ_ERROR_OUT_OF_MEMORY;
             e->lut_kind = lk;
             e->lut_id = FTQ_LUT_ID_GAUSS_FIB;
             e->lut_version = FTQ_LUT_VER_V1;
@@ -359,11 +359,11 @@ ftq_status get_builtin_lut_entry(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t l
 
 extern "C" {
 ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
-    if (!out_ctx) return FTQ_E_INVALID_ARG;
+    if (!out_ctx) return FTQ_ERROR_INVALID_ARG;
     *out_ctx = nullptr;
-    if (device_id < 0) return FTQ_E_INVALID_ARG;
+    if (device_id < 0) return FTQ_ERROR_INVALID_ARG;
     std::unique_ptr<ftq_cuda_ctx> ctx(new(std::nothrow) ftq_cuda_ctx{});
-    if (!ctx) return FTQ_E_OUT_OF_MEMORY;
+    if (!ctx) return FTQ_ERROR_OUT_OF_MEMORY;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(guard.enter(device_id));
     FTQ_CUDA_RETURN_IF_ERROR(cudaGetDeviceProperties(&ctx->prop, device_id));
@@ -373,7 +373,7 @@ ftq_status ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx) {
         ctx->splitk_pool = std::make_shared<SplitKPool>();
         preallocate_splitk_pool(ctx->splitk_pool.get(), device_id);
     } catch (...) {
-        return FTQ_E_OUT_OF_MEMORY;
+        return FTQ_ERROR_OUT_OF_MEMORY;
     }
     int mempool_supported = 0;
     if (cudaDeviceGetAttribute(&mempool_supported, cudaDevAttrMemoryPoolsSupported, device_id) == cudaSuccess &&
@@ -410,29 +410,29 @@ const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx) {
     return ctx ? ctx->prop.name : nullptr;
 }
 ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cuda_tensor **out) {
-    if (!out) return FTQ_E_INVALID_ARG;
+    if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
-    if (!ctx || !t) return FTQ_E_INVALID_ARG;
+    if (!ctx || !t) return FTQ_ERROR_INVALID_ARG;
     FTQ_RETURN_IF_ERROR(ftq_tensor_validate(t));
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
     std::unique_ptr<ftq_cuda_tensor> w(new(std::nothrow) ftq_cuda_tensor{});
-    if (!w) return FTQ_E_OUT_OF_MEMORY;
+    if (!w) return FTQ_ERROR_OUT_OF_MEMORY;
     w->fmt = t->fmt;
     w->device = ctx->device;
     w->sm_major = ctx->prop.major;
     w->pr = ftq_internal::padded_rows_for(t->fmt);
     w->pc = ftq_internal::padded_cols_for(t->fmt);
-    if (!w->pr || !w->pc) return FTQ_E_BAD_SHAPE;
+    if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
     unsigned nr = w->pr / 16;
     const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
         t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
     w->may_have_i8_grid_overflow = false;
     std::unique_ptr<TileRowRate[]> h_var_rows;
-    if (t->fmt.flags & FTQ_F_VAR_RATE) {
+    if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
-        if (!h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_E_OUT_OF_MEMORY;
+        if (!h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_ERROR_OUT_OF_MEMORY;
         unsigned num_eligible_tile_rows = 0;
         for (unsigned r = 0; r < nr; ++r) {
             const auto &m = t->row_meta[r];
@@ -471,7 +471,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         // tile otherwise starts every CTA at the same page-relative offset.
         size_t width = w->tile_row_pitch_bytes;
         w->tile_row_pitch_bytes += 128;
-        if (w->tile_row_pitch_bytes > SIZE_MAX / nr) return FTQ_E_OUT_OF_MEMORY;
+        if (w->tile_row_pitch_bytes > SIZE_MAX / nr) return FTQ_ERROR_OUT_OF_MEMORY;
         w->payload_storage_bytes = size_t(nr) * w->tile_row_pitch_bytes;
         w->readable_payload_bytes = w->payload_storage_bytes;
         FTQ_RETURN_IF_ERROR(w->payload.alloc(w->payload_storage_bytes));
@@ -481,7 +481,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         FTQ_RETURN_IF_ERROR(w->payload.upload(t->payload, w->packed_payload_bytes));
     }
     std::unique_ptr<float[]> scales(new(std::nothrow) float[w->pr]);
-    if (!scales) return FTQ_E_OUT_OF_MEMORY;
+    if (!scales) return FTQ_ERROR_OUT_OF_MEMORY;
     for (unsigned r = 0; r < w->pr; ++r) scales[r] = ftq_internal::load_row_scale(t, r);
     FTQ_RETURN_IF_ERROR(w->scales.upload(scales.get(), w->pr));
     ftq_internal::PairLutF32 precise;
@@ -499,8 +499,8 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
     w->lut_shift = precise.shift;
     w->lut_mask = precise.mask;
-    if (t->fmt.flags & FTQ_F_ROT_IN_128) FTQ_RETURN_IF_ERROR(w->signs_in.upload(t->signs_in, w->pc / 8));
-    if (t->fmt.flags & FTQ_F_ROT_OUT_128) FTQ_RETURN_IF_ERROR(w->signs_out.upload(t->signs_out, w->pr / 8));
+    if (t->fmt.flags & FTQ_FLAG_ROT_IN_128) FTQ_RETURN_IF_ERROR(w->signs_in.upload(t->signs_in, w->pc / 8));
+    if (t->fmt.flags & FTQ_FLAG_ROT_OUT_128) FTQ_RETURN_IF_ERROR(w->signs_out.upload(t->signs_out, w->pr / 8));
     w->payload_ptr = w->payload.p;
     w->scales_ptr = w->scales.p;
     w->signs_in_ptr = w->signs_in.p;
@@ -534,56 +534,56 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
 ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format *fmt,
                                             const ftq_cuda_device_spans *sp,
                                             ftq_cuda_tensor **out) {
-    if (!out) return FTQ_E_INVALID_ARG;
+    if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
-    if (!ctx || !fmt || !sp || !sp->d_payload || !sp->d_scales) return FTQ_E_INVALID_ARG;
+    if (!ctx || !fmt || !sp || !sp->d_payload || !sp->d_scales) return FTQ_ERROR_INVALID_ARG;
     FTQ_RETURN_IF_ERROR(ftq_format_validate(fmt));
-    if ((reinterpret_cast<uintptr_t>(sp->d_payload) & 3u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if ((reinterpret_cast<uintptr_t>(sp->d_payload) & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     const uintptr_t sc_align = (fmt->scale_kind == FTQ_SCALE_FP32) ? 3u : 1u;
-    if ((reinterpret_cast<uintptr_t>(sp->d_scales) & sc_align) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if ((reinterpret_cast<uintptr_t>(sp->d_scales) & sc_align) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
 
     std::unique_ptr<ftq_cuda_tensor> w(new(std::nothrow) ftq_cuda_tensor{});
-    if (!w) return FTQ_E_OUT_OF_MEMORY;
+    if (!w) return FTQ_ERROR_OUT_OF_MEMORY;
     w->fmt = *fmt;
     w->device = ctx->device;
     w->sm_major = ctx->prop.major;
     w->pr = ftq_internal::padded_rows_for(*fmt);
     w->pc = ftq_internal::padded_cols_for(*fmt);
-    if (!w->pr || !w->pc) return FTQ_E_BAD_SHAPE;
+    if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
     unsigned nr = w->pr / 16;
 
     const uint64_t need_scales = uint64_t(w->pr) * (fmt->scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
-    if (sp->scales_bytes != need_scales) return FTQ_E_CORRUPT;
+    if (sp->scales_bytes != need_scales) return FTQ_ERROR_CORRUPT;
 
     std::unique_ptr<TileRowRate[]> h_var_rows;
     w->may_have_i8_grid_overflow = false;
-    if (fmt->flags & FTQ_F_VAR_RATE) {
-        if (sp->tile_row_pitch_bytes != 0u) return FTQ_E_INVALID_ARG;
+    if (fmt->flags & FTQ_FLAG_VAR_RATE) {
+        if (sp->tile_row_pitch_bytes != 0u) return FTQ_ERROR_INVALID_ARG;
         uint64_t need_rm = uint64_t(nr) * sizeof(ftq_row_meta);
-        if (!sp->d_row_meta || sp->row_meta_bytes != need_rm) return FTQ_E_CORRUPT;
+        if (!sp->d_row_meta || sp->row_meta_bytes != need_rm) return FTQ_ERROR_CORRUPT;
         std::unique_ptr<ftq_row_meta[]> h_rm(new(std::nothrow) ftq_row_meta[nr]);
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
-        if (!h_rm || !h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_E_OUT_OF_MEMORY;
+        if (!h_rm || !h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_ERROR_OUT_OF_MEMORY;
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_rm.get(), sp->d_row_meta, size_t(need_rm), cudaMemcpyDeviceToHost));
         uint64_t expect_off = 0;
         unsigned num_eligible_tile_rows = 0;
         for (unsigned r = 0; r < nr; ++r) {
             const auto &m = h_rm[r];
             if (m.reserved[0] || m.reserved[1] || !std::isfinite(m.fine_delta) || m.fine_delta < 0.0f)
-                return FTQ_E_CORRUPT;
-            if (m.byte_offset != expect_off) return FTQ_E_CORRUPT;
+                return FTQ_ERROR_CORRUPT;
+            if (m.byte_offset != expect_off) return FTQ_ERROR_CORRUPT;
             FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, h_var_rows[r]));
             host_tile_row_i8_grid_eligible[r] = ftq_internal::is_tile_row_i8_grid_eligible(
                 fmt->lut_kind, (uint8_t)h_var_rows[r].fine_bits, h_var_rows[r].fine_delta) ? 1u : 0u;
             num_eligible_tile_rows += host_tile_row_i8_grid_eligible[r];
             uint64_t row_b = uint64_t(w->pc / 16) * h_var_rows[r].tile_bytes;
-            if (row_b > UINT64_MAX - expect_off) return FTQ_E_BAD_SHAPE;
+            if (row_b > UINT64_MAX - expect_off) return FTQ_ERROR_BAD_SHAPE;
             expect_off += row_b;
         }
-        if (expect_off > SIZE_MAX || sp->payload_bytes < expect_off) return FTQ_E_CORRUPT;
+        if (expect_off > SIZE_MAX || sp->payload_bytes < expect_off) return FTQ_ERROR_CORRUPT;
         w->i8_grid_mode = (num_eligible_tile_rows == nr) ? i8_grid_all_eligible
                         : (num_eligible_tile_rows == 0u ? i8_grid_none_eligible : i8_grid_mixed);
         if (w->i8_grid_mode == i8_grid_mixed) {
@@ -601,15 +601,15 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
         size_t row_w = 0, tight_bytes = 0, span_prev = 0, min_bytes = 0, stor_bytes = 0;
         if (!ftq_internal::safe_mul_size(size_t(w->pc / 16), size_t(w->fixed.tile_bytes), &row_w) ||
             !ftq_internal::safe_mul_size(size_t(nr), row_w, &tight_bytes))
-            return FTQ_E_BAD_SHAPE;
-        if (sp->tile_row_pitch_bytes > SIZE_MAX) return FTQ_E_BAD_SHAPE;
+            return FTQ_ERROR_BAD_SHAPE;
+        if (sp->tile_row_pitch_bytes > SIZE_MAX) return FTQ_ERROR_BAD_SHAPE;
         size_t pitch = sp->tile_row_pitch_bytes ? size_t(sp->tile_row_pitch_bytes) : row_w;
-        if (pitch < row_w || (pitch & 3u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+        if (pitch < row_w || (pitch & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
         if (!ftq_internal::safe_mul_size(size_t(nr - 1), pitch, &span_prev) ||
             !ftq_internal::safe_add_size(span_prev, row_w, &min_bytes) ||
             !ftq_internal::safe_mul_size(size_t(nr), pitch, &stor_bytes))
-            return FTQ_E_BAD_SHAPE;
-        if (sp->payload_bytes < min_bytes) return FTQ_E_CORRUPT;
+            return FTQ_ERROR_BAD_SHAPE;
+        if (sp->payload_bytes < min_bytes) return FTQ_ERROR_CORRUPT;
         w->tile_row_width_bytes = row_w;
         w->tile_row_pitch_bytes = pitch;
         w->packed_payload_bytes = tight_bytes;
@@ -625,11 +625,11 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     } else {
         std::unique_ptr<uint16_t[]> h_sc16(new(std::nothrow) uint16_t[w->pr]);
         std::unique_ptr<float[]> h_sc32(new(std::nothrow) float[w->pr]);
-        if (!h_sc16 || !h_sc32) return FTQ_E_OUT_OF_MEMORY;
+        if (!h_sc16 || !h_sc32) return FTQ_ERROR_OUT_OF_MEMORY;
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_sc16.get(), sp->d_scales, size_t(need_scales), cudaMemcpyDeviceToHost));
         for (unsigned r = 0; r < w->pr; ++r) {
             float sc = ftq_internal::fp16_to_fp32(h_sc16[r]);
-            if (!std::isfinite(sc) || sc < 0.0f) return FTQ_E_CORRUPT;
+            if (!std::isfinite(sc) || sc < 0.0f) return FTQ_ERROR_CORRUPT;
             h_sc32[r] = sc;
         }
         FTQ_RETURN_IF_ERROR(w->scales.upload(h_sc32.get(), w->pr));
@@ -639,25 +639,25 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     /* LUT sidecars (tiny: <= 8 KB): resolve built-in or copy custom LUT from device. */
     const void *h_lut_ptr = nullptr;
     std::unique_ptr<uint8_t[]> h_lut_buf;
-    if (fmt->flags & FTQ_F_CUSTOM_LUT) {
+    if (fmt->flags & FTQ_FLAG_CUSTOM_LUT) {
         size_t lb = ftq_lut_byte_size(fmt->lut_kind);
-        if (!sp->d_lut || sp->lut_bytes != lb) return FTQ_E_CORRUPT;
+        if (!sp->d_lut || sp->lut_bytes != lb) return FTQ_ERROR_CORRUPT;
         h_lut_buf.reset(new(std::nothrow) uint8_t[lb]);
-        if (!h_lut_buf) return FTQ_E_OUT_OF_MEMORY;
+        if (!h_lut_buf) return FTQ_ERROR_OUT_OF_MEMORY;
         FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_lut_buf.get(), sp->d_lut, lb, cudaMemcpyDeviceToHost));
         if (ftq_internal::is_lut_int8(fmt->lut_kind)) {
             const int8_t *p = reinterpret_cast<const int8_t *>(h_lut_buf.get());
-            for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_E_CORRUPT;
+            for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_ERROR_CORRUPT;
         } else {
             for (size_t i = 0; i < lb; i += 2) {
                 float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(h_lut_buf.get() + i));
-                if (!std::isfinite(v)) return FTQ_E_CORRUPT;
+                if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
             }
         }
         h_lut_ptr = h_lut_buf.get();
     } else {
         h_lut_ptr = ftq_builtin_lut_resolve(fmt->lut_kind, fmt->lut_id, fmt->lut_version);
-        if (!h_lut_ptr) return FTQ_E_UNSUPPORTED;
+        if (!h_lut_ptr) return FTQ_ERROR_UNSUPPORTED;
     }
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise);
@@ -694,12 +694,12 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     }
 
     /* Borrow signs_in / signs_out directly on device (zero copy). */
-    if (fmt->flags & FTQ_F_ROT_IN_128) {
-        if (!sp->d_signs_in || sp->signs_in_bytes != uint64_t(w->pc / 8)) return FTQ_E_CORRUPT;
+    if (fmt->flags & FTQ_FLAG_ROT_IN_128) {
+        if (!sp->d_signs_in || sp->signs_in_bytes != uint64_t(w->pc / 8)) return FTQ_ERROR_CORRUPT;
         w->signs_in_ptr = sp->d_signs_in;
     }
-    if (fmt->flags & FTQ_F_ROT_OUT_128) {
-        if (!sp->d_signs_out || sp->signs_out_bytes != uint64_t(w->pr / 8)) return FTQ_E_CORRUPT;
+    if (fmt->flags & FTQ_FLAG_ROT_OUT_128) {
+        if (!sp->d_signs_out || sp->signs_out_bytes != uint64_t(w->pr / 8)) return FTQ_ERROR_CORRUPT;
         w->signs_out_ptr = sp->d_signs_out;
     }
     FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
@@ -711,10 +711,10 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
 ftq_status ftq_cuda_tensor_from_device_blob(ftq_cuda_ctx *ctx, const uint8_t hdr64[64],
                                             const uint8_t *d_blob, uint64_t blob_bytes,
                                             ftq_cuda_tensor **out) {
-    if (!out) return FTQ_E_INVALID_ARG;
+    if (!out) return FTQ_ERROR_INVALID_ARG;
     *out = nullptr;
-    if (!ctx || !hdr64 || !d_blob) return FTQ_E_INVALID_ARG;
-    if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!ctx || !hdr64 || !d_blob) return FTQ_ERROR_INVALID_ARG;
+    if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     ftq_blob_layout lay{};
     FTQ_RETURN_IF_ERROR(ftq_blob_parse_header(hdr64, blob_bytes, &lay));
     ftq_cuda_device_spans sp{};

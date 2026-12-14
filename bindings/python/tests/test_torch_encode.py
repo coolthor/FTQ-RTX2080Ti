@@ -41,7 +41,7 @@ class TorchEncodeTests(unittest.TestCase):
 
         # 1. FP32, FP16, BF16 (rotation off by default unless hadamard=True)
         t_default = ftq.encode_torch(w_f32, bpw=4.0, device=self.device)
-        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_F_ROT_BOTH_128, 0)
+        self.assertEqual(int(t_default.fmt.flags) & ftq.FTQ_FLAG_ROT_BOTH_128, 0)
         self.assertIsNone(t_default.signs_in)
         self.assertIsNone(t_default.signs_out)
 

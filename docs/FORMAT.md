@@ -9,8 +9,8 @@ This document specifies the exact bit-level representation of **FTQ v1.0** (`FTQ
 - Logical tensor shape: `rows (N) × cols (K)`.
 - Base tile size: **`16 × 16`** (`256` weights per tile), stored in **row-major tile order** (`tile_rows = padded_rows / 16`, `tiles_per_row = padded_cols / 16`).
 - Alignment / padding:
-  - `padded_rows = align_up(rows, (flags & FTQ_F_ROT_OUT_128) ? 128 : 16)`
-  - `padded_cols = align_up(cols, (flags & FTQ_F_ROT_IN_128)  ? 128 : 16)`
+  - `padded_rows = align_up(rows, (flags & FTQ_FLAG_ROT_OUT_128) ? 128 : 16)`
+  - `padded_cols = align_up(cols, (flags & FTQ_FLAG_ROT_IN_128)  ? 128 : 16)`
   - Out-of-bounds logical rows/cols are zero-padded prior to optional FWHT-128 rotation.
 
 ---
@@ -95,7 +95,7 @@ w[r][c] = row_scale[row0 + r] * (w_coarse + fine_delta * ((float)u[r][c] - 0.5f 
 
 ## 4. Optional Orthonormal FWHT-128 Rotation
 
-When `FTQ_F_ROT_IN_128` and/or `FTQ_F_ROT_OUT_128` are set:
+When `FTQ_FLAG_ROT_IN_128` and/or `FTQ_FLAG_ROT_OUT_128` are set:
 - Forward transform: $R = H_{128} \operatorname{diag}(s)$, where $H_{128}$ is the normalized Sylvester Hadamard matrix ($H_{128}^2 = I$) and $s_i \in \{+1, -1\}$ is packed as 1 bit per element (`bit == 1` $\Rightarrow -1$).
 - Stored matrix: $W' = R_{\text{out}} W R_{\text{in}}^T$.
 - Fused GEMV: $y = R_{\text{out}}^T (W' (R_{\text{in}} x))$ where $R^T = \operatorname{diag}(s) H_{128}$.
@@ -117,13 +117,13 @@ When `FTQ_F_ROT_IN_128` and/or `FTQ_F_ROT_OUT_128` are set:
 | 60 | 4 | `flags_ext` (bit 0 = has embedded custom `[lut]` section; all upper bits must be 0) |
 
 **Explicit Codebook Provenance & Backward Compatibility**:
-- Built-in codebooks always record explicit `(lut_kind, lut_id, lut_version)` in the 64-byte header (e.g., `lut_id = FTQ_LUT_ID_GAUSS_FIB (1)`, `lut_version = FTQ_LUT_VER_V1 (1)`) with `flags_ext = 0` (zero embedded table bytes). Decoders preserve immutable historical built-in tables by `(lut_id, lut_version)`, reject unknown revisions with `FTQ_E_UNSUPPORTED`, and always bind `ftq_tensor.lut` to the resolved non-NULL table pointer in memory (`ftq_builtin_lut_resolve`).
-- Custom / empirical / learned codebooks set `FTQ_F_CUSTOM_LUT`, `lut_id = FTQ_LUT_ID_CUSTOM (0)`, `lut_version = 0`, `flags_ext = 1`, and embed the raw positive-quadrant pair table in the `[lut]` section (`1024/2048/4096 B` per `lut_kind`).
+- Built-in codebooks always record explicit `(lut_kind, lut_id, lut_version)` in the 64-byte header (e.g., `lut_id = FTQ_LUT_ID_GAUSS_FIB (1)`, `lut_version = FTQ_LUT_VER_V1 (1)`) with `flags_ext = 0` (zero embedded table bytes). Decoders preserve immutable historical built-in tables by `(lut_id, lut_version)`, reject unknown revisions with `FTQ_ERROR_UNSUPPORTED`, and always bind `ftq_tensor.lut` to the resolved non-NULL table pointer in memory (`ftq_builtin_lut_resolve`).
+- Custom / empirical / learned codebooks set `FTQ_FLAG_CUSTOM_LUT`, `lut_id = FTQ_LUT_ID_CUSTOM (0)`, `lut_version = 0`, `flags_ext = 1`, and embed the raw positive-quadrant pair table in the `[lut]` section (`1024/2048/4096 B` per `lut_kind`).
 
 Sections (each padded to 16-byte boundary; zero-copy `ftq_blob_read` requires the blob base pointer to be at least 8-byte aligned):
 `[payload] [scales] [lut?] [signs_in?] [signs_out?] [row_meta?]`
 
-- **`row_meta` binary layout** (`padded_rows / 16` contiguous 16-byte little-endian records, present iff `FTQ_F_VAR_RATE`):
+- **`row_meta` binary layout** (`padded_rows / 16` contiguous 16-byte little-endian records, present iff `FTQ_FLAG_VAR_RATE`):
   - Offset `0..7`: `uint64_t byte_offset` (monotonically contiguous from `0`; final row end must equal `payload_bytes`)
   - Offset `8..11`: `float fine_delta` (finite `>= 0.0f`)
   - Offset `12..13`: `uint16_t rate_q3` (`8..64`)
@@ -132,7 +132,7 @@ Sections (each padded to 16-byte boundary; zero-copy `ftq_blob_read` requires th
   - **Tile-row eligibility (`i8_grid_eligible`)**: A tile-row is eligible for the exact INT8 grid path iff `lut_kind ∈ {FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512}` AND (`fine_bits == 0` OR effective `fine_delta` is finite in `[0.0, 256.0]` with `fine_delta * 64` within `1e-4` of a non-negative even integer `2 * half_step`).
   - **Per-row overflow (`i8_grid_overflow`) & per-row absmax fallback (`row_absmax` / `requantize`)**: Within an eligible tile-row, each matrix row decodes directly onto the INT8 grid with output scale `dst_row_scales[r] = stored_row_scale[r] / 64` whenever every element across the requested column extent lies in `[-127, 127]` (`-128` counts as overflow). Any individual matrix row containing an out-of-range code — as well as every row of an ineligible (off-grid) tile-row — independently falls back per row to `absmax / 127` requantization over the requested column extent (writing `0` codes and `0.0f` scale when `absmax == 0`). All backends (CPU, Metal, CUDA) match identically.
 - **Rotated Prefill GEMM Contract (`FTQ_DECODE_PADDED`)**:
-  - For non-128-multiple matrices with `FTQ_F_ROT_IN_128` or `FTQ_F_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DECODE_PADDED` (combined with `FTQ_DECODE_KEEP_ROTATED` for FP32/FP16, optional for INT8): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
+  - For non-128-multiple matrices with `FTQ_FLAG_ROT_IN_128` or `FTQ_FLAG_ROT_OUT_128`, stored rotated weights are non-zero in the padded region `[padded_rows, padded_cols]`. Prefill GEMM MUST request `FTQ_DECODE_PADDED` (combined with `FTQ_DECODE_KEEP_ROTATED` for FP32/FP16, optional for INT8): zero-pad `X[M, K]` to `[M, padded_cols]` → input FWHT-128 → GEMM against full `[padded_rows, padded_cols]` stored weights (applying row & token scales before output rotation) → inverse output FWHT-128 → crop to `[M, rows]`.
 
 ---
 
@@ -146,8 +146,8 @@ To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Cand
 - Physical safetensors components (packed contiguously with zero inter-tensor gaps per the official Safetensors specification; the JSON header is space-padded so the data section starts on a 16-byte file offset):
   - `<name>.ftq.payload` (`U8[payload_bytes]`)
   - `<name>.ftq.scales` (`F16[padded_rows]` or `F32[padded_rows]`)
-  - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_F_CUSTOM_LUT`)
-  - `<name>.ftq.signs_in` (`U8[padded_cols / 8]`, present iff `FTQ_F_ROT_IN_128`)
-  - `<name>.ftq.signs_out` (`U8[padded_rows / 8]`, present iff `FTQ_F_ROT_OUT_128`)
-  - `<name>.ftq.row_meta` (`U8[padded_rows / 16, 16]`, present iff `FTQ_F_VAR_RATE`)
+  - `<name>.ftq.lut` (`I8[M, 2]` or `F16[M, 2]`, present iff `FTQ_FLAG_CUSTOM_LUT`)
+  - `<name>.ftq.signs_in` (`U8[padded_cols / 8]`, present iff `FTQ_FLAG_ROT_IN_128`)
+  - `<name>.ftq.signs_out` (`U8[padded_rows / 8]`, present iff `FTQ_FLAG_ROT_OUT_128`)
+  - `<name>.ftq.row_meta` (`U8[padded_rows / 16, 16]`, present iff `FTQ_FLAG_VAR_RATE`)
 - Readers bind external spans via C11 `ftq_tensor_from_sections()` so `.ftq` blobs and `.safetensors` models share identical validation and zero-copy semantics.

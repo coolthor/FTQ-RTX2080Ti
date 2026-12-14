@@ -760,20 +760,20 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
     ftq_cuda_ctx *ctx, uint32_t n_slots, const uint8_t *host_headers64,
     const uint8_t *d_blobs_base, uint64_t blob_stride_bytes,
     ftq_cuda_moe_table **out_table) {
-    if (!out_table) return FTQ_E_INVALID_ARG;
+    if (!out_table) return FTQ_ERROR_INVALID_ARG;
     *out_table = nullptr;
-    if (!ctx || n_slots == 0u || !host_headers64 || !d_blobs_base) return FTQ_E_INVALID_ARG;
-    if ((reinterpret_cast<uintptr_t>(d_blobs_base) & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+    if (!ctx || n_slots == 0u || !host_headers64 || !d_blobs_base) return FTQ_ERROR_INVALID_ARG;
+    if ((reinterpret_cast<uintptr_t>(d_blobs_base) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
     if (blob_stride_bytes != 0ull) {
-        if (blob_stride_bytes < 64ull) return FTQ_E_INVALID_ARG;
-        if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_E_BAD_ALIGNMENT;
+        if (blob_stride_bytes < 64ull) return FTQ_ERROR_INVALID_ARG;
+        if ((blob_stride_bytes & 7ull) != 0ull) return FTQ_ERROR_BAD_ALIGNMENT;
     }
 
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
     try {
         std::unique_ptr<ftq_cuda_moe_table> tbl(new(std::nothrow) ftq_cuda_moe_table{});
-        if (!tbl) return FTQ_E_OUT_OF_MEMORY;
+        if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner_ctx = ctx;
         tbl->device = ctx->device;
         tbl->sm_major = ctx->prop.major;
@@ -798,26 +798,26 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
                 host_headers64 + size_t(e) * 64u, blob_stride_bytes, &lay));
             uint64_t blob_off_u64 = 0ull;
             if (blob_stride_bytes > 0ull) {
-                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_E_BAD_SHAPE;
+                if (uint64_t(e) > UINT64_MAX / blob_stride_bytes) return FTQ_ERROR_BAD_SHAPE;
                 blob_off_u64 = uint64_t(e) * blob_stride_bytes;
             } else {
                 blob_off_u64 = running_off_u64;
-                if (lay.blob_bytes > UINT64_MAX - running_off_u64) return FTQ_E_BAD_SHAPE;
+                if (lay.blob_bytes > UINT64_MAX - running_off_u64) return FTQ_ERROR_BAD_SHAPE;
                 running_off_u64 += lay.blob_bytes;
             }
-            if (blob_off_u64 > size_t(-1)) return FTQ_E_BAD_SHAPE;
+            if (blob_off_u64 > size_t(-1)) return FTQ_ERROR_BAD_SHAPE;
             const uint8_t *d_blob = d_blobs_base + size_t(blob_off_u64);
-            if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_E_BAD_ALIGNMENT;
+            if ((reinterpret_cast<uintptr_t>(d_blob) & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
 
             if (e == 0u) {
                 tbl->rows = lay.fmt.rows;
                 tbl->cols = lay.fmt.cols;
             } else if (lay.fmt.rows != tbl->rows || lay.fmt.cols != tbl->cols) {
-                return FTQ_E_BAD_SHAPE;
+                return FTQ_ERROR_BAD_SHAPE;
             }
             unsigned pr = ftq_internal::padded_rows_for(lay.fmt);
             unsigned pc = ftq_internal::padded_cols_for(lay.fmt);
-            if (!pr || !pc) return FTQ_E_BAD_SHAPE;
+            if (!pr || !pc) return FTQ_ERROR_BAD_SHAPE;
             h_pr[e] = pr;
             tbl->pr_max = std::max(tbl->pr_max, pr);
             tbl->pc_max = std::max(tbl->pc_max, pc);
@@ -836,11 +836,11 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
             unsigned nr = pr / 16u;
             std::unique_ptr<TileRowRate[]> h_var;
             uint8_t grid_mode = i8_grid_none_eligible;
-            if (lay.fmt.flags & FTQ_F_VAR_RATE) {
-                if (lay.row_meta_bytes != uint64_t(nr) * sizeof(ftq_row_meta)) return FTQ_E_CORRUPT;
+            if (lay.fmt.flags & FTQ_FLAG_VAR_RATE) {
+                if (lay.row_meta_bytes != uint64_t(nr) * sizeof(ftq_row_meta)) return FTQ_ERROR_CORRUPT;
                 std::unique_ptr<ftq_row_meta[]> h_rm(new(std::nothrow) ftq_row_meta[nr]);
                 h_var.reset(new(std::nothrow) TileRowRate[nr]);
-                if (!h_rm || !h_var) return FTQ_E_OUT_OF_MEMORY;
+                if (!h_rm || !h_var) return FTQ_ERROR_OUT_OF_MEMORY;
                 FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_rm.get(), d_blob + lay.row_meta_offset,
                                                     size_t(lay.row_meta_bytes), cudaMemcpyDeviceToHost));
                 uint64_t expect_off = 0u;
@@ -848,14 +848,14 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
                 for (unsigned r = 0u; r < nr; ++r) {
                     const auto &m = h_rm[r];
                     if (m.reserved[0] || m.reserved[1] || !std::isfinite(m.fine_delta) || m.fine_delta < 0.0f)
-                        return FTQ_E_CORRUPT;
-                    if (m.byte_offset != expect_off) return FTQ_E_CORRUPT;
+                        return FTQ_ERROR_CORRUPT;
+                    if (m.byte_offset != expect_off) return FTQ_ERROR_CORRUPT;
                     FTQ_RETURN_IF_ERROR(make_tile_row_rate(m.rate_q3, m.fine_delta, m.byte_offset, h_var[r]));
                     if (ftq_internal::is_tile_row_i8_grid_eligible(lay.fmt.lut_kind, uint8_t(h_var[r].fine_bits), h_var[r].fine_delta))
                         ++n_elig;
                     expect_off += uint64_t(pc / 16u) * h_var[r].tile_bytes;
                 }
-                if (lay.payload_bytes < expect_off) return FTQ_E_CORRUPT;
+                if (lay.payload_bytes < expect_off) return FTQ_ERROR_CORRUPT;
                 grid_mode = (n_elig == nr) ? i8_grid_all_eligible : i8_grid_none_eligible;
                 Buffer<TileRowRate> dbuf;
                 FTQ_RETURN_IF_ERROR(dbuf.upload(h_var.get(), nr));
@@ -867,26 +867,26 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
                     lay.fmt.lut_kind, uint8_t(w.fixed.fine_bits), w.fixed.fine_delta)
                     ? i8_grid_all_eligible : i8_grid_none_eligible;
                 size_t row_w = 0u;
-                if (!ftq_internal::safe_mul_size(size_t(pc / 16u), size_t(w.fixed.tile_bytes), &row_w)) return FTQ_E_BAD_SHAPE;
+                if (!ftq_internal::safe_mul_size(size_t(pc / 16u), size_t(w.fixed.tile_bytes), &row_w)) return FTQ_ERROR_BAD_SHAPE;
                 w.tile_row_pitch_bytes = row_w;
             }
 
             const void *h_custom_ptr = nullptr;
             std::unique_ptr<uint8_t[]> h_custom_buf;
             ftq_internal::PairLutF32 pr_lut{};
-            if (lay.fmt.flags & FTQ_F_CUSTOM_LUT) {
+            if (lay.fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
                 size_t lb = ftq_lut_byte_size(lay.fmt.lut_kind);
-                if (!lb || lay.lut_bytes != lb) return FTQ_E_CORRUPT;
+                if (!lb || lay.lut_bytes != lb) return FTQ_ERROR_CORRUPT;
                 h_custom_buf.reset(new(std::nothrow) uint8_t[lb]);
-                if (!h_custom_buf) return FTQ_E_OUT_OF_MEMORY;
+                if (!h_custom_buf) return FTQ_ERROR_OUT_OF_MEMORY;
                 FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_custom_buf.get(), d_blob + lay.lut_offset, lb, cudaMemcpyDeviceToHost));
                 if (ftq_internal::is_lut_int8(lay.fmt.lut_kind)) {
                     const int8_t *p = reinterpret_cast<const int8_t *>(h_custom_buf.get());
-                    for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_E_CORRUPT;
+                    for (size_t i = 0; i < lb; ++i) if (p[i] < 0) return FTQ_ERROR_CORRUPT;
                 } else {
                     for (size_t i = 0; i < lb; i += 2) {
                         float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(h_custom_buf.get() + i));
-                        if (!std::isfinite(v)) return FTQ_E_CORRUPT;
+                        if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
                     }
                 }
                 h_custom_ptr = h_custom_buf.get();
@@ -910,7 +910,7 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
             } else {
                 const BuiltinLutCacheEntry *be = nullptr;
                 FTQ_RETURN_IF_ERROR(get_builtin_lut_entry(ctx, lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version, &be));
-                if (!be) return FTQ_E_UNSUPPORTED;
+                if (!be) return FTQ_ERROR_UNSUPPORTED;
                 w.precise = be->precise.p;
                 w.lut_h2 = be->lut_h2.p;
                 w.lut_i8 = be->lut_i8_u16.p;
@@ -976,7 +976,7 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
             int h_bad = 0;
             FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(&h_bad, d_bad.p, sizeof(int), cudaMemcpyDeviceToHost));
-            if (h_bad != 0) return FTQ_E_CORRUPT;
+            if (h_bad != 0) return FTQ_ERROR_CORRUPT;
         }
 
         FTQ_RETURN_IF_ERROR(tbl->d_experts.upload(h_experts.data(), n_slots));
@@ -1042,7 +1042,7 @@ ftq_status ftq_cuda_moe_table_from_device_blobs(
         *out_table = tbl.release();
         return FTQ_OK;
     } catch (const std::bad_alloc &) {
-        return FTQ_E_OUT_OF_MEMORY;
+        return FTQ_ERROR_OUT_OF_MEMORY;
     }
 }
 
