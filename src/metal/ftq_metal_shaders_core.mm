@@ -798,7 +798,7 @@ inline float2 fine4_centered_f2(uint b) {
 
 struct RawTileWords {
     uint w0, w1, w2;
-    uint f4_lo, f4_hi, f2_w, f1_m;
+    uint f2_w, f1_m;
 };
 
 inline void load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
@@ -813,13 +813,8 @@ inline void load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
         raw.w1 = tile[rp.w1_idx];
         raw.w2 = tile[rp.w2_idx];
     }
-    if (fb) {
+    if (fb && !(fb & 4u)) {
         device const uint *plane = tile + (nc >> 1);
-        if (fb & 4u) {
-            raw.f4_lo = plane[r];
-            raw.f4_hi = plane[16u + r];
-            plane += 32;
-        }
         if (fb & 2u) {
             raw.f2_w = plane[r];
             plane += 16;
@@ -861,6 +856,20 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
                                   thread const float4 *xv, thread GemvRowAcc &a) {
     uint st[8];
     states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = raw.f2_w, f1_m = raw.f1_m;
+    if (fb & 4u) {
+        device const uint *plane = tile + (nc >> 1);
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
     bool factored = gemv_fine_factored(fb, fb_static);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
     float2 hc(0.0f), hf(0.0f), hf2(0.0f), hs(0.0f);
@@ -869,20 +878,36 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
         uint h = st[p] * 0x61C88647u;
         float2 w = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
         float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-        if (factored && fb == 1u) {
-            hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
-        } else if (fb && !factored) {
+        if (factored) {
+            if (fb == 1u) {
+                hs += signed_bit_pair(f1_m >> (2u * p), xp);
+            } else if (fb & 4u) {
+                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                hf = fma(fine4_centered_f2(b), xp, hf);
+                if (fb == 5u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+                if (fb == 6u) {
+                    float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                                        : fine2_centered_f2(f2_w >> (4u * p));
+                    hf2 = fma(v2, xp, hf2);
+                }
+            } else {
+                float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                                    : fine2_centered_f2(f2_w >> (4u * p));
+                hf = fma(v2, xp, hf);
+                if (fb == 3u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+            }
+        } else if (fb) {
             uint2 u(0u);
             if (fb & 4u) {
-                uint b = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
+                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
                 u = uint2(b, b >> 4u) & 15u;
             }
             if (fb & 2u) {
-                uint w2 = raw.f2_w >> (4u * p);
+                uint w2 = f2_w >> (4u * p);
                 u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
             }
             if (fb & 1u) {
-                uint m = raw.f1_m >> (2u * p);
+                uint m = f1_m >> (2u * p);
                 u |= (uint2(m, m >> 1u) & 1u) << (fb & 6u);
             }
             w = fma(float2(u) - bias, fine_delta, w);
@@ -893,40 +918,16 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
     if (factored) {
         if (fb == 1u) {
             a.f = fma(0.5f, hs.x + hs.y, a.f);
-        } else if (fb & 4u) {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                uint b = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
-                hf = fma(fine4_centered_f2(b), xp, hf);
-                if (fb == 5u) hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
-                if (fb == 6u) {
-                    float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
-                                        : fine2_centered_f2(raw.f2_w >> (4u * p));
-                    hf2 = fma(v2, xp, hf2);
-                }
-            }
-            if (fb == 4u) {
-                a.f += hf.x + hf.y;
-            } else if (fb == 5u) {
-                a.f += (hf.x + hf.y) + 8.0f * (hs.x + hs.y);
-            } else {
-                a.f += (hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
-            }
+        } else if (fb == 2u) {
+            a.f += hf.x + hf.y;
+        } else if (fb == 3u) {
+            a.f += (hf.x + hf.y) + 2.0f * (hs.x + hs.y);
+        } else if (fb == 4u) {
+            a.f += hf.x + hf.y;
+        } else if (fb == 5u) {
+            a.f += (hf.x + hf.y) + 8.0f * (hs.x + hs.y);
         } else {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
-                                    : fine2_centered_f2(raw.f2_w >> (4u * p));
-                hf = fma(v2, xp, hf);
-                if (fb == 3u) hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
-            }
-            if (fb == 2u) {
-                a.f += hf.x + hf.y;
-            } else {
-                a.f += (hf.x + hf.y) + 2.0f * (hs.x + hs.y);
-            }
+            a.f += (hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
         }
     }
 }

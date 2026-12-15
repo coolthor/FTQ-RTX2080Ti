@@ -456,7 +456,7 @@ inline float2 ep_fine4_centered_f2(uint b) {
 
 struct EpRawTileWords {
     uint w0, w1, w2;
-    uint f4_lo, f4_hi, f2_w, f1_m;
+    uint f2_w, f1_m;
 };
 
 inline void ep_load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
@@ -471,13 +471,8 @@ inline void ep_load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
         raw.w1 = tile[rp.w1_idx];
         raw.w2 = tile[rp.w2_idx];
     }
-    if (fb) {
+    if (fb && !(fb & 4u)) {
         device const uint *plane = tile + (nc >> 1);
-        if (fb & 4u) {
-            raw.f4_lo = plane[r];
-            raw.f4_hi = plane[16u + r];
-            plane += 32;
-        }
         if (fb & 2u) {
             raw.f2_w = plane[r];
             plane += 16;
@@ -519,37 +514,68 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
                   : ((FBC == kEpFbFactored1) ? 1u : (variable_rate ? fb_rt : uint(static_fine_bits)));
     uint st[8];
     ep_states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
+    uint f4_lo = 0u, f4_hi = 0u, f2_w = raw.f2_w, f1_m = raw.f1_m;
+    if (fb & 4u) {
+        device const uint *plane = tile + (nc >> 1);
+        f4_lo = plane[r];
+        f4_hi = plane[16u + r];
+        plane += 32;
+        if (fb & 2u) {
+            f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            f1_m = ((device const ushort *)plane)[r];
+        }
+    }
     const bool factored = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
     const float lo_off = -bias * delta;
     const float hi_off = (float(1u << ((fb - 1u) & 31u)) - bias) * delta;
+    float2 t_lo(0.0f), t_hi(0.0f);
     #pragma unroll
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
         float2 v = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
         float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
         if (FBC == kEpFbFactored1) {
-            hf += select(-xp, xp, bool2((raw.f1_m & (1u << (2u * p))) != 0u, (raw.f1_m & (2u << (2u * p))) != 0u));
+            hf += select(-xp, xp, bool2((f1_m & (1u << (2u * p))) != 0u, (f1_m & (2u << (2u * p))) != 0u));
+        } else if (FBC == kEpFbFactored) {
+            if (fb & 4u) {
+                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                t_lo = fma(ep_fine4_centered_f2(b), xp, t_lo);
+                if (fb == 5u) t_hi += ep_signed_bit_pair(f1_m >> (2u * p), xp);
+                if (fb == 6u) {
+                    float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                                        : ep_fine2_centered_f2(f2_w >> (4u * p));
+                    t_hi = fma(v2, xp, t_hi);
+                }
+            } else {
+                float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                                    : ep_fine2_centered_f2(f2_w >> (4u * p));
+                t_lo = fma(v2, xp, t_lo);
+                if (fb == 3u) t_hi += ep_signed_bit_pair(f1_m >> (2u * p), xp);
+            }
         } else if (fb && !factored) {
             uint2 u(0u);
             if (fb & 4u) {
-                uint w4 = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
+                uint w4 = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
                 u = uint2(w4, w4 >> 4u) & 15u;
             }
             if (fb & 2u) {
-                uint w2 = raw.f2_w >> (4u * p);
+                uint w2 = f2_w >> (4u * p);
                 u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
             }
             if (variable_rate) {
                 if (fb & 1u) {
-                    uint w1 = raw.f1_m >> (2u * p);
+                    uint w1 = f1_m >> (2u * p);
                     u |= (uint2(w1, w1 >> 1u) & 1u) << (fb & 6u);
                 }
                 v = fma(float2(u) - bias, delta, v);
             } else {
                 float2 off(lo_off);
                 if (fb & 1u) {
-                    bool2 bit = bool2((raw.f1_m & (1u << (2u * p))) != 0u, (raw.f1_m & (2u << (2u * p))) != 0u);
+                    bool2 bit = bool2((f1_m & (1u << (2u * p))) != 0u, (f1_m & (2u << (2u * p))) != 0u);
                     off = select(float2(lo_off), float2(hi_off), bit);
                 }
                 v = (fb == 1u) ? v + off : fma(float2(u), delta, v + off);
@@ -558,31 +584,14 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
         hc = fma(v, xp, hc);
     }
     if (FBC == kEpFbFactored) {
-        float2 t_lo(0.0f), t_hi(0.0f);
-        if (fb & 4u) {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                uint b = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
-                t_lo = fma(ep_fine4_centered_f2(b), xp, t_lo);
-                if (fb == 5u) t_hi += ep_signed_bit_pair(raw.f1_m >> (2u * p), xp);
-                if (fb == 6u) {
-                    float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
-                                        : ep_fine2_centered_f2(raw.f2_w >> (4u * p));
-                    t_hi = fma(v2, xp, t_hi);
-                }
-            }
-            hf += (fb == 4u) ? t_lo : ((fb == 5u) ? (t_lo + 8.0f * t_hi) : (t_lo + 16.0f * t_hi));
+        if (fb == 2u || fb == 4u) {
+            hf += t_lo;
+        } else if (fb == 3u) {
+            hf += t_lo + 2.0f * t_hi;
+        } else if (fb == 5u) {
+            hf += t_lo + 8.0f * t_hi;
         } else {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
-                                    : ep_fine2_centered_f2(raw.f2_w >> (4u * p));
-                t_lo = fma(v2, xp, t_lo);
-                if (fb == 3u) t_hi += ep_signed_bit_pair(raw.f1_m >> (2u * p), xp);
-            }
-            hf += (fb == 2u) ? t_lo : (t_lo + 2.0f * t_hi);
+            hf += t_lo + 16.0f * t_hi;
         }
     }
 }
