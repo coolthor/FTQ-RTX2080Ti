@@ -1432,6 +1432,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
         if (w_gate == nullptr) return FTQ_ERROR_INVALID_ARG;
         st = ftq_tensor_validate(w_gate);
         if (st != FTQ_OK) return st;
+        if (w_gate->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
         if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
     }
 
@@ -1691,6 +1692,23 @@ static ftq_status get_rows_impl(const ftq_tensor *t, const int32_t *row_ids, uin
         : dst_row_stride_bytes;
     st = ftq_internal::validate_row_stride_bytes(stride_b, elem_sz, t->fmt.cols, n_rows);
     if (st != FTQ_OK) return st;
+
+    void *dst_ptr = dst_f32 ? static_cast<void *>(dst_f32) : static_cast<void *>(dst_u16);
+    const size_t ids_bytes = (size_t)n_rows * sizeof(int32_t);
+    size_t span_dst_elems = 0u, dst_bytes = 0u;
+    const size_t stride_elems_sz = (size_t)(stride_b / (ptrdiff_t)elem_sz);
+    if (!ftq_internal::safe_mul_size((size_t)(n_rows - 1u), stride_elems_sz, &span_dst_elems) ||
+        !ftq_internal::safe_add_size(span_dst_elems, (size_t)t->fmt.cols, &span_dst_elems) ||
+        !ftq_internal::safe_mul_size(span_dst_elems, elem_sz, &dst_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    if (ftq_internal::ranges_overlap(row_ids, ids_bytes, dst_ptr, dst_bytes) ||
+        ftq_internal::ranges_overlap(t->payload, (size_t)t->payload_bytes, dst_ptr, dst_bytes) ||
+        ftq_internal::ranges_overlap(t->scales, (size_t)t->scales_bytes, dst_ptr, dst_bytes) ||
+        (t->signs_in && ftq_internal::ranges_overlap(t->signs_in, (size_t)ftq_internal::padded_cols_for(t->fmt) / 8u, dst_ptr, dst_bytes)) ||
+        (t->signs_out && ftq_internal::ranges_overlap(t->signs_out, (size_t)ftq_internal::padded_rows_for(t->fmt) / 8u, dst_ptr, dst_bytes))) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
 
     for (uint32_t i = 0; i < n_rows; ++i) {
         if (row_ids[i] < 0 || (uint32_t)row_ids[i] >= t->fmt.rows) return FTQ_ERROR_INVALID_ARG;

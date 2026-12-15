@@ -260,6 +260,33 @@ if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_cli.cpp")
     target_link_libraries(ftq-cli PRIVATE ${FTQ_LINK_TARGET})
 endif()
 
+if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench.cpp")
+    set(FTQ_BENCH_SOURCES tools/ftq_bench.cpp)
+    if(TARGET ftq_metal AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench_metal.mm")
+        list(APPEND FTQ_BENCH_SOURCES tools/ftq_bench_metal.mm)
+    endif()
+    if(TARGET ftq_cuda AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench_cuda.cu")
+        list(APPEND FTQ_BENCH_SOURCES tools/ftq_bench_cuda.cu)
+    endif()
+    add_executable(ftq-bench ${FTQ_BENCH_SOURCES})
+    ftq_apply_warn_flags(ftq-bench)
+    if(DEFINED FTQ_BIN_INSTALL_RPATH)
+        set_target_properties(ftq-bench PROPERTIES INSTALL_RPATH "${FTQ_BIN_INSTALL_RPATH}")
+    endif()
+    target_include_directories(ftq-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(ftq-bench PRIVATE ${FTQ_LINK_TARGET})
+    if(TARGET ftq_metal)
+        target_compile_definitions(ftq-bench PRIVATE FTQ_BENCH_HAS_METAL=1)
+        target_compile_options(ftq-bench PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+        target_link_libraries(ftq-bench PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
+    endif()
+    if(TARGET ftq_cuda)
+        target_compile_definitions(ftq-bench PRIVATE FTQ_BENCH_HAS_CUDA=1)
+        target_compile_options(ftq-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+        target_link_libraries(ftq-bench PRIVATE ftq_cuda)
+    endif()
+endif()
+
 if(FTQ_BUILD_TESTS)
     enable_testing()
 
@@ -338,6 +365,7 @@ if(FTQ_BUILD_TESTS)
     if(TARGET ftq_cuda)
         set_tests_properties(test_ftq_cuda_core PROPERTIES
             LABELS "cuda;smoke;full"
+            ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
             RESOURCE_LOCK gpu
         )
         set_tests_properties(
@@ -347,6 +375,7 @@ if(FTQ_BUILD_TESTS)
             test_ftq_cuda_moe
             PROPERTIES
                 LABELS "cuda;full"
+                ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
                 RESOURCE_LOCK gpu
         )
     endif()

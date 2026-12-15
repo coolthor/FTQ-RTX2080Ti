@@ -775,7 +775,7 @@ inline GemvRowAcc gemv_row_acc_zero() {
 }
 
 inline bool gemv_fine_factored(uint fb, bool fb_static) {
-    return fb_static && (fb != 0u && fb != 2u);
+    return fb_static && (fb != 0u);
 }
 
 inline float gemv_row_acc_finish(thread const GemvRowAcc &a, uint fb, bool fb_static, float fine_delta) {
@@ -786,33 +786,81 @@ inline float2 signed_bit_pair(uint m, float2 xp) {
     return select(-xp, xp, bool2((m & 1u) != 0u, (m & 2u) != 0u));
 }
 
-// Accumulates one 16-col tile of row r into a (xv = the tile's 16 x values). fb_static marks a compile-time fine
-// rate (variable-rate rows use the fused generic path).
-template <typename LutPtr>
-inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
+inline float2 fine2_centered_f2(uint w2) {
+    uint h2 = 0x64006400u | (w2 & 3u) | ((w2 & 12u) << 14u);
+    return float2(as_type<half2>(h2)) - 1025.5f;
+}
+
+inline float2 fine4_centered_f2(uint b) {
+    uint h4 = 0x64006400u | (b & 15u) | ((b & 240u) << 12u);
+    return float2(as_type<half2>(h4)) - 1031.5f;
+}
+
+struct RawTileWords {
+    uint w0, w1, w2;
+    uint f4_lo, f4_hi, f2_w, f1_m;
+};
+
+inline void load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
+                          thread const RingRowPlan &rp, thread RawTileWords &raw) {
+    if (nc == 32u) {
+        raw.w0 = tile[r];
+    } else if (nc < 32u) {
+        uint words = nc >> 1;
+        raw.w0 = (r < words) ? tile[r] : 0u;
+    } else if (nc <= 48u) {
+        raw.w0 = tile[rp.w0_idx];
+        raw.w1 = tile[rp.w1_idx];
+        raw.w2 = tile[rp.w2_idx];
+    }
+    if (fb) {
+        device const uint *plane = tile + (nc >> 1);
+        if (fb & 4u) {
+            raw.f4_lo = plane[r];
+            raw.f4_hi = plane[16u + r];
+            plane += 32;
+        }
+        if (fb & 2u) {
+            raw.f2_w = plane[r];
+            plane += 16;
+        }
+        if (fb & 1u) {
+            raw.f1_m = ((device const ushort *)plane)[r];
+        }
+    }
+}
+
+inline void states_from_raw(device const uint *tile, thread const RawTileWords &raw, uint r,
+                            uint half_base, uint prev_lane, uint nc,
+                            thread const RingRowPlan &rp, thread uint st[8]) {
+    if (nc == 32u) {
+        uint prev = simd_shuffle(raw.w0, prev_lane);
+        #pragma unroll
+        for (uint p = 0u; p < 8u; ++p) st[p] = state32(raw.w0, prev, p);
+    } else if (nc < 32u) {
+        uint w0 = simd_shuffle(raw.w0, half_base | uint(rp.w0_idx));
+        uint w1 = simd_shuffle(raw.w0, half_base | uint(rp.w1_idx));
+        uint w2 = simd_shuffle(raw.w0, half_base | uint(rp.w2_idx));
+        ring_window_states(w0, w1, w2, rp.shift, nc, st);
+    } else if (nc <= 48u) {
+        ring_window_states(raw.w0, raw.w1, raw.w2, rp.shift, nc, st);
+    } else {
+        #pragma unroll
+        for (uint p = 0u; p < 8u; ++p) st[p] = ring_state(tile, r, p, nc);
+    }
+}
+
+// Evaluates one 16-col tile from preloaded RawTileWords into a (xv = the tile's 16 x values).
+template <bool HasF2Tg, typename LutPtr>
+inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileWords &raw, LutPtr lut2,
                                   uint r, uint half_base, uint prev_lane,
                                   uint nc, uint fb, bool fb_static, float fine_delta,
                                   thread const RingRowPlan &rp,
                                   uint lshift, uint lmask,
+                                  threadgroup const half2 *f2_tg,
                                   thread const float4 *xv, thread GemvRowAcc &a) {
     uint st[8];
-    load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
-    uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
-    if (fb) {
-        device const uint *plane = tile + (nc >> 1);
-        if (fb & 4u) {
-            f4_lo = plane[r];
-            f4_hi = plane[16u + r];
-            plane += 32;
-        }
-        if (fb & 2u) {
-            f2_w = plane[r];
-            plane += 16;
-        }
-        if (fb & 1u) {
-            f1_m = ((device const ushort *)plane)[r];
-        }
-    }
+    states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
     bool factored = gemv_fine_factored(fb, fb_static);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
     float2 hc(0.0f), hf(0.0f), hf2(0.0f), hs(0.0f);
@@ -822,19 +870,19 @@ inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
         float2 w = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
         float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
         if (factored && fb == 1u) {
-            hs += signed_bit_pair(f1_m >> (2u * p), xp);
+            hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
         } else if (fb && !factored) {
             uint2 u(0u);
             if (fb & 4u) {
-                uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                uint b = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
                 u = uint2(b, b >> 4u) & 15u;
             }
             if (fb & 2u) {
-                uint w2 = f2_w >> (4u * p);
+                uint w2 = raw.f2_w >> (4u * p);
                 u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
             }
             if (fb & 1u) {
-                uint m = f1_m >> (2u * p);
+                uint m = raw.f1_m >> (2u * p);
                 u |= (uint2(m, m >> 1u) & 1u) << (fb & 6u);
             }
             w = fma(float2(u) - bias, fine_delta, w);
@@ -845,44 +893,82 @@ inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
     if (factored) {
         if (fb == 1u) {
             a.f = fma(0.5f, hs.x + hs.y, a.f);
-        } else {
-            float4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]);
-            float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
-            if (fb & 4u) {
-                #pragma unroll
-                for (uint p = 0u; p < 8u; ++p) {
-                    float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                    uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
-                    hf = fma(float2(uint2(b, b >> 4u) & 15u), xp, hf);
-                    if (fb == 5u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
-                    if (fb == 6u) {
-                        uint w2 = f2_w >> (4u * p);
-                        hf2 = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf2);
-                    }
+        } else if (fb & 4u) {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                uint b = (p < 4u ? raw.f4_lo : raw.f4_hi) >> (8u * (p & 3u));
+                hf = fma(fine4_centered_f2(b), xp, hf);
+                if (fb == 5u) hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
+                if (fb == 6u) {
+                    float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
+                                        : fine2_centered_f2(raw.f2_w >> (4u * p));
+                    hf2 = fma(v2, xp, hf2);
                 }
-                if (fb == 4u) {
-                    a.f += fma(-7.5f, xs, hf.x + hf.y);
-                } else if (fb == 5u) {
-                    a.f += fma(-7.5f, xs, hf.x + hf.y) + 8.0f * (hs.x + hs.y);
-                } else {
-                    a.f += fma(-31.5f, xs, hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
-                }
+            }
+            if (fb == 4u) {
+                a.f += hf.x + hf.y;
+            } else if (fb == 5u) {
+                a.f += (hf.x + hf.y) + 8.0f * (hs.x + hs.y);
             } else {
-                #pragma unroll
-                for (uint p = 0u; p < 8u; ++p) {
-                    float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                    uint w2 = f2_w >> (4u * p);
-                    hf = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf);
-                    if (fb == 3u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
-                }
-                if (fb == 2u) {
-                    a.f += fma(-1.5f, xs, hf.x + hf.y);
-                } else {
-                    a.f += fma(-1.5f, xs, hf.x + hf.y) + 2.0f * (hs.x + hs.y);
-                }
+                a.f += (hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
+            }
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) {
+                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                float2 v2 = HasF2Tg ? float2(f2_tg[(raw.f2_w >> (4u * p)) & 15u])
+                                    : fine2_centered_f2(raw.f2_w >> (4u * p));
+                hf = fma(v2, xp, hf);
+                if (fb == 3u) hs += signed_bit_pair(raw.f1_m >> (2u * p), xp);
+            }
+            if (fb == 2u) {
+                a.f += hf.x + hf.y;
+            } else {
+                a.f += (hf.x + hf.y) + 2.0f * (hs.x + hs.y);
             }
         }
     }
+}
+
+// Accumulates one 16-col tile of row r into a (xv = the tile's 16 x values). fb_static marks a compile-time fine
+// rate (variable-rate rows use the fused generic path).
+template <bool HasF2Tg, typename LutPtr>
+inline void eval_tile_row_acc_f32_impl(device const uint *tile, LutPtr lut2,
+                                       uint r, uint half_base, uint prev_lane,
+                                       uint nc, uint fb, bool fb_static, float fine_delta,
+                                       thread const RingRowPlan &rp,
+                                       uint lshift, uint lmask,
+                                       threadgroup const half2 *f2_tg,
+                                       thread const float4 *xv, thread GemvRowAcc &a) {
+    RawTileWords raw{};
+    load_tile_raw(tile, r, nc, fb, rp, raw);
+    eval_tile_raw_acc_f32<HasF2Tg>(tile, raw, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                   rp, lshift, lmask, f2_tg, xv, a);
+}
+
+template <typename LutPtr>
+inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
+                                  uint r, uint half_base, uint prev_lane,
+                                  uint nc, uint fb, bool fb_static, float fine_delta,
+                                  thread const RingRowPlan &rp,
+                                  uint lshift, uint lmask,
+                                  thread const float4 *xv, thread GemvRowAcc &a) {
+    eval_tile_row_acc_f32_impl<false>(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                      rp, lshift, lmask, nullptr, xv, a);
+}
+
+template <bool HasF2Tg, typename LutPtr, typename XPtr>
+inline void eval_tile_row_xptr_acc_tg(device const uint *tile, LutPtr lut2,
+                                      uint r, uint half_base, uint prev_lane,
+                                      uint nc, uint fb, bool fb_static, float fine_delta,
+                                      thread const RingRowPlan &rp,
+                                      uint lshift, uint lmask,
+                                      threadgroup const half2 *f2_tg,
+                                      XPtr xp, thread GemvRowAcc &a) {
+    float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+    eval_tile_row_acc_f32_impl<HasF2Tg>(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                        rp, lshift, lmask, f2_tg, xv, a);
 }
 
 template <typename LutPtr, typename XPtr>
@@ -892,17 +978,18 @@ inline void eval_tile_row_xptr_acc(device const uint *tile, LutPtr lut2,
                                    thread const RingRowPlan &rp,
                                    uint lshift, uint lmask,
                                    XPtr xp, thread GemvRowAcc &a) {
-    float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
-    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
+    eval_tile_row_xptr_acc_tg<false>(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                     rp, lshift, lmask, nullptr, xp, a);
 }
 
-template <typename LutPtr>
-inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
-                                   uint r, uint half_base, uint prev_lane,
-                                   uint nc, uint fb, bool fb_static, float fine_delta,
-                                   thread const RingRowPlan &rp,
-                                   uint lshift, uint lmask,
-                                   device const float *x_src, uint c0, uint x_limit, thread GemvRowAcc &a) {
+template <bool HasF2Tg, typename LutPtr>
+inline void eval_tile_row_xvec_acc_tg(device const uint *tile, LutPtr lut2,
+                                      uint r, uint half_base, uint prev_lane,
+                                      uint nc, uint fb, bool fb_static, float fine_delta,
+                                      thread const RingRowPlan &rp,
+                                      uint lshift, uint lmask,
+                                      threadgroup const half2 *f2_tg,
+                                      device const float *x_src, uint c0, uint x_limit, thread GemvRowAcc &a) {
     float4 xv[4];
     #pragma unroll
     for (uint j = 0u; j < 4u; ++j) {
@@ -912,13 +999,25 @@ inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
                        (base + 2u < x_limit) ? x_src[base + 2u] : 0.0f,
                        (base + 3u < x_limit) ? x_src[base + 3u] : 0.0f);
     }
-    eval_tile_row_acc_f32(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta, rp, lshift, lmask, xv, a);
+    eval_tile_row_acc_f32_impl<HasF2Tg>(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                        rp, lshift, lmask, f2_tg, xv, a);
 }
 
-// Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K (host sizes NSG so each half-SG walks a short
-// K chain, hiding DRAM latency), 4 KB half2 LUT, factored coarse + fine accumulation (GemvRowAcc).
 template <typename LutPtr>
+inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
+                                   uint r, uint half_base, uint prev_lane,
+                                   uint nc, uint fb, bool fb_static, float fine_delta,
+                                   thread const RingRowPlan &rp,
+                                   uint lshift, uint lmask,
+                                   device const float *x_src, uint c0, uint x_limit, thread GemvRowAcc &a) {
+    eval_tile_row_xvec_acc_tg<false>(tile, lut2, r, half_base, prev_lane, nc, fb, fb_static, fine_delta,
+                                     rp, lshift, lmask, nullptr, x_src, c0, x_limit, a);
+}
+
+// Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K, 2-stage raw-word pipelining (+ 64 B f2_tg on !CLUT).
+template <bool HasF2Tg, typename LutPtr>
 inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
+                              threadgroup const half2 *f2_tg,
                               device const float *stored_row_scales, device const float4 *x, device float *y,
                               constant uint2 &cfg, threadgroup float (*partial)[16],
                               uint group, uint sg, uint lane, uint nsg) {
@@ -936,10 +1035,26 @@ inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRa
     if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
 
     GemvRowAcc ra = gemv_row_acc_zero();
-    for (uint k = 2u * sg + (lane >> 4); k < cfg.x; k += 2u * nsg) {
-        device const uint *tile = payload + row.word_offset + ulong(k) * stride_words;
-        eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
-                               rp, lut_shift, lut_mask, x + 4u * k, ra);
+    uint k_step = 2u * nsg;
+    uint k = 2u * sg + (lane >> 4);
+    if (k < cfg.x) {
+        device const uint *row_payload = payload + row.word_offset;
+        device const uint *tile_cur = row_payload + ulong(k) * stride_words;
+        RawTileWords cur{};
+        load_tile_raw(tile_cur, r, nc, fb, rp, cur);
+        for (; k < cfg.x; ) {
+            uint kn = k + k_step;
+            device const uint *tile_nxt = row_payload + ulong(kn) * stride_words;
+            RawTileWords nxt{};
+            if (kn < cfg.x) load_tile_raw(tile_nxt, r, nc, fb, rp, nxt);
+            device const float4 *xp = x + 4u * k;
+            float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+            eval_tile_raw_acc_f32<HasF2Tg>(tile_cur, cur, lut2, r, half_base, prev_lane, nc, fb, !variable_rate,
+                                           row.fine_delta, rp, lut_shift, lut_mask, f2_tg, xv, ra);
+            tile_cur = tile_nxt;
+            cur = nxt;
+            k = kn;
+        }
     }
     float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
     acc += simd_shuffle_xor(acc, 16u);
@@ -962,12 +1077,17 @@ kernel void gemv_f32_opt(device const uint *payload [[buffer(0)]], device const 
                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
     threadgroup uint4 table[256];
+    threadgroup half2 f2_tg[16];
     threadgroup float partial[16][16];
     uint tid = 32u * sg + lane;
-    for (uint i = tid; i <= lut_mask / 4u; i += 32u * nsg) table[i] = lut_half2[i];
+    uint nthr = 32u * nsg;
+    for (uint i = tid; i <= lut_mask / 4u; i += nthr) table[i] = lut_half2[i];
+    if ((variable_rate || static_fine_bits == 2u || static_fine_bits == 3u || static_fine_bits == 6u) && tid < 16u) {
+        f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    gemv_f32_opt_body(payload, tile_row_rates, (threadgroup const uint *)table, stored_row_scales, x, y, cfg, partial,
-                      group, sg, lane, nsg);
+    gemv_f32_opt_body<true>(payload, tile_row_rates, (threadgroup const uint *)table, f2_tg,
+                            stored_row_scales, x, y, cfg, partial, group, sg, lane, nsg);
 }
 
 // Same GEMV reading the half2 LUT through the constant address space (no 4 KB threadgroup copy or startup barrier).
@@ -980,7 +1100,8 @@ kernel void gemv_f32_opt_const_lut(device const uint *payload [[buffer(0)]], dev
                                    uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                    uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
     threadgroup float partial[16][16];
-    gemv_f32_opt_body(payload, tile_row_rates, lut_half2, stored_row_scales, x, y, cfg, partial, group, sg, lane, nsg);
+    gemv_f32_opt_body<false>(payload, tile_row_rates, lut_half2, nullptr,
+                             stored_row_scales, x, y, cfg, partial, group, sg, lane, nsg);
 }
 
 // Coalesced stored-domain decode: 128 threads/TG process 16 rows x 128 cols (8 tiles).
@@ -1040,10 +1161,14 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
     if (group >= total_nr) return;
 
     threadgroup uint4 table[256];
+    threadgroup half2 f2_tg[16];
     threadgroup float partial[16][16];
     threadgroup float *x_sm = (threadgroup float *)x_sm4;
     uint tid = 32u * sg + lane;
     for (uint i = tid; i <= lut_mask / 4u; i += 32u * nsg) table[i] = lut_half2[i];
+    if ((variable_rate || static_fine_bits == 2u || static_fine_bits == 3u || static_fine_bits == 6u) && tid < 16u) {
+        f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const uint *lut2 = (threadgroup const uint *)table;
 
@@ -1079,10 +1204,25 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint k_base = b0 * 8u;
         uint k_end = min(k_base + 8u * nsg, cfg.x);
-        for (uint k = k_base + 2u * sg + (lane >> 4); k < k_end; k += 2u * nsg) {
-            device const uint *tile = tile_base + ulong(k) * stride_words;
-            eval_tile_row_xptr_acc(tile, lut2, r, half_base, prev_lane, nc, fb, !variable_rate, row.fine_delta,
-                                   rp, lut_shift, lut_mask, (threadgroup const float4 *)(x_sm + (k - k_base) * 16u), ra);
+        uint k_step = 2u * nsg;
+        uint k = k_base + 2u * sg + (lane >> 4);
+        if (k < k_end) {
+            device const uint *tile_cur = tile_base + ulong(k) * stride_words;
+            RawTileWords cur{};
+            load_tile_raw(tile_cur, r, nc, fb, rp, cur);
+            for (; k < k_end; ) {
+                uint kn = k + k_step;
+                device const uint *tile_nxt = tile_base + ulong(kn) * stride_words;
+                RawTileWords nxt{};
+                if (kn < k_end) load_tile_raw(tile_nxt, r, nc, fb, rp, nxt);
+                threadgroup const float4 *xp = (threadgroup const float4 *)(x_sm + (k - k_base) * 16u);
+                float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+                eval_tile_raw_acc_f32<true>(tile_cur, cur, lut2, r, half_base, prev_lane, nc, fb, !variable_rate,
+                                            row.fine_delta, rp, lut_shift, lut_mask, f2_tg, xv, ra);
+                tile_cur = tile_nxt;
+                cur = nxt;
+                k = kn;
+            }
         }
         if (b0 + nsg < n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1821,6 +1961,7 @@ inline uint row128_unpack_fine(device const uchar *fine_base, uint g, uint c16, 
 inline float4 row128_decode_block_f32(device const uchar *tile_bytes_ptr, float row_scale,
                                       device const float2 *lut, device const uchar *in_signs,
                                       constant RowTileCfg &cfg, uint tc, uint lane) {
+    #pragma clang fp contract(off)
     uint side = lane & 1u;
     uint grp_in_half = lane >> 4u;
     uint pair_in_grp = (lane >> 1u) & 7u;

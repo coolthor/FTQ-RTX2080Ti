@@ -600,6 +600,10 @@ class BindingSafetyTests(unittest.TestCase):
                     t.get_rows([-1])
                 with self.assertRaises(ftq.FtqError):
                     t.get_rows([7])
+                with self.assertRaises(ValueError):
+                    t.get_rows([1 << 32])
+                with self.assertRaises(ValueError):
+                    t.get_rows([-(1 << 31) - 1])
                 with self.assertRaises(ftq.FtqError):
                     t.dequant_i8()
                 with self.assertRaises(ftq.FtqError):
@@ -673,6 +677,27 @@ class BindingSafetyTests(unittest.TestCase):
                 got_emb = r.get_tensor("tok_emb")
                 self.assertTrue(bool(got_emb.fmt.flags & ftq.FTQ_FLAG_ROW_TILE))
                 np.testing.assert_array_equal(got_emb.get_rows([4, 1, 6]), t_emb.get_rows([4, 1, 6]))
+
+            # Multi-tensor ROW_TILE archive where first tensor leaves second payload at 2 (mod 4) offset (offset=18)
+            W_odd = rng.standard_normal((1, 128), dtype=np.float32)
+            t_odd0 = ftq.encode(W_odd, rate_q3=8, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+            t_odd1 = ftq.encode(W_odd, rate_q3=9, row_tile=True, hadamard=False, quality=ftq.FTQ_QUALITY_FAST)
+            p_odd = Path(td) / "row_tile_offset18.safetensors"
+            sw_odd = ftq.SafetensorsWriter()
+            sw_odd.add_tensor("r0", t_odd0)
+            sw_odd.add_tensor("r1", t_odd1)
+            sw_odd.write(p_odd)
+            with ftq.open_reader(p_odd) as r_odd:
+                np.testing.assert_array_equal(r_odd.get_tensor("r0").decode(), t_odd0.decode())
+                np.testing.assert_array_equal(r_odd.get_tensor("r1").decode(), t_odd1.decode())
+
+            # Mutating shared signs after add_tensor() must be rejected at write() time
+            sw_mut = ftq.SafetensorsWriter()
+            ex_mut = ftq.encode(We[0], bpw=3.0, hadamard=True, sign_seed=0xBEEF1234, quality=ftq.FTQ_QUALITY_FAST)
+            sw_mut.add_tensor("e_mut", ex_mut, shared_signs_in="mut.signs_in")
+            ex_mut.signs_in[0] ^= 0x01
+            with self.assertRaises(ValueError):
+                sw_mut.write(Path(td) / "mut_fail.safetensors")
             gc.collect()
 
 

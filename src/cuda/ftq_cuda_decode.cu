@@ -1166,7 +1166,7 @@ static __device__ __forceinline__ void row128_decode_block_f32(
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * unsigned(k);
             bool neg = ((signs_in[sb + (i >> 3)] >> (i & 7u)) & 1u) != 0u;
-            v[k] = v[k] * (neg ? -0.08838834764831844f : 0.08838834764831844f);
+            v[k] = mul_ieee(v[k], neg ? -0.08838834764831844f : 0.08838834764831844f);
         }
     }
 }
@@ -1180,8 +1180,8 @@ __global__ void decode_row128_f32_kernel(
     unsigned tpr = w.pc >> 7u;
     if (tc >= tpr) return;
     unsigned col0 = tc * 128u;
-    for (unsigned row = blockIdx.y * 4u + warp; row < rows; row += gridDim.y * 4u) {
-        const uint8_t *tile_ptr = w.payload + size_t(row) * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
+    for (size_t row = size_t(blockIdx.y) * 4u + warp; row < size_t(rows); row += size_t(gridDim.y) * 4u) {
+        const uint8_t *tile_ptr = w.payload + row * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
         float v[4];
         row128_decode_block_f32(tile_ptr, w.scales[row], w.precise, signs_in,
                                 w.fixed.nc, w.fixed.fine_bits, w.fixed.fine_delta,
@@ -1204,8 +1204,8 @@ __global__ void decode_row128_f16_kernel(
     unsigned tpr = w.pc >> 7u;
     if (tc >= tpr) return;
     unsigned col0 = tc * 128u;
-    for (unsigned row = blockIdx.y * 4u + warp; row < rows; row += gridDim.y * 4u) {
-        const uint8_t *tile_ptr = w.payload + size_t(row) * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
+    for (size_t row = size_t(blockIdx.y) * 4u + warp; row < size_t(rows); row += size_t(gridDim.y) * 4u) {
+        const uint8_t *tile_ptr = w.payload + row * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
         float v[4];
         row128_decode_block_f32(tile_ptr, w.scales[row], w.precise, signs_in,
                                 w.fixed.nc, w.fixed.fine_bits, w.fixed.fine_delta,
@@ -1641,12 +1641,15 @@ ftq_status ftq_cuda_get_rows_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor
         !ftq_internal::safe_mul_size(span_dst_elems + size_t(w->fmt.cols), sizeof(float), &dst_bytes)) {
         return FTQ_ERROR_BAD_SHAPE;
     }
-    if (ftq_internal::ranges_overlap(d_row_ids, ids_bytes, d_dst, dst_bytes)) {
+    if (ftq_internal::ranges_overlap(d_row_ids, ids_bytes, d_dst, dst_bytes) ||
+        ftq_internal::ranges_overlap(w->payload_ptr, w->readable_payload_bytes, d_dst, dst_bytes) ||
+        ftq_internal::ranges_overlap(w->scales_ptr, size_t(w->pr) * sizeof(float), d_dst, dst_bytes) ||
+        (w->signs_in_ptr && ftq_internal::ranges_overlap(w->signs_in_ptr, size_t(w->pc / 8u), d_dst, dst_bytes))) {
         return FTQ_ERROR_INVALID_ARG;
     }
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
     const bool fused = probe_cpu_decode_uses_fma();
-    const unsigned gy = std::max(1u, std::min<unsigned>(65535u, (n_rows + 3u) / 4u));
+    const unsigned gy = unsigned(std::max<uint64_t>(1ull, std::min<uint64_t>(65535ull, (uint64_t(n_rows) + 3ull) / 4ull)));
     if (row_tile) {
         const unsigned tpr = w->pc / FTQ_ROW_TILE_COLS;
         get_rows_row128_f32_kernel<<<dim3(tpr, gy), 128u, 0, stream>>>(

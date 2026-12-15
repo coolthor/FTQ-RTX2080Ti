@@ -546,18 +546,24 @@ __global__ void moe_fwht_pre_pairs_f32_kernel(
             continue;
         }
         float a[4];
+        float local_mx = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             size_t col = col_base + i;
             a[k] = (col < cols) ? x_row[col] : 0.0f;
             if ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u) a[k] = -a[k];
+            local_mx = fmaxf(local_mx, fabsf(a[k]));
         }
-        const float local_hi = fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3])));
-        const bool pre_scale = __any_sync(full, local_hi > 1e35f);
-        if (pre_scale) {
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            local_mx = fmaxf(local_mx, __shfl_xor_sync(full, local_mx, d));
+        }
+        const bool scale_huge = isfinite(local_mx) && (local_mx > 1e30f);
+        if (scale_huge) {
+            const float pre_sc = ldexpf(1.0f, -8);
             #pragma unroll
-            for (int k = 0; k < 4; ++k) a[k] *= 0.08838834764831844f;
+            for (int k = 0; k < 4; ++k) a[k] *= pre_sc;
         }
         #pragma unroll
         for (int d = 1; d <= 16; d *= 2) {
@@ -571,11 +577,11 @@ __global__ void moe_fwht_pre_pairs_f32_kernel(
         butterfly(a[2], a[3]);
         butterfly(a[0], a[2]);
         butterfly(a[1], a[3]);
-        const float post_scale = pre_scale ? 1.0f : 0.08838834764831844f;
+        const float out_sc = scale_huge ? (ldexpf(1.0f, 8) * 0.08838834764831844f) : 0.08838834764831844f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
-            dst[i] = a[k] * post_scale;
+            dst[i] = a[k] * out_sc;
         }
     }
 }
@@ -667,18 +673,24 @@ __global__ void moe_fwht_pre_unique_f32_kernel(
         const float *x_row = d_x + ptrdiff_t(t) * x_token_stride + ptrdiff_t(sx) * x_slot_stride;
         float *dst = d_x_unique_rot + u * size_t(pc_max) + col_base;
         float a[4];
+        float local_mx = 0.0f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             size_t col = col_base + i;
             a[k] = (col < cols) ? x_row[col] : 0.0f;
             if ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u) a[k] = -a[k];
+            local_mx = fmaxf(local_mx, fabsf(a[k]));
         }
-        const float local_hi = fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3])));
-        const bool pre_scale = __any_sync(full, local_hi > 1e35f);
-        if (pre_scale) {
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            local_mx = fmaxf(local_mx, __shfl_xor_sync(full, local_mx, d));
+        }
+        const bool scale_huge = isfinite(local_mx) && (local_mx > 1e30f);
+        if (scale_huge) {
+            const float pre_sc = ldexpf(1.0f, -8);
             #pragma unroll
-            for (int k = 0; k < 4; ++k) a[k] *= 0.08838834764831844f;
+            for (int k = 0; k < 4; ++k) a[k] *= pre_sc;
         }
         #pragma unroll
         for (int d = 1; d <= 16; d *= 2) {
@@ -692,11 +704,11 @@ __global__ void moe_fwht_pre_unique_f32_kernel(
         butterfly(a[2], a[3]);
         butterfly(a[0], a[2]);
         butterfly(a[1], a[3]);
-        const float post_scale = pre_scale ? 1.0f : 0.08838834764831844f;
+        const float out_sc = scale_huge ? (ldexpf(1.0f, 8) * 0.08838834764831844f) : 0.08838834764831844f;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
-            dst[i] = a[k] * post_scale;
+            dst[i] = a[k] * out_sc;
         }
     }
 }
@@ -1223,12 +1235,22 @@ int ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl) {
     return (tbl && tbl->shared_rot_out) ? 1 : 0;
 }
 
-const uint8_t *ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_in) ? tbl->shared_signs_in : nullptr;
+ftq_status ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
+    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
+    *out_d_ptr = nullptr;
+    if (!tbl) return FTQ_ERROR_INVALID_ARG;
+    if (!tbl->shared_rot_in || !tbl->shared_signs_in) return FTQ_ERROR_UNSUPPORTED;
+    *out_d_ptr = tbl->shared_signs_in;
+    return FTQ_OK;
 }
 
-const uint8_t *ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl) {
-    return (tbl && tbl->shared_rot_out) ? tbl->shared_signs_out : nullptr;
+ftq_status ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
+    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
+    *out_d_ptr = nullptr;
+    if (!tbl) return FTQ_ERROR_INVALID_ARG;
+    if (!tbl->shared_rot_out || !tbl->shared_signs_out) return FTQ_ERROR_UNSUPPORTED;
+    *out_d_ptr = tbl->shared_signs_out;
+    return FTQ_OK;
 }
 
 } // extern "C"

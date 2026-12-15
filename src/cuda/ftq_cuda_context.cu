@@ -457,7 +457,11 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         FTQ_RETURN_IF_ERROR(make_tile_row_rate(t->fmt.rate_q3, t->fmt.fine_delta, 0, w->fixed));
         w->fixed.tile_bytes = 2u * uint32_t(t->fmt.rate_q3);
         w->i8_grid_mode = i8_grid_none_eligible;
-        w->packed_payload_bytes = size_t(nr) * (w->pc / FTQ_ROW_TILE_COLS) * w->fixed.tile_bytes;
+        size_t row_w = 0;
+        if (!ftq_internal::safe_mul_size(size_t(w->pc / FTQ_ROW_TILE_COLS), size_t(w->fixed.tile_bytes), &row_w) ||
+            !ftq_internal::safe_mul_size(size_t(nr), row_w, &w->packed_payload_bytes)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
     } else if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);

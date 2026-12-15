@@ -164,9 +164,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
-        // Constant-address-space LUT avoids 4 KB TG copy + barrier on low-fine and ring-window (nc != 32) rates.
+        // Constant-address-space LUT avoids 4 KB TG copy + barrier on low-fine (fb <= 1) rates.
         Pipeline gemv_f32_opt =
-            pipeline(c, c->libraryFast, (!var && (fb <= 1u || nc != 32u)) ? @"gemv_f32_opt_const_lut" : @"gemv_f32_opt", v);
+            pipeline(c, c->libraryFast, (!var && fb <= 1u) ? @"gemv_f32_opt_const_lut" : @"gemv_f32_opt", v);
         Pipeline gemv_f32_opt_rot_in = pipeline(c, c->libraryFast, @"gemv_f32_opt_rot_in", v);
         Pipeline gemv_f32_precise_f32_to_f16 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f32_to_f16", v);
         Pipeline gemv_f32_precise_f16_to_f32 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_to_f32", v);

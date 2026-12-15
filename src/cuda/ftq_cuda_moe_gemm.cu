@@ -1374,7 +1374,7 @@ ftq_status run_moe_grouped_dispatch(
         if (need_f16_mma) {
             moe_prep_unique_f16_fused_kernel<<<dim3(u_blocks), gemv_threads, 0, stream>>>(
                 d_bucket_count, n_tokens, n_x_slots, u_x, u_x_slot_s, u_x_tok_s, eff_cols,
-                use_shared_rot_in ? 5789.0f : 8.0f, d_f16_sc, d_x16);
+                8.0f, d_f16_sc, d_x16);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
     }
@@ -1465,7 +1465,8 @@ ftq_status moe_grouped_prefill(
     const uint32_t n_pairs = n_tokens * top_k;
     const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
     const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
-    const bool keep_rot_out = ((flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) && !glu;
+    if (glu && (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
     const bool use_shared_rot_in = tbl->shared_rot_in && (size_t(n_pairs) > n_unique_x);
     const bool need_sorted_rot_in = tbl->has_rot_in && !use_shared_rot_in;
     const bool write_rot_out = (tbl->has_rot_out && !keep_rot_out) || overlap;

@@ -596,7 +596,7 @@ class Tensor:
         _check(_lib().ftq_encode_sizes(ctypes.byref(fmt),
                                        rates.ctypes.data if rates is not None else None,
                                        ctypes.byref(sz)))
-        require("payload", payload, sz.payload_bytes, 2 if (fmt.flags & FTQ_FLAG_ROW_TILE) else 4)
+        require("payload", payload, sz.payload_bytes, 4)
         require("scales", scales, sz.scales_bytes, 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2)
         lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else 2
         require("lut", lut, sz.lut_bytes, lut_align)
@@ -724,8 +724,13 @@ class Tensor:
         ids_in = np.asarray(row_ids)
         if ids_in.ndim != 1:
             raise ValueError(f"row_ids must be 1D, got shape {ids_in.shape}")
-        if ids_in.size > 0 and not np.issubdtype(ids_in.dtype, np.integer):
-            raise ValueError(f"row_ids must have an integer dtype, got {ids_in.dtype}")
+        if ids_in.shape[0] > 0xFFFFFFFF:
+            raise ValueError(f"row_ids length {ids_in.shape[0]} exceeds uint32 maximum")
+        if ids_in.size > 0:
+            if not np.issubdtype(ids_in.dtype, np.integer):
+                raise ValueError(f"row_ids must have an integer dtype, got {ids_in.dtype}")
+            if int(ids_in.min()) < -(1 << 31) or int(ids_in.max()) > (1 << 31) - 1:
+                raise ValueError("row_ids values must fit in signed 32-bit int")
         ids = np.ascontiguousarray(ids_in, dtype=np.int32)
         n_rows = int(ids.shape[0])
         cols = int(tv.fmt.cols)

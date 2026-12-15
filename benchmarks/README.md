@@ -79,3 +79,34 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_g
 GGML_CUDA_FTQ_W8A8=0 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --hadamard --prefill 128 --iters 2
 ```
+
+## Row-Trellis (`1×128`) & MoE Shared Hidden-Side Rotation vs GGUF
+
+`bench_rowtile_moe_vs_gguf` extends the same cold-VRAM speed + GPU-EXACT fitting-error harness (`SQNR`, `dSQNR`, geometric-mean `MSE Red%`) to:
+
+- **`embed`**: `token_embd.weight` (`[151936, 2048]`, `RotIn=OFF`) comparing `1×128` row-tile vs `16×16` tile vs GGUF (`M=1` and `M=512` `get_rows`).
+- **`ngram`**: N-gram embedding table (`[262144, 512]`, `RotIn=OFF`) comparing `1×128` row-tile vs `16×16` tile vs GGUF (`M=1` and `M=512` `get_rows`).
+- **`moe`**: `E=64, top_k=8` routed MoE (`gate/up` `[1024, 2048]` with shared `ROT_IN`, `down` `[2048, 1024]` with shared `ROT_OUT + KEEP_ROT_OUT`) comparing shared rotation vs per-expert rotation vs GGUF (`M=1` and `M=256`, `w8a8`).
+
+```bash
+# Generate GPU-EXACT blobs for all 13 rates
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_rowtile_exact_gpu.py \
+  --preset all --out-root benchmarks/.cache --dist gaussian
+
+# Run standalone GPU + CPU comparison
+./benchmarks/build/bench_rowtile_moe_vs_gguf --gpu 0 --preset embed --blobs-dir benchmarks/.cache/embed_exact --dist gaussian
+./benchmarks/build/bench_rowtile_moe_vs_gguf --gpu 0 --preset ngram --blobs-dir benchmarks/.cache/ngram_exact --dist gaussian
+./benchmarks/build/bench_rowtile_moe_vs_gguf --gpu 0 --preset moe   --blobs-dir benchmarks/.cache/moe_exact   --dist gaussian --prefill 256
+```
+
+Captured GPU-EXACT results (`gaussian`, `17` GGUF types):
+
+| Hardware (Backend) | Suite | Mean `dSQNR` vs GGUF (MSE Red%) | vs Baseline (`16×16` / `per-expert`) | Result File |
+| :--- | :--- | :--- | :--- | :--- |
+| RTX PRO 6000 Blackwell (CUDA) | Row-Tile Embed `[151936, 2048]` | `+3.07 dB` (`-50.7%`, `2.03×` lower) | Quality `-0.28 dB`, `M=512` speed `1.56×` | [`cuda_pro6000_rowtile_embed.txt`](results/cuda_pro6000_rowtile_embed.txt) |
+| RTX PRO 6000 Blackwell (CUDA) | Row-Tile N-gram `[262144, 512]` | `+3.09 dB` (`-50.9%`, `2.04×` lower) | Quality `-0.31 dB`, `M=512` speed `1.49×` | [`cuda_pro6000_rowtile_ngram.txt`](results/cuda_pro6000_rowtile_ngram.txt) |
+| RTX PRO 6000 Blackwell (CUDA) | MoE Shared `ROT_IN` / `ROT_OUT+KRO` | `+3.35` / `+3.39 dB` (`-53.7%` / `-54.2%`) | `M=1` speed `1.12×` / `1.47×`, `M=256` `1.08×` / `1.09×` | [`cuda_pro6000_moe_shared_rot.txt`](results/cuda_pro6000_moe_shared_rot.txt) |
+| Apple M5 Ultra (Metal) | Row-Tile Embed `[151936, 2048]` | `+3.07 dB` (`-50.7%`, `2.03×` lower) | Quality `-0.28 dB`, `M=512` speed `1.33×` | [`metal_m5ultra_rowtile_embed.txt`](results/metal_m5ultra_rowtile_embed.txt) |
+| Apple M5 Ultra (Metal) | Row-Tile N-gram `[262144, 512]` | `+3.09 dB` (`-50.9%`, `2.04×` lower) | Quality `-0.31 dB`, `M=512` speed `1.20×` | [`metal_m5ultra_rowtile_ngram.txt`](results/metal_m5ultra_rowtile_ngram.txt) |
+| Apple M5 Ultra (Metal) | MoE Shared `ROT_IN` / `ROT_OUT+KRO` | `+3.35` / `+3.39 dB` (`-53.7%` / `-54.2%`) | `M=1` speed `1.41×` / `1.18×`, `M=256` `1.04×` / `1.08×` | [`metal_m5ultra_moe_shared_rot.txt`](results/metal_m5ultra_moe_shared_rot.txt) |
+

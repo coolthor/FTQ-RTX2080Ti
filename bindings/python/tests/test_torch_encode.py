@@ -152,6 +152,15 @@ class TorchEncodeTests(unittest.TestCase):
             # Exact bitstream/scale/delta parity between Triton CUDA and PyTorch fallback
             self.assertEqual(t_tr.to_bytes(), t_pt.to_bytes(), msg=f"bpw={bpw}: Triton vs PyTorch blob mismatch")
 
+        # Exact bit-exact parity for row_tile=True (n_pairs=64) across fb=0..6 & nc!=32
+        w_rt_cuda = torch.randn((7, 128), dtype=torch.float32, device="cuda")
+        for rq in (8, 9, 24, 25, 32, 40, 48, 56, 64):
+            t_rt_tr = ftq.encode_torch(w_rt_cuda, rate_q3=rq, row_tile=True, hadamard=True,
+                                       refine_iters=1, use_triton=True, device="cuda")
+            t_rt_pt = ftq.encode_torch(w_rt_cuda, rate_q3=rq, row_tile=True, hadamard=True,
+                                       refine_iters=1, use_triton=False, device="cuda")
+            self.assertEqual(t_rt_tr.to_bytes(), t_rt_pt.to_bytes(), msg=f"row_tile q3={rq}: Triton vs PyTorch mismatch")
+
         # Exercise B > max_b chunking branch in _viterbi_exact_batch_triton (at nc=24, max_g=32768 -> max_b=256)
         from ftq.triton_viterbi import _viterbi_exact_batch_triton
         lut_i8 = np.frombuffer(ftq._builtin_lut_snapshot(ftq.FTQ_LUT_INT8_1024, ftq.FTQ_LUT_ID_GAUSS_FIB, ftq.FTQ_LUT_VER_V1), dtype=np.int8).reshape(1024, 2)
@@ -233,7 +242,8 @@ class TorchEncodeTests(unittest.TestCase):
             W_t = torch.from_numpy(W_np).to(self.device)
             with self.assertRaises(ValueError):
                 ftq.encode_torch(W_t, bpw=2.0, row_tile=True, rot_out=True, device=self.device)
-            for rq, min_snr in ((9, 5.0), (16, 10.0), (32, 21.0)):
+            for rq, min_snr in ((8, 4.0), (9, 5.0), (16, 10.0), (24, 16.0), (25, 16.5),
+                                (32, 21.0), (40, 27.0), (48, 30.0), (56, 36.0), (64, 41.0)):
                 for had in (False, True):
                     t = ftq.encode_torch(
                         W_t, rate_q3=rq, row_tile=True, hadamard=had, refine_iters=2, device=self.device
