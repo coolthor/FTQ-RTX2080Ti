@@ -289,6 +289,9 @@ struct ftq_metal_moe_table {
     const ftq_metal_ctx *owner;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
+    bool single_builtin_lut;
+    uint8_t builtin_lut_kind;
+    uint16_t builtin_lut_id, builtin_lut_version;
     size_t shared_signs_in_off, shared_signs_out_off;
     ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
     ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot, moe_grouped_mma_uniform,
@@ -364,6 +367,9 @@ struct MoeTableView {
     bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out;
     size_t shared_signs_in_off, shared_signs_out_off;
     bool all_fp16_mma_safe, all_w8a8_eligible;
+    bool single_builtin_lut;
+    uint8_t builtin_lut_kind;
+    uint16_t builtin_lut_id, builtin_lut_version;
     bool uniform_rate;          /* all slots share (nc, fine_bits, LUT entries) and none is variable-rate */
     uint16_t u_nc, u_fine_bits; /* valid iff uniform_rate */
     uint32_t u_lut_entries;     /* valid iff uniform_rate */

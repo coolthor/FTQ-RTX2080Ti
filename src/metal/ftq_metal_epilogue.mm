@@ -657,21 +657,32 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_
     const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
     if (glu) {
-        for (uint k = k0; k < ea.a_k_tiles; k += k_step) {
-            uint c0 = k * 16u;
+        if (k0 < ea.a_k_tiles) {
+            uint k = k0;
             device const uint *tak = ta + ulong(k) * swa;
             device const uint *tbk = tb + ulong(k) * swb;
             EpRawTileWords rawa{}, rawb{};
             ep_load_tile_raw(tak, r, nca, fba, rpa, rawa);
             ep_load_tile_raw(tbk, r, ncb, fbb, rpb, rawb);
-            float4 xva[4], xvb[4];
-            ep_load_x16(xra, c0, ea.xa_limit, xva);
-            if (ea.x_shared == 0u) ep_load_x16(xrb, c0, ea.xb_limit, xvb);
-            ep_eval_tile_raw<FBC, HasF2Tg>(tak, rawa, l2a, f2_tg, r, half_base, prev_lane, nca, fba, ra.fine_delta,
-                                           rpa, ep_lshift(ea.a_lshift), ep_lmask(ea.a_lmask), xva, ha, fa);
-            ep_eval_tile_raw<FBC, HasF2Tg>(tbk, rawb, l2b, f2_tg, r, half_base, prev_lane, ncb, fbb, rb.fine_delta,
-                                           rpb, ep_lshift(ea.b_lshift), ep_lmask(ea.b_lmask),
-                                           (ea.x_shared == 0u) ? xvb : xva, hb, fbs);
+            for (; k < ea.a_k_tiles; ) {
+                uint kn = k + k_step;
+                device const uint *tak_n = ta + ulong(kn) * swa;
+                device const uint *tbk_n = tb + ulong(kn) * swb;
+                uint c0 = k * 16u;
+                float4 xva[4], xvb[4];
+                ep_load_x16(xra, c0, ea.xa_limit, xva);
+                if (ea.x_shared == 0u) ep_load_x16(xrb, c0, ea.xb_limit, xvb);
+                ep_eval_tile_raw<FBC, HasF2Tg>(tak, rawa, l2a, f2_tg, r, half_base, prev_lane, nca, fba, ra.fine_delta,
+                                               rpa, ep_lshift(ea.a_lshift), ep_lmask(ea.a_lmask), xva, ha, fa);
+                if (kn < ea.a_k_tiles) ep_load_tile_raw(tak_n, r, nca, fba, rpa, rawa);
+                ep_eval_tile_raw<FBC, HasF2Tg>(tbk, rawb, l2b, f2_tg, r, half_base, prev_lane, ncb, fbb, rb.fine_delta,
+                                               rpb, ep_lshift(ea.b_lshift), ep_lmask(ea.b_lmask),
+                                               (ea.x_shared == 0u) ? xvb : xva, hb, fbs);
+                if (kn < ea.a_k_tiles) ep_load_tile_raw(tbk_n, r, ncb, fbb, rpb, rawb);
+                tak = tak_n;
+                tbk = tbk_n;
+                k = kn;
+            }
         }
     } else if (k0 < ea.a_k_tiles) {
         uint k = k0;
@@ -1050,18 +1061,29 @@ inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_tg,
     const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
     if (glu) {
-        for (uint k = k0; k < k_tiles; k += k_step) {
+        if (k0 < k_tiles) {
+            uint k = k0;
             device const uint *tak = ta + ulong(k) * swa;
             device const uint *tbk = tb + ulong(k) * swb;
             EpRawTileWords rawa{}, rawb{};
             ep_load_tile_raw(tak, r, nca, fba, rpa, rawa);
             ep_load_tile_raw(tbk, r, ncb, fbb, rpb, rawb);
-            float4 xv[4];
-            ep_load_x16(x_src, k * 16u, valid_cols, xv);
-            ep_eval_tile_raw<FBC, HasF2Tg>(tak, rawa, l2a, f2_tg, r, half_base, prev_lane, nca, fba, ra.fine_delta,
-                                           rpa, lsa, lma, xv, ha, fa);
-            ep_eval_tile_raw<FBC, HasF2Tg>(tbk, rawb, l2b, f2_tg, r, half_base, prev_lane, ncb, fbb, rb.fine_delta,
-                                           rpb, lsb, lmb, xv, hb, fbs);
+            for (; k < k_tiles; ) {
+                uint kn = k + k_step;
+                device const uint *tak_n = ta + ulong(kn) * swa;
+                device const uint *tbk_n = tb + ulong(kn) * swb;
+                float4 xv[4];
+                ep_load_x16(x_src, k * 16u, valid_cols, xv);
+                ep_eval_tile_raw<FBC, HasF2Tg>(tak, rawa, l2a, f2_tg, r, half_base, prev_lane, nca, fba, ra.fine_delta,
+                                               rpa, lsa, lma, xv, ha, fa);
+                if (kn < k_tiles) ep_load_tile_raw(tak_n, r, nca, fba, rpa, rawa);
+                ep_eval_tile_raw<FBC, HasF2Tg>(tbk, rawb, l2b, f2_tg, r, half_base, prev_lane, ncb, fbb, rb.fine_delta,
+                                               rpb, lsb, lmb, xv, hb, fbs);
+                if (kn < k_tiles) ep_load_tile_raw(tbk_n, r, ncb, fbb, rpb, rawb);
+                tak = tak_n;
+                tbk = tbk_n;
+                k = kn;
+            }
         }
     } else if (k0 < k_tiles) {
         uint k = k0;
@@ -3389,7 +3411,13 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
         ep.out_rows = out_rows;
         ep.a_tr_off = (is_packed && !is_swapped) ? out_rows / 16u : 0u;
         ep.b_tr_off = (is_packed && is_swapped) ? out_rows / 16u : 0u;
-        ep.b_lut_same = (!dual) ? 1u : 0u;
+        const bool moe_same_lut =
+            !dual ||
+            (ta.single_builtin_lut && tg.single_builtin_lut &&
+             ta.builtin_lut_kind == tg.builtin_lut_kind &&
+             ta.builtin_lut_id == tg.builtin_lut_id &&
+             ta.builtin_lut_version == tg.builtin_lut_version);
+        ep.b_lut_same = moe_same_lut ? 1u : 0u;
         ep.bias_row_s = rb.row_b / sizeof(float);
         ep.bias_tok_s = rb.tok_b / sizeof(float);
         ep.gbias_row_s = rgb.row_b / sizeof(float);

@@ -851,6 +851,10 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeT
     out->shared_signs_out_off = tbl->shared_signs_out_off;
     out->all_fp16_mma_safe = tbl->all_fp16_mma_safe;
     out->all_w8a8_eligible = tbl->all_w8a8_eligible;
+    out->single_builtin_lut = tbl->single_builtin_lut;
+    out->builtin_lut_kind = tbl->builtin_lut_kind;
+    out->builtin_lut_id = tbl->builtin_lut_id;
+    out->builtin_lut_version = tbl->builtin_lut_version;
     out->uniform_rate = false;
     out->u_nc = 0u;
     out->u_fine_bits = 0u;

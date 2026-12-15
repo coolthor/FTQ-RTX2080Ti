@@ -108,6 +108,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 #endif
         uint64_t running_off = 0ull;
         bool uniform_rate = true;
+        bool has_custom_lut = false;
         bool all_fp16_mma_safe = true;
         bool all_w8a8_eligible = true;
         bool shared_rot_in = (n_slots > 0u);
@@ -255,6 +256,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             uint32_t lut_h2_entries = 0u;
             ftq_internal::resolve_lut_half2_u32(tv.fmt.lut_kind, tv.lut, lut_h2, &lut_h2_entries);
             const bool custom_lut = (tv.fmt.flags & FTQ_FLAG_CUSTOM_LUT) != 0u;
+            if (custom_lut) has_custom_lut = true;
             bool found_builtin = false;
             if (!custom_lut) {
                 for (const BuiltinLutKey &bk : builtin_luts) {
@@ -328,6 +330,12 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         }
 
         tbl->uniform_rate = uniform_rate;
+        if (!has_custom_lut && builtin_luts.size() == 1u) {
+            tbl->single_builtin_lut = true;
+            tbl->builtin_lut_kind = builtin_luts[0].kind;
+            tbl->builtin_lut_id = builtin_luts[0].id;
+            tbl->builtin_lut_version = builtin_luts[0].version;
+        }
         tbl->all_fp16_mma_safe = all_fp16_mma_safe;
         tbl->shared_rot_in = shared_rot_in;
         tbl->shared_rot_out = shared_rot_out;
