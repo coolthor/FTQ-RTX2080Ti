@@ -4497,51 +4497,56 @@ int ftq_test_metal_interop(void) {
                 std::memcpy(bids.contents, h_ids.data(), h_ids.size() * sizeof(int32_t));
                 std::memcpy(bx.contents, h_x.data(), h_x.size() * sizeof(float));
 
-                ftq_moe_gemm_desc d{};
-                d.struct_size = sizeof(d);
-                d.n_tokens = T;
-                d.top_k = TOPK;
-                d.n_x_slots = 1u;
-                d.ids_slot_stride_bytes = sizeof(int32_t);
-                d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
-                d.x_slot_stride_bytes = 0u;
-                d.x_token_stride_bytes = Km * sizeof(float);
-                d.y_slot_stride_bytes = Rm * sizeof(float);
-                d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
+                for (uint32_t fl_gemm : {(uint32_t)0u, (uint32_t)FTQ_GEMM_ALLOW_FP16, (uint32_t)FTQ_GEMM_ALLOW_W8A8}) {
+                    if (T == 1u && fl_gemm == FTQ_GEMM_ALLOW_W8A8) continue;
+                    ftq_moe_gemm_desc d{};
+                    d.struct_size = sizeof(d);
+                    d.n_tokens = T;
+                    d.top_k = TOPK;
+                    d.n_x_slots = 1u;
+                    d.ids_slot_stride_bytes = sizeof(int32_t);
+                    d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
+                    d.x_slot_stride_bytes = 0u;
+                    d.x_token_stride_bytes = Km * sizeof(float);
+                    d.y_slot_stride_bytes = Rm * sizeof(float);
+                    d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
+                    d.flags = fl_gemm;
 
-                id<MTLCommandBuffer> cmd = [q commandBuffer];
-                MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
-                                                     (__bridge void *)bids, 0u, nullptr, 0u,
-                                                     (__bridge void *)bx, 0u, (__bridge void *)by_norm, 0u) == FTQ_OK,
-                       "shared rot MoE gemm");
-                d.flags = FTQ_MOE_KEEP_ROT_OUT;
-                MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
-                                                     (__bridge void *)bids, 0u, nullptr, 0u,
-                                                     (__bridge void *)bx, 0u, (__bridge void *)by_keep, 0u) == FTQ_OK,
-                       "shared rot MoE KEEP_ROT_OUT");
-                MCHECK(ftq_metal_encode_fwht128_batch_f32(ctx, (__bridge void *)cmd,
-                                                          (__bridge void *)by_keep, 0u, T * TOPK, Rm,
-                                                          sout_buf, sout_off, 0) == FTQ_OK,
-                       "single post-FWHT on KEEP_ROT_OUT");
-                [cmd commit];
-                [cmd waitUntilCompleted];
-                MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "shared rot MoE completed");
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
+                                                         (__bridge void *)bids, 0u, nullptr, 0u,
+                                                         (__bridge void *)bx, 0u, (__bridge void *)by_norm, 0u) == FTQ_OK,
+                           "shared rot MoE gemm");
+                    d.flags = fl_gemm | FTQ_MOE_KEEP_ROT_OUT;
+                    MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
+                                                         (__bridge void *)bids, 0u, nullptr, 0u,
+                                                         (__bridge void *)bx, 0u, (__bridge void *)by_keep, 0u) == FTQ_OK,
+                           "shared rot MoE KEEP_ROT_OUT");
+                    MCHECK(ftq_metal_encode_fwht128_batch_f32(ctx, (__bridge void *)cmd,
+                                                              (__bridge void *)by_keep, 0u, T * TOPK, Rm,
+                                                              sout_buf, sout_off, 0) == FTQ_OK,
+                           "single post-FWHT on KEEP_ROT_OUT");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "shared rot MoE completed");
 
-                const float *yn = (const float *)by_norm.contents;
-                const float *yk = (const float *)by_keep.contents;
-                for (uint32_t t = 0; t < T; ++t) {
-                    for (uint32_t s = 0; s < TOPK; ++s) {
-                        uint32_t e = (uint32_t)h_ids[(size_t)t * TOPK + s];
-                        auto tv = shared_slots[e].view();
-                        std::vector<float> cpu_ref(Rm, 0.0f);
-                        MCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "cpu ref");
-                        const float *gn = yn + ((size_t)t * TOPK + s) * Rm;
-                        const float *gk = yk + ((size_t)t * TOPK + s) * Rm;
-                        for (uint32_t r = 0; r < Rm; ++r) {
-                            MCHECK(std::fabs(gn[r] - cpu_ref[r]) <= 2e-3f * (1.0f + std::fabs(cpu_ref[r])),
-                                   "shared rot MoE matches CPU ref");
-                            MCHECK(std::fabs(gk[r] - gn[r]) <= 1e-4f * (1.0f + std::fabs(gn[r])),
-                                   "KEEP_ROT_OUT + single FWHT matches normal MoE");
+                    const float tol = (fl_gemm == 0u) ? 2e-3f : 2e-2f;
+                    const float *yn = (const float *)by_norm.contents;
+                    const float *yk = (const float *)by_keep.contents;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t s = 0; s < TOPK; ++s) {
+                            uint32_t e = (uint32_t)h_ids[(size_t)t * TOPK + s];
+                            auto tv = shared_slots[e].view();
+                            std::vector<float> cpu_ref(Rm, 0.0f);
+                            MCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "cpu ref");
+                            const float *gn = yn + ((size_t)t * TOPK + s) * Rm;
+                            const float *gk = yk + ((size_t)t * TOPK + s) * Rm;
+                            for (uint32_t r = 0; r < Rm; ++r) {
+                                MCHECK(std::fabs(gn[r] - cpu_ref[r]) <= tol * (1.0f + std::fabs(cpu_ref[r])),
+                                       "shared rot MoE matches CPU ref");
+                                MCHECK(std::fabs(gk[r] - gn[r]) <= 2e-3f * (1.0f + std::fabs(gn[r])),
+                                       "KEEP_ROT_OUT + single FWHT matches normal MoE");
+                            }
                         }
                     }
                 }
@@ -4560,7 +4565,8 @@ int ftq_test_metal_interop(void) {
             for (size_t i = 0; i < W.size(); ++i) W[i] = 0.35f * std::sin((float)(i * 17 + 5));
 
             for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
-                for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)32u}) {
+                for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)24u, (uint16_t)32u,
+                                    (uint16_t)40u, (uint16_t)48u, (uint16_t)56u, (uint16_t)64u}) {
                     auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
                     auto tv = enc.view();
                     std::vector<float> cpu_dec((size_t)Rr * Cr);

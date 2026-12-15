@@ -444,7 +444,8 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->pr = ftq_internal::padded_rows_for(t->fmt);
     w->pc = ftq_internal::padded_cols_for(t->fmt);
     if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
-    unsigned nr = w->pr / 16;
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    unsigned nr = row_tile ? w->pr : (w->pr / 16u);
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
     const uint32_t max_lut_abs_i8 = ftq_internal::max_lut_abs_i8_from_raw(
         t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut);
@@ -452,7 +453,16 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->may_have_i8_grid_overflow = false;
     w->has_actual_i8_overflow = false;
     std::unique_ptr<TileRowRate[]> h_var_rows;
-    if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
+    if (row_tile) {
+        FTQ_RETURN_IF_ERROR(make_tile_row_rate(t->fmt.rate_q3, t->fmt.fine_delta, 0, w->fixed));
+        w->fixed.tile_bytes = 2u * uint32_t(t->fmt.rate_q3);
+        w->i8_grid_mode = i8_grid_none_eligible;
+        size_t row_w = 0;
+        if (!ftq_internal::safe_mul_size(size_t(w->pc / FTQ_ROW_TILE_COLS), size_t(w->fixed.tile_bytes), &row_w) ||
+            !ftq_internal::safe_mul_size(size_t(nr), row_w, &w->packed_payload_bytes)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+    } else if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         h_var_rows.reset(new(std::nothrow) TileRowRate[nr]);
         std::unique_ptr<uint8_t[]> host_tile_row_i8_grid_eligible(new(std::nothrow) uint8_t[nr]);
         if (!h_var_rows || !host_tile_row_i8_grid_eligible) return FTQ_ERROR_OUT_OF_MEMORY;
@@ -498,7 +508,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
         w->tile_row_width_bytes = w->packed_payload_bytes / nr;
         w->tile_row_pitch_bytes = w->tile_row_width_bytes;
     }
-    if (ctx->prop.major == 8 && ctx->prop.minor == 9 && !w->rates.p && w->fixed.fine_bits == 4 &&
+    if (!row_tile && ctx->prop.major == 8 && ctx->prop.minor == 9 && !w->rates.p && w->fixed.fine_bits == 4 &&
         w->fixed.nc == 32 && w->tile_row_pitch_bytes % 4096 == 0 &&
         w->tile_row_pitch_bytes <= ctx->prop.memPitch - 128) {
         // Offset successive tile rows within a page on Ada. The 192-byte
@@ -520,7 +530,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     FTQ_RETURN_IF_ERROR(w->scales.upload(scales.get(), w->pr));
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32(t, precise);
-    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
+    w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
     float2 pairs[FTQ_LUT_MAX_ENTRIES];
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
     FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
@@ -540,12 +550,14 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     w->signs_in_ptr = w->signs_in.p;
     w->signs_out_ptr = w->signs_out.p;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
-    FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
+    if (!row_tile) {
+        FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
+    }
 #else
     w->may_have_i8_grid_overflow = false;
     w->has_actual_i8_overflow = false;
 #endif
-    if (w->i8_grid_mode != i8_grid_all_eligible || w->has_actual_i8_overflow) {
+    if (!row_tile && (w->i8_grid_mode != i8_grid_all_eligible || w->has_actual_i8_overflow)) {
         const unsigned total_tr = w->pr / 16u;
         const unsigned tpr_log = (w->fmt.cols + 15u) / 16u;
         const bool fused = probe_cpu_decode_uses_fma();

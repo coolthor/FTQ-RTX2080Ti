@@ -116,7 +116,8 @@ FTQ_API ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *ctx, const ftq_met
                                                ptrdiff_t dst_row_stride_bytes,
                                                uint32_t decode_flags);
 /* Device-side row gather: decodes logical rows mtl_buf_row_ids[0..n_rows-1] into mtl_buf_dst[n_rows, cols] (F32).
- * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors. */
+ * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors.
+ * Out-of-range row IDs (< 0 or >= rows) zero-fill the corresponding output row cleanly; rejects buffer overlaps. */
 FTQ_API ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
                                                  void *mtl_cmd_buf,
                                                  void *mtl_buf_row_ids, size_t off_row_ids,

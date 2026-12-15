@@ -309,24 +309,28 @@ class SafetensorsWriter:
 
             if flags & FTQ_FLAG_ROT_IN_128:
                 k_sin = shared_sin if shared_sin is not None else f"{name}.ftq.signs_in"
+                sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
                 if shared_sin is None:
-                    sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
                     emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
-                elif shared_sin not in emitted_shared:
-                    _, sin_bytes = self._shared_signs[shared_sin]
-                    emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
-                    emitted_shared.add(shared_sin)
+                else:
+                    if sin_bytes != self._shared_signs[shared_sin][1]:
+                        raise ValueError(f"shared_signs_in buffer for {name!r} mutated after add_tensor()")
+                    if shared_sin not in emitted_shared:
+                        emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                        emitted_shared.add(shared_sin)
                 comps["signs_in"] = k_sin
 
             if flags & FTQ_FLAG_ROT_OUT_128:
                 k_sout = shared_sout if shared_sout is not None else f"{name}.ftq.signs_out"
+                sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
                 if shared_sout is None:
-                    sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
                     emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
-                elif shared_sout not in emitted_shared:
-                    _, sout_bytes = self._shared_signs[shared_sout]
-                    emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
-                    emitted_shared.add(shared_sout)
+                else:
+                    if sout_bytes != self._shared_signs[shared_sout][1]:
+                        raise ValueError(f"shared_signs_out buffer for {name!r} mutated after add_tensor()")
+                    if shared_sout not in emitted_shared:
+                        emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
+                        emitted_shared.add(shared_sout)
                 comps["signs_out"] = k_sout
 
             if flags & FTQ_FLAG_VAR_RATE:
@@ -675,7 +679,7 @@ class FtqReader:
             raise ValueError(f"missing or invalid component {field!r} for {name!r}")
 
         pl_key = _req_comp("payload")
-        payload = self._slice_st(pl_key, "U8", 2 if is_row_tile else 4)
+        payload = self._slice_st(pl_key, "U8", 4)
         if len(self._st_header[pl_key]["shape"]) != 1:
             raise ValueError(f"component {pl_key!r} must be 1D U8")
         sc_dtype = "F32" if fmt.scale_kind == FTQ_SCALE_FP32 else "F16"

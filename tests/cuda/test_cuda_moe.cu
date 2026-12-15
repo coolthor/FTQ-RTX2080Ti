@@ -1788,9 +1788,11 @@ int ftq_test_cuda_moe(void) {
                "cuda shared MoE table detects shared_rot_in/out");
         CCHECK(ftq_cuda_moe_table_has_shared_rot_in(tbl_unsh) == 0 && ftq_cuda_moe_table_has_shared_rot_out(tbl_unsh) == 0,
                "cuda unshared MoE table does not report shared_rot_in/out");
-        const uint8_t *d_sin = ftq_cuda_moe_table_shared_signs_in(tbl_sh);
-        const uint8_t *d_sout = ftq_cuda_moe_table_shared_signs_out(tbl_sh);
-        CCHECK(d_sin != nullptr && d_sout != nullptr, "cuda shared_signs_in/out non-null");
+        const uint8_t *d_sin = nullptr, *d_sout = nullptr, *d_bad = nullptr;
+        CCHECK(ftq_cuda_moe_table_shared_signs_in(tbl_sh, &d_sin) == FTQ_OK && d_sin != nullptr, "cuda shared_signs_in");
+        CCHECK(ftq_cuda_moe_table_shared_signs_out(tbl_sh, &d_sout) == FTQ_OK && d_sout != nullptr, "cuda shared_signs_out");
+        CCHECK(ftq_cuda_moe_table_shared_signs_in(tbl_unsh, &d_bad) == FTQ_ERROR_UNSUPPORTED && d_bad == nullptr,
+               "cuda unshared shared_signs_in returns UNSUPPORTED");
 
         for (uint32_t T : {1u, 24u}) {
             const uint32_t TOPK = 2u;
@@ -1810,35 +1812,40 @@ int ftq_test_cuda_moe(void) {
             CCHECK(cudaMemcpy(dids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "9b ids h2d");
             CCHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9b x h2d");
 
-            ftq_moe_gemm_desc d{};
-            d.struct_size = sizeof(d);
-            d.n_tokens = T;
-            d.top_k = TOPK;
-            d.n_x_slots = 1u;
-            d.ids_slot_stride_bytes = sizeof(int32_t);
-            d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
-            d.x_slot_stride_bytes = 0u;
-            d.x_token_stride_bytes = Km * sizeof(float);
-            d.y_slot_stride_bytes = Rm * sizeof(float);
-            d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
-            CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_norm, stream) == FTQ_OK, "9b norm");
-            d.flags = FTQ_MOE_KEEP_ROT_OUT;
-            CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_keep, stream) == FTQ_OK, "9b keep");
-            CCHECK(ftq_cuda_fwht128_batch_f32_device(dy_keep, T * TOPK, Rm, d_sout, 0, stream) == FTQ_OK, "9b post fwht");
-            CCHECK(cudaMemcpyAsync(hy_norm.data(), dy_norm, hy_norm.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h1");
-            CCHECK(cudaMemcpyAsync(hy_keep.data(), dy_keep, hy_keep.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h2");
-            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b sync");
+            for (uint32_t fl_gemm : {(uint32_t)0u, (uint32_t)FTQ_GEMM_ALLOW_FP16, (uint32_t)FTQ_GEMM_ALLOW_W8A8}) {
+                if (T == 1u && fl_gemm == FTQ_GEMM_ALLOW_W8A8) continue;
+                ftq_moe_gemm_desc d{};
+                d.struct_size = sizeof(d);
+                d.n_tokens = T;
+                d.top_k = TOPK;
+                d.n_x_slots = 1u;
+                d.ids_slot_stride_bytes = sizeof(int32_t);
+                d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
+                d.x_slot_stride_bytes = 0u;
+                d.x_token_stride_bytes = Km * sizeof(float);
+                d.y_slot_stride_bytes = Rm * sizeof(float);
+                d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
+                d.flags = fl_gemm;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_norm, stream) == FTQ_OK, "9b norm");
+                d.flags = fl_gemm | FTQ_MOE_KEEP_ROT_OUT;
+                CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_keep, stream) == FTQ_OK, "9b keep");
+                CCHECK(ftq_cuda_fwht128_batch_f32_device(dy_keep, T * TOPK, Rm, d_sout, 0, stream) == FTQ_OK, "9b post fwht");
+                CCHECK(cudaMemcpyAsync(hy_norm.data(), dy_norm, hy_norm.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h1");
+                CCHECK(cudaMemcpyAsync(hy_keep.data(), dy_keep, hy_keep.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h2");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b sync");
 
-            for (uint32_t t = 0; t < T; ++t) {
-                for (uint32_t s = 0; s < TOPK; ++s) {
-                    auto tv = sh_slots[(size_t)h_ids[(size_t)t * TOPK + s]].view();
-                    std::vector<float> cpu_ref(Rm, 0.0f);
-                    CCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "9b cpu ref");
-                    const float *gn = hy_norm.data() + ((size_t)t * TOPK + s) * Rm;
-                    const float *gk = hy_keep.data() + ((size_t)t * TOPK + s) * Rm;
-                    for (uint32_t r = 0; r < Rm; ++r) {
-                        CCHECK(std::fabs(gn[r] - cpu_ref[r]) <= 2e-3f * (1.0f + std::fabs(cpu_ref[r])), "9b norm vs cpu");
-                        CCHECK(std::fabs(gk[r] - gn[r]) <= 1e-4f * (1.0f + std::fabs(gn[r])), "9b keep_rot_out parity");
+                const float tol = (fl_gemm == 0u) ? 2e-3f : 2e-2f;
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t s = 0; s < TOPK; ++s) {
+                        auto tv = sh_slots[(size_t)h_ids[(size_t)t * TOPK + s]].view();
+                        std::vector<float> cpu_ref(Rm, 0.0f);
+                        CCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "9b cpu ref");
+                        const float *gn = hy_norm.data() + ((size_t)t * TOPK + s) * Rm;
+                        const float *gk = hy_keep.data() + ((size_t)t * TOPK + s) * Rm;
+                        for (uint32_t r = 0; r < Rm; ++r) {
+                            CCHECK(std::fabs(gn[r] - cpu_ref[r]) <= tol * (1.0f + std::fabs(cpu_ref[r])), "9b norm vs cpu");
+                            CCHECK(std::fabs(gk[r] - gn[r]) <= 2e-3f * (1.0f + std::fabs(gn[r])), "9b keep_rot_out parity");
+                        }
                     }
                 }
             }

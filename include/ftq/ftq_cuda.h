@@ -122,7 +122,8 @@ FTQ_CUDA_API ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_
                                                    uint32_t decode_flags, void *cuda_stream);
 
 /* Device-side row gather: decodes logical rows d_row_ids[0..n_rows-1] into d_dst[n_rows, cols] (F32).
- * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors. */
+ * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors.
+ * Out-of-range row IDs (< 0 or >= rows) zero-fill the corresponding output row cleanly; rejects buffer overlaps. */
 FTQ_CUDA_API ftq_status ftq_cuda_get_rows_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                                      const int32_t *d_row_ids, uint32_t n_rows,
                                                      float *d_dst, ptrdiff_t dst_row_stride_bytes,
@@ -247,10 +248,10 @@ FTQ_CUDA_API void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl);
 FTQ_CUDA_API int ftq_cuda_moe_table_is_packed_glu_prefill_eligible(const ftq_cuda_moe_table *tbl);
 
 /* Intra-layer shared hidden-side rotation introspection (returns 1 iff all n_slots share identical packed signs). */
-FTQ_CUDA_API int            ftq_cuda_moe_table_has_shared_rot_in(const ftq_cuda_moe_table *tbl);
-FTQ_CUDA_API int            ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl);
-FTQ_CUDA_API const uint8_t *ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl);
-FTQ_CUDA_API const uint8_t *ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API int        ftq_cuda_moe_table_has_shared_rot_in(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API int        ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API ftq_status ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr);
+FTQ_CUDA_API ftq_status ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr);
 
 /* Routing-driven MoE GEMM with zero host sync after table construction (when CUDA stream-ordered
  * memory pools are supported) and direct F32 I/O.

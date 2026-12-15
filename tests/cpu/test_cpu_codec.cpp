@@ -546,13 +546,20 @@ int ftq_test_cpu_codec(void) {
         bad_rt_vr.flags = FTQ_FLAG_ROW_TILE | FTQ_FLAG_VAR_RATE;
         CHECK(ftq_encode_sizes(&bad_rt_vr, nullptr, &bsz_bad) != FTQ_OK, "ROW_TILE forbids VAR_RATE");
 
-        /* 12b. Encode/decode/blob/get_rows across multiple rates, non-multiple cols, ROT_IN_128, custom LUT & LDLQ */
+        /* 12b. Encode/decode/blob/get_rows across fb=0..6 & nc!=32, non-multiple cols, ROT_IN_128, custom LUT & LDLQ */
         struct RtCase { uint32_t R, C; uint16_t q3; uint32_t flags; uint32_t wkind; uint32_t fit_clut; double min_snr; };
         const RtCase rt_cases[] = {
+            {7u, 128u,  8u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u,  4.0},
             {7u, 128u,  9u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u,  5.0},
             {7u, 200u, 16u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u, 10.0},
+            {7u, 128u, 24u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u, 16.0},
+            {7u, 128u, 25u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 16.5},
             {7u, 200u, 32u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 21.0},
+            {7u, 128u, 33u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 22.0},
+            {7u, 128u, 40u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 27.0},
             {7u, 128u, 48u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 1u, 30.0},
+            {7u, 128u, 56u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 36.0},
+            {7u, 128u, 64u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 41.0},
             {7u, 128u, 16u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_LDLQ, 0u,  9.5},
         };
         for (const auto &rc : rt_cases) {
@@ -634,6 +641,9 @@ int ftq_test_cpu_codec(void) {
                   "row_tile get_rows rejects negative id");
             CHECK(ftq_get_rows_f32(&tv, &bad_oob, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
                   "row_tile get_rows rejects oob id");
+            CHECK(ftq_get_rows_f32(&tv, reinterpret_cast<const int32_t *>(gr32.data()), 1u, gr32.data(),
+                                   (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
+                  "row_tile get_rows rejects overlapping row_ids/dst");
 
             /* Unsupported compute/GEMV ops reject ROW_TILE cleanly */
             size_t ws_b = 0, ws_a = 0;
@@ -674,6 +684,18 @@ int ftq_test_cpu_codec(void) {
                 CHECK(std::fabs(a - b) <= 1e-5f * (1.0f + std::fabs(b)), "16x16 rot_both get_rows_f32 matches decode");
             }
         }
+        /* Reject ROW_TILE when passed only as w_gate in dual-matrix epilogue */
+        std::vector<float> Wok(16u * 128u, 0.25f), Wgt(16u * 128u, 0.25f);
+        auto enc_ok = ftq::encode_f32(Wok.data(), 16u, 128u, 16u, 0u, FTQ_QUALITY_FAST, &pool);
+        auto enc_gt_rt = ftq::encode_f32(Wgt.data(), 16u, 128u, 16u, FTQ_FLAG_ROW_TILE, FTQ_QUALITY_FAST, &pool);
+        auto tv_ok = enc_ok.view(), tv_gt_rt = enc_gt_rt.view();
+        ftq_epilogue_desc ep_rt{};
+        ftq_epilogue_desc_init(&ep_rt);
+        ep_rt.glu_op = FTQ_GLU_SWIGLU;
+        std::vector<float> xe(128u, 1.0f), ye(16u, 0.0f);
+        CHECK(ftq_gemm_f32_with_epilogue(&tv_ok, &tv_gt_rt, 0u, xe.data(), (ptrdiff_t)(128u * sizeof(float)),
+                                         nullptr, nullptr, &ep_rt, ye.data(), (ptrdiff_t)(16u * sizeof(float)), nullptr) == FTQ_ERROR_UNSUPPORTED,
+              "gemm_f32_with_epilogue rejects w_gate ROW_TILE even at batch=0");
         printf("[PASS] 12. Row-trellis (1x128, FTQ_FLAG_ROW_TILE) & ftq_get_rows_f32/f16 (incl. 16x16 ROT_BOTH_128) verified\n");
     }
 

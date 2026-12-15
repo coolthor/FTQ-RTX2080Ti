@@ -726,7 +726,8 @@ int ftq_test_cuda_core(void) {
         for (size_t i = 0; i < W.size(); ++i) W[i] = 0.35f * std::sin((float)(i * 17 + 5));
 
         for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
-            for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)32u}) {
+            for (uint16_t q3 : {(uint16_t)8u, (uint16_t)9u, (uint16_t)16u, (uint16_t)24u,
+                                (uint16_t)32u, (uint16_t)40u, (uint16_t)48u, (uint16_t)56u, (uint16_t)64u}) {
                 auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
                 auto tv = enc.view();
                 std::vector<float> cpu_dec((size_t)Rr * Cr);

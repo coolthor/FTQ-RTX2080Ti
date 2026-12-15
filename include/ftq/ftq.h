@@ -424,7 +424,8 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *tensor,
                                   uint32_t decode_flags, const ftq_exec *exec);
 
 /* Gather logical rows `row_ids[0..n_rows-1]` into dst[n_rows, cols] (float32 or IEEE binary16).
- * Supports both FTQ_FLAG_ROW_TILE (1x128 row-independent lookup, 1x decode work) and standard 16x16 tensors. */
+ * Supports both FTQ_FLAG_ROW_TILE (1x128 row-independent lookup, 1x decode work) and standard 16x16 tensors.
+ * Returns FTQ_ERROR_INVALID_ARG if any row_id is negative or >= rows, or if dst overlaps row_ids or tensor buffers. */
 FTQ_API ftq_status ftq_get_rows_f32(const ftq_tensor *tensor,
                                     const int32_t *row_ids, uint32_t n_rows,
                                     float *dst, ptrdiff_t dst_row_stride_bytes,

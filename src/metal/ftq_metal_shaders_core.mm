@@ -1821,6 +1821,7 @@ inline uint row128_unpack_fine(device const uchar *fine_base, uint g, uint c16, 
 inline float4 row128_decode_block_f32(device const uchar *tile_bytes_ptr, float row_scale,
                                       device const float2 *lut, device const uchar *in_signs,
                                       constant RowTileCfg &cfg, uint tc, uint lane) {
+    #pragma clang fp contract(off)
     uint side = lane & 1u;
     uint grp_in_half = lane >> 4u;
     uint pair_in_grp = (lane >> 1u) & 7u;

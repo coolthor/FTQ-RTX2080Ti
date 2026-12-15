@@ -580,6 +580,15 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
         if (bi == bd && ftq_internal::byte_ranges_overlap((uint64_t)off_row_ids, (uint64_t)ids_span,
                                                           (uint64_t)off_dst, (uint64_t)dst_span))
             return FTQ_ERROR_INVALID_ARG;
+        if ((bd == w->payload && ftq_internal::byte_ranges_overlap((uint64_t)off_dst, (uint64_t)dst_span,
+                                                                   (uint64_t)w->payload_offset_bytes,
+                                                                   (uint64_t)w->packed_payload_bytes)) ||
+            (bd == w->scales && ftq_internal::byte_ranges_overlap((uint64_t)off_dst, (uint64_t)dst_span,
+                                                                  0ull, (uint64_t)w->scales.length)) ||
+            (w->inSigns && bd == w->inSigns && ftq_internal::byte_ranges_overlap(
+                (uint64_t)off_dst, (uint64_t)dst_span, (uint64_t)w->inSignsOffset, (uint64_t)(w->pc / 8u)))) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
 
         bool enc_owned = true, enc_conc = false;
         Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
@@ -599,6 +608,7 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
         rcfg.dst_stride_elems = uint32_t(stride_elems_64);
         rcfg.n_rows_gather = n_rows;
 
+        const size_t y_groups = (size_t(n_rows) + 7u) / 8u;
         if (w->is_row_tile) {
             [e setComputePipelineState:c->getRowsRow128F32];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
@@ -608,7 +618,7 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
             [e setBuffer:bi offset:off_row_ids atIndex:4];
             [e setBuffer:bd offset:off_dst atIndex:5];
             [e setBytes:&rcfg length:sizeof(rcfg) atIndex:6];
-            dispatch_end(e, enc_owned, w->pc / FTQ_ROW_TILE_COLS, (n_rows + 7u) / 8u, 256u);
+            dispatch_end(e, enc_owned, w->pc / FTQ_ROW_TILE_COLS, y_groups, 256u);
         } else {
             [e setComputePipelineState:c->getRowsTile16F32];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
@@ -619,7 +629,7 @@ ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tenso
             [e setBuffer:bi offset:off_row_ids atIndex:5];
             [e setBuffer:bd offset:off_dst atIndex:6];
             [e setBytes:&rcfg length:sizeof(rcfg) atIndex:7];
-            dispatch_end(e, enc_owned, (w->pc + 127u) / 128u, (n_rows + 7u) / 8u, 256u);
+            dispatch_end(e, enc_owned, (w->pc + 127u) / 128u, y_groups, 256u);
         }
         return FTQ_OK;
     }

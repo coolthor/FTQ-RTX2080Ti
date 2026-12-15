@@ -1356,7 +1356,7 @@ ftq_status run_moe_grouped_dispatch(
         if (need_f16_mma) {
             moe_prep_unique_f16_fused_kernel<<<dim3(u_blocks), gemv_threads, 0, stream>>>(
                 d_bucket_count, n_tokens, n_x_slots, u_x, u_x_slot_s, u_x_tok_s, eff_cols,
-                use_shared_rot_in ? 5789.0f : 8.0f, d_f16_sc, d_x16);
+                8.0f, d_f16_sc, d_x16);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
     }
@@ -1631,6 +1631,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
     const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
+    if (keep_rot_out && glu) return FTQ_ERROR_UNSUPPORTED;
     if (keep_rot_out && !tbl->shared_rot_out) return FTQ_ERROR_UNSUPPORTED;
 
     if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
