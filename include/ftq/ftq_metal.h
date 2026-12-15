@@ -216,6 +216,28 @@ FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
     const ftq_epilogue_desc *epilogue,
     void *mtl_buf_y, size_t off_y);
 
+#define FTQ_HAS_MOE_WEIGHTED_REDUCE 1
+
+/* Routed MoE GEMM with fused per-slot FP32 weighting, top-k reduction across slots, and optional FP32 residual add:
+ *   y[t, o] = (mtl_buf_residual ? residual[t, o] : 0) + sum_{s=0..top_k-1} probs[t, s] * (W_{id[t,s]} * x[t, sx])[o]
+ * Output layout is [n_tokens, rows] FP32 (y_row_stride_bytes == 0 means tight rows * 4B).
+ * probs layout is [n_tokens, top_k] FP32 (0 strides mean tight: slot=4B, token=top_k*slot).
+ * Optional residual layout is [n_tokens, rows] FP32 (mtl_buf_residual == NULL disables residual add; off/stride must be 0).
+ * Missing experts (id < 0 or unmapped slot) contribute 0.0f.
+ * Returns FTQ_ERROR_UNSUPPORTED for rotated tables or multi-LUT tables requiring TG LUT copy. */
+FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_weighted_reduce(
+    ftq_metal_ctx *ctx,
+    const ftq_metal_moe_table *tbl,
+    void *mtl_cmd_buf,
+    const ftq_moe_gemm_desc *desc,
+    void *mtl_buf_ids, size_t off_ids,
+    void *mtl_buf_expert_to_slot, size_t off_expert_to_slot,
+    void *mtl_buf_x, size_t off_x,
+    void *mtl_buf_probs, size_t off_probs,
+    uint64_t probs_slot_stride_bytes, uint64_t probs_token_stride_bytes,
+    void *mtl_buf_residual, size_t off_residual, uint64_t residual_row_stride_bytes,
+    void *mtl_buf_y, size_t off_y, uint64_t y_row_stride_bytes);
+
 #ifdef __cplusplus
 }
 #endif

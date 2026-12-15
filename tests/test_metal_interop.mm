@@ -317,6 +317,93 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             }
             ftq_metal_moe_table_destroy(t_up);
             ftq_metal_moe_table_destroy(t_gate);
+
+            if (q3 == 16u || q3 == 36u || q3 == 44u || q3 == 52u || q3 == 64u) {
+                /* 8-slot uniform table for weighted top-k reduce parity (missing id=-1, T=1/3, +/-/in-place residual). */
+                std::vector<ftq::OwnedTensor> rslots;
+                for (uint32_t s = 0u; s < 8u; ++s) rslots.push_back(set.host[s % NS]);
+                std::vector<id<MTLBuffer>> rkeep;
+                ftq_metal_moe_table *t_red = nullptr;
+                if (ep_make_moe_table(dev, ctx, rslots, 0u, rkeep, &t_red)) return 1;
+                ftq_epilogue_desc noop_ep = ep_init(FTQ_GLU_NONE, FTQ_BIAS_NONE);
+                for (uint32_t red_k : {4u, 8u}) {
+                    for (uint32_t T : {1u, 3u}) {
+                        for (uint32_t x_slots : {1u, red_k}) {
+                            std::vector<int32_t> rids((size_t)T * red_k);
+                            std::vector<float> rprobs((size_t)T * red_k);
+                            std::vector<float> rx((size_t)T * x_slots * K);
+                            std::vector<float> rres((size_t)T * R);
+                            fill(rx, 17u * T + red_k + q3, 0.25f);
+                            fill(rres, 29u * T + q3, 0.4f);
+                            for (uint32_t t = 0u; t < T; ++t) {
+                                for (uint32_t k = 0u; k < red_k; ++k) {
+                                    rids[(size_t)t * red_k + k] = (k == 1u && t == 0u) ? -1 : int32_t((t + k) % 8u);
+                                    rprobs[(size_t)t * red_k + k] = 0.12f * (float)(k + 1u) - 0.05f * (float)(t & 1u);
+                                }
+                            }
+                            std::vector<float> ref_nores((size_t)T * R, 0.0f), ref_res((size_t)T * R, 0.0f);
+                            for (uint32_t t = 0u; t < T; ++t) {
+                                for (uint32_t r = 0u; r < R; ++r) ref_res[(size_t)t * R + r] = rres[(size_t)t * R + r];
+                                for (uint32_t k = 0u; k < red_k; ++k) {
+                                    int32_t sid = rids[(size_t)t * red_k + k];
+                                    if (sid < 0) continue;
+                                    auto av = rslots[(size_t)sid].view();
+                                    std::vector<float> single_y(R);
+                                    uint32_t sx = k % x_slots;
+                                    MCHECK(ftq_gemm_f32_with_epilogue(
+                                               &av, nullptr, 1u, rx.data() + ((size_t)t * x_slots + sx) * K,
+                                               (ptrdiff_t)K * 4, nullptr, nullptr, &noop_ep, single_y.data(),
+                                               (ptrdiff_t)R * 4, nullptr) == FTQ_OK,
+                                           "15f moe weighted_reduce cpu ref");
+                                    float w = rprobs[(size_t)t * red_k + k];
+                                    for (uint32_t r = 0u; r < R; ++r) {
+                                        ref_nores[(size_t)t * R + r] += w * single_y[r];
+                                        ref_res[(size_t)t * R + r] += w * single_y[r];
+                                    }
+                                }
+                            }
+                            id<MTLBuffer> bids = newbuf(rids.size() * 4u), bx = newbuf(rx.size() * 4u),
+                                          bp = newbuf(rprobs.size() * 4u), bres = newbuf(rres.size() * 4u),
+                                          by = newbuf((size_t)T * R * 4u);
+                            std::memcpy(bids.contents, rids.data(), rids.size() * 4u);
+                            std::memcpy(bx.contents, rx.data(), rx.size() * 4u);
+                            std::memcpy(bp.contents, rprobs.data(), rprobs.size() * 4u);
+                            for (int rmode = 0; rmode < 3; ++rmode) {
+                                if (rmode == 1) std::memcpy(bres.contents, rres.data(), rres.size() * 4u);
+                                if (rmode == 2) std::memcpy(by.contents, rres.data(), rres.size() * 4u);
+                                ftq_moe_gemm_desc rd{};
+                                rd.struct_size = sizeof(rd);
+                                rd.n_tokens = T;
+                                rd.top_k = red_k;
+                                rd.n_x_slots = x_slots;
+                                void *res_buf = (rmode == 0) ? nullptr
+                                              : (rmode == 1) ? (__bridge void *)bres
+                                                             : (__bridge void *)by;
+                                id<MTLCommandBuffer> cmd = [q commandBuffer];
+                                ftq_status st = ftq_metal_encode_moe_gemm_f32_weighted_reduce(
+                                    ctx, t_red, (__bridge void *)cmd, &rd, (__bridge void *)bids, 0u, nullptr, 0u,
+                                    (__bridge void *)bx, 0u, (__bridge void *)bp, 0u, 0u, 0u, res_buf, 0u, 0u,
+                                    (__bridge void *)by, 0u, 0u);
+                                MCHECK(st == FTQ_OK, "15f moe weighted_reduce encode");
+                                [cmd commit];
+                                [cmd waitUntilCompleted];
+                                MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15f moe weighted_reduce cmd");
+                                RelErr re;
+                                const float *gy = (const float *)by.contents;
+                                const std::vector<float> &ref = (rmode == 0) ? ref_nores : ref_res;
+                                for (size_t i = 0; i < ref.size(); ++i) re.add(gy[i], ref[i]);
+                                worst_moe_f32 = std::max(worst_moe_f32, re.value());
+                                if (!(re.finite && re.value() < kF32Tol)) {
+                                    std::fprintf(stderr, "15f moe_reduce q3=%u k=%u T=%u xs=%u rmode=%d rel_err=%.3g\n",
+                                                 q3, red_k, T, x_slots, rmode, re.value());
+                                    MCHECK(false, "15f moe weighted_reduce parity");
+                                }
+                            }
+                        }
+                    }
+                }
+                ftq_metal_moe_table_destroy(t_red);
+            }
         }
         for (ftq_metal_tensor *t : set.dev) ftq_metal_tensor_destroy(t);
     }
