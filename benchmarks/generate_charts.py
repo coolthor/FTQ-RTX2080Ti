@@ -425,20 +425,29 @@ def build_quality_svg(
 
 
 def build_speedup_svg(
-    cuda_qwen: Dict, metal_qwen: Dict, theme: Dict[str, str], subtitle_note: str
+    cuda_qwen: Dict,
+    cuda_4090_qwen: Optional[Dict],
+    metal_qwen: Dict,
+    theme: Dict[str, str],
+    subtitle_note: str,
 ) -> str:
     selected = ["IQ2_XXS", "IQ2_S", "Q2_K", "IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"]
-    W, H = 960, 476
-    panels = [
-        ("NVIDIA RTX PRO 6000 Blackwell (CUDA, W8A8=ON)", cuda_qwen, 68, 474),
-        ("Apple M5 Ultra (Metal)", metal_qwen, 520, 926),
-    ]
-    top, bot = 116, 392
-    ph = bot - top
+    panels = [("NVIDIA RTX PRO 6000 Blackwell (CUDA sm_120, W8A8=ON)", cuda_qwen)]
+    if cuda_4090_qwen is not None:
+        panels.append(("NVIDIA GeForce RTX 4090 (CUDA sm_89, W8A8=ON)", cuda_4090_qwen))
+    panels.append(("Apple M5 Ultra (Metal 4)", metal_qwen))
+
+    W = 960
+    x0, x1 = 68, 928
+    pw = x1 - x0
+    ph = 136
+    step_y = 204
+    base_top = 112
+    H = base_top + len(panels) * step_y + 26
 
     # Auto y_max rounded nicely
     max_val = 1.4
-    for _, pdata, _, _ in panels:
+    for _, pdata in panels:
         by_name = {r["gguf"]: r for r in pdata["rows"]}
         for g in selected:
             r = by_name[g]
@@ -454,16 +463,18 @@ def build_speedup_svg(
     )
 
     # Legend cleanly separated above panels
-    out.append(f'  <rect x="68" y="72" width="12" height="12" rx="2" fill="{theme["decode"]}"/>')
-    out.append(f'  <text x="85" y="82" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Decode (M=1)</text>')
-    out.append(f'  <rect x="195" y="72" width="12" height="12" rx="2" fill="{theme["prefill"]}"/>')
-    out.append(f'  <text x="212" y="82" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Prefill (M=512)</text>')
-    out.append(f'  <line x1="335" y1="78" x2="360" y2="78" stroke="{theme["baseline"]}" stroke-width="1.5" stroke-dasharray="4 3"/>')
-    out.append(f'  <text x="366" y="82" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["subtle"]}">1.0x parity baseline (&gt;1.0x = FTQ faster)</text>')
+    out.append(f'  <rect x="68" y="68" width="12" height="12" rx="2" fill="{theme["decode"]}"/>')
+    out.append(f'  <text x="85" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Decode (M=1)</text>')
+    out.append(f'  <rect x="195" y="68" width="12" height="12" rx="2" fill="{theme["prefill"]}"/>')
+    out.append(f'  <text x="212" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Prefill (M=512)</text>')
+    out.append(f'  <line x1="335" y1="74" x2="360" y2="74" stroke="{theme["baseline"]}" stroke-width="1.5" stroke-dasharray="4 3"/>')
+    out.append(f'  <text x="366" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["subtle"]}">1.0x parity baseline (&gt;1.0x = FTQ faster)</text>')
 
     y_step = 0.5 if y_max > 2.2 else 0.25
-    for idx, (ptitle, pdata, x0, x1) in enumerate(panels):
-        pw = x1 - x0
+    last_bot = base_top + (len(panels) - 1) * step_y + ph
+    for idx, (ptitle, pdata) in enumerate(panels):
+        top = base_top + idx * step_y
+        bot = top + ph
 
         def sy(v: float) -> float:
             return bot - (v / y_max) * ph
@@ -472,8 +483,19 @@ def build_speedup_svg(
             f'  <rect x="{x0}" y="{top}" width="{pw}" height="{ph}" rx="6" fill="{theme["panel_bg"]}" stroke="{theme["border"]}" stroke-width="1"/>'
         )
         out.append(
-            f'  <text x="{x0 + pw/2:.1f}" y="{top-9}" text-anchor="middle" font-family="{FONT_SANS}" font-size="12.8" font-weight="700" fill="{theme["text"]}">{esc(ptitle)}</text>'
+            f'  <text x="{x0}" y="{top-10}" text-anchor="start" font-family="{FONT_SANS}" font-size="13" font-weight="700" fill="{theme["text"]}">{esc(ptitle)}</text>'
         )
+
+        # Geomean pill right-aligned in header row (never overlaps bars)
+        if pdata["geo_decode"] is not None and pdata["geo_prefill"] is not None:
+            bx, by = x1 - 332, top - 25
+            btxt = f"17-type Geomean: Decode {pdata['geo_decode']:.2f}x · Prefill {pdata['geo_prefill']:.2f}x"
+            out.append(
+                f'  <rect x="{bx}" y="{by}" width="332" height="20" rx="6" fill="{theme["badge_bg"]}" stroke="{theme["badge_border"]}" stroke-width="1"/>'
+            )
+            out.append(
+                f'  <text x="{bx+166}" y="{by+14}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.2" font-weight="700" fill="{theme["badge_text"]}">{esc(btxt)}</text>'
+            )
 
         yv = y_step
         while yv < y_max - 1e-6:
@@ -483,11 +505,10 @@ def build_speedup_svg(
             dash = ' stroke-dasharray="5 4"' if is_base else ""
             sw = "1.5" if is_base else "1"
             out.append(f'  <line x1="{x0}" y1="{yy:.1f}" x2="{x1}" y2="{yy:.1f}" stroke="{col}" stroke-width="{sw}"{dash}/>')
-            if idx == 0:
-                lbl = "1.0x" if is_base else f"{yv:.2g}x"
-                out.append(
-                    f'  <text x="{x0-7}" y="{yy+4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.2" fill="{theme["subtle"]}">{lbl}</text>'
-                )
+            lbl = "1.0x" if is_base else f"{yv:.2g}x"
+            out.append(
+                f'  <text x="{x0-8}" y="{yy+3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{theme["subtle"]}">{lbl}</text>'
+            )
             yv += y_step
 
         if abs(1.0 % y_step) > 1e-6:
@@ -496,8 +517,8 @@ def build_speedup_svg(
 
         by_name = {r["gguf"]: r for r in pdata["rows"]}
         slot_w = pw / len(selected)
-        bar_w = min(14.5, slot_w * 0.34)
-        gap = 3.0
+        bar_w = 24.0
+        gap = 6.0
         for j, g in enumerate(selected):
             r = by_name[g]
             cx = x0 + (j + 0.5) * slot_w
@@ -507,28 +528,24 @@ def build_speedup_svg(
                 bh = bot - by
                 out.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="2" fill="{bcol}"/>')
                 out.append(
-                    f'  <text x="{bx + bar_w/2:.1f}" y="{by-4:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.4" font-weight="600" fill="{theme["muted"]}">{val:.2f}</text>'
+                    f'  <text x="{bx + bar_w/2:.1f}" y="{by-4:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.2" font-weight="600" fill="{theme["muted"]}">{val:.2f}</text>'
                 )
             out.append(
-                f'  <text x="{cx:.1f}" y="{bot+17}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" fill="{theme["muted"]}">{esc(g)}</text>'
-            )
-
-        # Geomean pill inside panel top-left
-        if pdata["geo_decode"] is not None and pdata["geo_prefill"] is not None:
-            bx, by = x0 + 12, top + 12
-            btxt = f"17-type Geomean: Decode {pdata['geo_decode']:.2f}x · Prefill {pdata['geo_prefill']:.2f}x"
-            out.append(
-                f'  <rect x="{bx}" y="{by}" width="328" height="22" rx="6" fill="{theme["badge_bg"]}" stroke="{theme["badge_border"]}" stroke-width="1"/>'
+                f'  <text x="{cx:.1f}" y="{bot+15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.8" font-weight="700" fill="{theme["text"]}">{esc(r["gguf"])}</text>'
             )
             out.append(
-                f'  <text x="{bx+164}" y="{by+15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.2" font-weight="700" fill="{theme["badge_text"]}">{esc(btxt)}</text>'
+                f'  <text x="{cx:.1f}" y="{bot+27}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.6" font-weight="600" fill="{theme["ftq"]}">{esc(r["ftq"])}</text>'
             )
 
+    mid_y = (base_top + last_bot) / 2.0
     out.append(
-        f'  <text x="18" y="{(top+bot)/2:.1f}" transform="rotate(-90 18 {(top+bot)/2:.1f})" text-anchor="middle" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{theme["muted"]}">Speedup (GGUF latency / FTQ latency, &gt;1x = FTQ faster)</text>'
+        f'  <text x="18" y="{mid_y:.1f}" transform="rotate(-90 18 {mid_y:.1f})" text-anchor="middle" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{theme["muted"]}">Speedup (GGUF latency / FTQ latency, &gt;1x = FTQ faster)</text>'
     )
     out.append(
-        f'  <text x="28" y="{H-12}" font-family="{FONT_SANS}" font-size="10.5" fill="{theme["subtle"]}">Synthetic core-layer graphs scaled to full-model schedule (cold cache, min of 5 iters, W8A8=ON on CUDA). All values below 1.0x retained.</text>'
+        f'  <text x="{x0 + pw/2:.1f}" y="{last_bot+50}" text-anchor="middle" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Matched-BPW Format Pairs — Top: GGUF Baseline · Bottom: Equivalent FTQ Type</text>'
+    )
+    out.append(
+        f'  <text x="28" y="{H-12}" font-family="{FONT_SANS}" font-size="10.5" fill="{theme["subtle"]}">Synthetic core-layer graphs scaled to full-model schedule (cold VRAM 256 MiB, min of 10 iters; 20 on M5 Ultra, W8A8=ON on CUDA). All values below 1.0x retained.</text>'
     )
     out.append("</svg>")
     return "\n".join(out)
@@ -549,6 +566,7 @@ def main() -> None:
 
     cuda_qwen_path = rdir / "cuda_pro6000_qwen4.txt"
     cuda_ink_path = rdir / "cuda_pro6000_inkling2.txt"
+    cuda_4090_qwen_path = rdir / "cuda_4090_qwen4.txt"
     metal_ink_path = rdir / "metal_m5ultra_inkling2.txt"
 
     for mode, theme in THEMES.items():
@@ -559,6 +577,7 @@ def main() -> None:
     if cuda_qwen_path.exists() and cuda_ink_path.exists():
         cuda_qwen = parse_bench_file(cuda_qwen_path)
         cuda_ink = parse_bench_file(cuda_ink_path)
+        cuda_4090_qwen = parse_bench_file(cuda_4090_qwen_path) if cuda_4090_qwen_path.exists() else None
         for mode, theme in THEMES.items():
             (odir / f"quality-mse-bpw-{mode}.svg").write_text(
                 build_quality_svg(
@@ -572,9 +591,10 @@ def main() -> None:
             (odir / f"speedup-vs-gguf-{mode}.svg").write_text(
                 build_speedup_svg(
                     cuda_qwen,
+                    cuda_4090_qwen,
                     metal_qwen,
                     theme,
-                    "Latency ratio (GGUF / FTQ) across representative bitrates on CUDA (W8A8=ON) and Apple Metal.",
+                    "Latency ratio (GGUF / FTQ) across matched-bpw pairs on PRO 6000 CUDA, RTX 4090 CUDA, and M5 Ultra Metal.",
                 ),
                 encoding="utf-8",
             )
