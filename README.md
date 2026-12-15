@@ -1,146 +1,129 @@
-# FTQ — Flexible Trellis Quantization (v1.0)
+# FTQ — Flexible Trellis Quantization
 
-**FTQ** is a cross-platform **1.000 – 8.000 bpw** trellis quantization engine for LLMs and diffusion transformers, built around a stable C11 ABI with native **macOS (Apple Silicon NEON + Metal)**, **Linux (x86_64 AVX2/AVX-512 + NVIDIA CUDA Blackwell/Ada/Ampere)**, and **Windows (MSVC x64 AVX2/AVX-512 + NVIDIA CUDA)** backends.
+[![C11 ABI](https://img.shields.io/badge/ABI-C11_stable-2563eb)](#platform--integration-matrix)
+[![License](https://img.shields.io/badge/License-AGPL--3.0--only_%7C_Commercial-0d9488)](#license)
+
+Fine-grained **1.000 – 8.000 bpw** trellis quantization for LLMs and diffusion transformers — **57 bitrates in `0.125 bpw` steps**, per-row mixed precision, and native CPU, Apple Metal, and NVIDIA CUDA kernels behind a stable C11 ABI.
+
+FTQ originated as a quantization format developed for [**ccv**](https://github.com/liuliu/ccv) to power [**Draw Things**](https://drawthings.ai/) and [**Local Code**](https://getlocalcode.app/), and has since been iterated on and optimized into this standalone repository.
+
+[Benchmarks](#quality--compression) · [Why FTQ?](#why-ftq) · [Quick Start](#quick-start) · [Platforms](#platform--integration-matrix) · [Docs](#documentation) · [License](#license)
 
 ---
 
-## Highlights
+## Why FTQ?
 
-- **Complete 1.000 – 8.000 bpw Rate Coverage (`0.125 bpw` granularity)**:
-  - All 57 fixed-point rates (`rate_q3 = 8..64`, `bpw = rate_q3 / 8.0`) are selectable in exact `0.125 bpw` steps across the entire `1.000–8.000 bpw` range.
-  - Unified split-trellis schedule: `16×16` tiles, `V = 2` weights/step, `L = 16`-bit **tail-biting ring**, `nc = 32` (1 coarse `uint32_t` word per 16-weight row) for every integer rate `2..8 bpw` + `0..6` plane-major coalesced fine bits (`4 * rate_q3` bytes/tile, zero padding).
-  - Supports both **static-rate** tensors and **per-tile-row variable-rate** mixed precision (`FTQ_FLAG_VAR_RATE`).
-- **Four Symmetric Codebooks (`INT8` Exact Grid + `FP16` High-Precision)**:
-  - `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) & `FTQ_LUT_INT8_512` (1 KB): positive integer magnitudes $q \in [0, 127]$ scaled by $2^{-6}$, mapped losslessly into `half2` at GPU load time so Decode GEMV and Prefill share identical coarse codebooks; `dequant_i8` produces exact `stored_row_scale / 64` weights on eligible tile rows (falling back per row to `absmax / 127` when off-grid, or on `[-127, 127]` payload overflow when built with `-DFTQ_VERIFY_I8_OVERFLOW=ON`).
-  - `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw` / `rate_q3 >= 44`, 4 KB) & `FTQ_LUT_FP16_512` (2 KB): closed-form Gaussian quantile `half2` codebooks for high-precision `5.5–8.0 bpw` or FP16/BF16 Prefill. Note for raw C callers: variable-rate tensors pick default LUT from `fmt.rate_q3`, and supplying an INT8 custom LUT at `rate_q3 >= 44` requires setting `fmt.lut_kind` explicitly after `ftq_format_init`.
-  - Optional per-tensor **empirical quantile custom LUTs** (`fit_custom_lut = 1`) for unrotated heavy-tail matrices without runtime Hadamard overhead.
-- **Exact & Fast Encoders + PyTorch / Triton GPU Encoder**:
-  - 2-pass full-65,536-state tail-biting Viterbi (`FTQ_QUALITY_EXACT`), plus deterministic Beam-2048 (`BALANCED`) and Beam-512 (`FAST`) presets. Note: CPU `FTQ_QUALITY_EXACT` is exhaustive (`2^16` states/step) and intended for offline quantization or small matrices; use `FTQ_QUALITY_FAST`/`BALANCED` on CPU or `ftq.encode_torch` (Triton/CUDA) for full LLM layers (e.g., `256×2304` BF16 @ 4.0 bpw exact 2-iter encodes in `~0.39 s` on RTX PRO 6000 Blackwell).
-  - **PyTorch (`>=2.10`) + Triton / MPS GPU encoder** (`ftq.encode_torch`) supporting `FP32` / `BF16` / `FP16` / `FP8 (E4M3/E5M2 + block-scale)` / `MXFP4` / `NVFP4`, GPU FWHT-128, and reverse-Cholesky block-LDLQ.
-  - Optional dual-sided or single-sided **FWHT-128** orthonormal Hadamard rotation (`FTQ_FLAG_ROT_IN_128`, `FTQ_FLAG_ROT_OUT_128`).
-  - Optional diagonal importance (`FTQ_WEIGHT_DIAG`, imatrix / Hessian diagonal, block-mean rotated under `ROT_IN_128`) and reverse-Cholesky block-LDLQ error feedback (`FTQ_WEIGHT_LDLQ`).
-- **Clean C11 ABI & Multi-Language Bindings**:
-  - Stable **C11 public ABI** ([include/ftq/ftq.h](include/ftq/ftq.h)) + **C++17 RAII wrapper** ([include/ftq/ftq.hpp](include/ftq/ftq.hpp)).
-  - Per-ISA runtime-dispatched CPU SIMD: **ARM64 NEON**, **x86_64 AVX2+FMA+BMI2**, **x86_64 AVX-512**.
-  - Native **Apple Metal** ([include/ftq/ftq_metal.h](include/ftq/ftq_metal.h)) and **NVIDIA CUDA** ([include/ftq/ftq_cuda.h](include/ftq/ftq_cuda.h)) backends (synthetic `4096×4096` stored-domain Metal GEMV on Apple M5 Ultra: `421 / 541 / 599 GB/s` at `2.0 / 3.0 / 4.0 bpw`).
-  - Zero-copy **Python** (`bindings/python/`) and **Rust** (`bindings/rust/`) bindings.
-- **Self-Contained `.ftq` & Model-Level Safetensors I/O + Zero-Copy Engine Integration**:
-  - Single-tensor `.ftq` blobs with explicit `(lut_id, lut_version)` provenance: `ftq_blob_read` verifies full-blob IEEE CRC32 on host, while `ftq_blob_parse_header` parses the 64-byte header only for zero-copy GPU loading.
-  - HuggingFace **Safetensors v1** writer (`SafetensorsWriter`, strictly contiguous offsets verified with official `safetensors`) and unified zero-copy mmap reader (`ftq.open_reader`) bound via C11 `ftq_tensor_from_sections`.
-  - Zero-copy GPU external memory borrowing (`ftq_cuda_tensor_from_device_ptrs`, `ftq_cuda_tensor_from_device_blob`, `ftq_metal_tensor_from_blob_buffer`) and async device-side prefill materialization (`ftq_cuda_dequant_i8_device`, `ftq_cuda_decode_f16_device`, `ftq_metal_encode_dequant_i8`, `ftq_metal_encode_decode_f16`) designed for integrating FTQ into inference runtimes (vLLM, SGLang, TensorRT-LLM, MLX, Candle, llama.cpp).
+- **57 Bitrates in One Format (`1.000 – 8.000 bpw`)**: Pick any `0.125 bpw` increment — or mix bitwidths per tile row (`FTQ_FLAG_VAR_RATE`) inside a single tensor — to hit exact VRAM budgets without format proliferation.
+- **Lower Weight Error at the Same Size**: Tail-biting trellis coding achieves **53.8% lower geometric-mean weight MSE (`2.17×` lower MSE)** than 17 GGUF formats on Qwen4-35B-A3B (`GPU-EXACT`, unrotated).
+- **Native Irregular Tensor Shapes**: `16×16` tiles support any multiple of `16` (and `128` with FWHT-128), avoiding the `QK_K=256` format fallbacks that bloat GGUF on shapes such as `K=1152`.
+- **Direct Compressed Inference & Open Container**: Native **NEON / AVX2 / AVX-512**, **Apple Metal**, and **NVIDIA CUDA** (plus `W8A8` Tensor Core prefill), packaged as CRC-checked `.ftq` blobs or mmap-friendly **HuggingFace Safetensors v1**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bitrates-coverage-dark.svg">
+  <img alt="FTQ 57 bitrates across 1.000-8.000 bpw vs discrete GGUF types" src="docs/assets/bitrates-coverage-light.svg" width="100%">
+</picture>
+
+---
+
+## Quality & Compression
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
+  <img alt="Normalized weight MSE vs effective BPW on Qwen4-35B-A3B and Inkling-2-Mini" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
+</picture>
+
+- **Qwen4-35B-A3B (17 GGUF types)**: FTQ achieves lower weight MSE on every matched format (**`-53.8%` geomean weight MSE / `2.17×` reduction**; `-65.0%` vs `Q2_K`, `-51.4%` vs `Q3_K`, `-52.6%` vs `Q4_K`, `-53.5%` vs `Q5_K`, `-48.4%` vs `Q6_K`) and **`-38.4%` lower `M=1` core-layer L2 output error**.
+- **Inkling-2-Mini (`K=1152`, 17 GGUF types)**: **`-33.8%` geomean weight MSE (`1.51×` reduction)** and **`-37.8%` lower layer L2 error**, even where GGUF fallback increases effective GGUF bpw at sub-3 bpw.
+- **Metric Definition**: Charts plot **parameter-weighted Normalized Weight MSE** ($\text{NMSE} = \|W - \hat{W}\|_2^2 / \|W\|_2^2$, lower is better), derived identically from raw table `SQNR` ($\text{NMSE} = 10^{-\text{SQNR}/10}$). Measured with [`bench_vs_gguf`](benchmarks/README.md) on **synthetic Gaussian weights** (`GPU-EXACT`, Hadamard OFF); this evaluates weight reconstruction rather than downstream task perplexity.
+
+---
+
+## Inference Performance
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-dark.svg">
+  <img alt="Decode and Prefill speedup vs GGUF on RTX PRO 6000 CUDA and Apple M5 Ultra Metal" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
+</picture>
+
+- **Competitive Low-Bit Prefill (`M=512`)**: On **RTX PRO 6000 Blackwell (`CUDA`, `W8A8=ON`)**, FTQ hits **`1.03×` 17-type geomean prefill speedup** (`1.04×–1.17×` across `IQ2_XXS`–`Q2_K`, `0.73×–0.90×` at `4.25–6.5 bpw`). On **Apple M5 Ultra (`Metal`)**, FTQ averages **`0.95×`** prefill (`1.43×` vs `IQ3_XXS`, `1.11×` vs `IQ2_XXS`).
+- **Decode Tradeoff (`M=1`)**: Stateful trellis decoding currently runs at **`0.82×` geomean on Apple M5 Ultra Metal** (up to `1.18×` vs `IQ3_S`) and **`0.66×` geomean on RTX PRO 6000 CUDA** relative to `ggml`'s per-format MMVQ kernels, trading modest decode ALU overhead for substantially higher rate-distortion accuracy and 0.125-bpw flexibility.
+- *Methodology*: Cold-VRAM latency (`256 MiB` flush, min of 5 iterations) over core-layer forward graphs scaled by model layer schedules (`FTQ @ 10b23c2`, `llama.cpp @ c733ea89f`). Full 17-type tables and commands live in [benchmarks/README.md](benchmarks/README.md).
+
+---
+
+## Native Support for Irregular Tensor Shapes
+
+When a tensor's inner dimension `K` is not a multiple of `256` — such as **Inkling-2-Mini** `experts.w2` (`K = 1152`) — `llama-quantize` silently falls back to larger legacy GGUF types, whereas FTQ quantizes `1152` natively (`1152 % 16 == 0`):
+
+| Requested GGUF | Actual GGUF (`K=1152`) | FTQ Nominal | GGUF Eff. BPW | FTQ Eff. BPW | Weight MSE Reduction |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `IQ2_XXS` | `IQ4_NL` (`experts.w2`) | `2.000 bpw` | `2.855` | `2.009` (`-29.6%`) | `-12.2%` *(even at `-0.85 bpw`)* |
+| `Q2_K` | `Q4_0` (`experts.w2`) | `2.625 bpw` | `3.234` | `2.634` (`-18.6%`) | **`-36.5%` (`1.57×`)** |
+| `Q3_K` | `Q4_0` (`experts.w2`) | `3.375 bpw` | `3.783` | `3.384` (`-10.5%`) | **`-27.1%` (`1.37×`)** |
+| `Q4_K` | `Q5_0` (`experts.w2`) | `4.500 bpw` | `4.825` | `4.509` (`-6.5%`) | **`-30.7%` (`1.44×`)** |
+| `Q5_K` | `Q5_1` (`experts.w2`) | `5.500 bpw` | `5.663` | `5.509` (`-2.7%`) | **`-55.7%` (`2.26×`)** |
+| `Q6_K` | `Q8_0` (`experts.w2`) | `6.500 bpw` | `7.192` | `6.509` (`-9.5%`) | **`-7.5%` (`1.08×`)** |
 
 ---
 
 ## Quick Start
 
-> **Toolchain Requirements**: CMake `>=3.25` for presets (`>=3.22` without presets), C++17 compiler, and **CUDA Toolkit `>=12.8`** when targeting Blackwell `sm_120` (for older CUDA toolkits, override `-DCMAKE_CUDA_ARCHITECTURES="80;86;89"`).
-
-### Build on macOS (Apple Silicon NEON + Metal)
 ```bash
+# 1. Build (presets: macos-arm64 | linux-x64 | linux-x64-cuda | windows-msvc-cuda)
 cmake --preset macos-arm64
 cmake --build --preset macos-arm64 -j 4
-./build/macos-arm64/test_ftq
-```
-
-### Build on Ubuntu Linux (x86_64 AVX2/AVX-512 + Optional CUDA)
-```bash
-# CPU (AVX2 + AVX-512 runtime dispatch)
-cmake --preset linux-x64
-cmake --build --preset linux-x64 -j 4
-./build/linux-x64/test_ftq
-
-# With NVIDIA CUDA (Ampere / Ada / Blackwell: sm_80, sm_86, sm_89, sm_120)
-cmake --preset linux-x64-cuda
-cmake --build --preset linux-x64-cuda -j 4
-./build/linux-x64-cuda/test_ftq
-```
-
-### Build on Windows (x64 MSVC AVX2/AVX-512 + Optional CUDA)
-```powershell
-# From "x64 Native Tools Command Prompt for VS" (with CUDA Toolkit on PATH for CUDA preset)
-cmake --preset windows-msvc-cuda
-cmake --build --preset windows-msvc-cuda -j 4
-.\build\windows-msvc-cuda\Release\test_ftq.exe
-```
-
-### CMake Build Options (`FTQ_VERIFY_I8_OVERFLOW`)
-- `FTQ_VERIFY_I8_OVERFLOW` (default **`OFF`**): When `OFF` (recommended for standard FTQ-encoded weights), GPU tensor and MoE-table load skips load-time payload scans and D2H syncs, unlocking zero-scan load and Metal M5 / CUDA W8A8 for all structurally INT8-grid-eligible rates with `fine_bits >= 1` (`3.000–5.375 bpw`).
-- Enable **`-DFTQ_VERIFY_I8_OVERFLOW=ON`** when loading untrusted or custom-quantized INT8-LUT tensors whose `fine_bits >= 1` header permits theoretical overflow (`max_lut_abs_i8 + max_fine > 127`) so load-time GPU checks and `dequant_i8` scan payloads to verify reconstructed INT8 codes stay in `[-127, 127]` and fall back safely if any row exceeds `[-127, 127]`.
-
-### CLI Tool (`ftq-cli`)
-```bash
 ./build/macos-arm64/ftq-cli info
-./build/macos-arm64/ftq-cli bench 128 256 4.0
+
+# 2. Install Python runtime (+ optional PyTorch >= 2.10 Triton/MPS GPU encoder)
+pip install ./bindings/python              # or: pip install "./bindings/python[torch]"
+export FTQ_LIB_PATH=$PWD/build/macos-arm64/libftq.dylib
 ```
 
-### C11 / C++17 Example
-```cpp
-#include "ftq/ftq.hpp"
-#include <vector>
-
-std::vector<float> W(128 * 256), x(256), y(128);
-ftq::ThreadPool pool(4);
-auto encoded = ftq::encode_f32(W.data(), 128, 256, FTQ_BPW_4_000,
-                               0u, FTQ_QUALITY_EXACT, &pool); // add FTQ_FLAG_ROT_BOTH_128 to opt into FWHT-128
-auto tv = encoded.view();
-ftq::check(ftq_gemv_f32(&tv, x.data(), y.data(), nullptr));
-```
-
-### Python Setup & Example (NumPy / PyTorch + Triton + Safetensors)
-First build `libftq` (above), install the Python bindings, and point `FTQ_LIB_PATH` to the built shared library if running outside the repository tree:
-```bash
-pip install ./bindings/python              # NumPy runtime + Safetensors I/O
-pip install "./bindings/python[torch]"     # Optional PyTorch >= 2.10 GPU encoder & FTQLinear
-export FTQ_LIB_PATH=$PWD/build/macos-arm64/libftq.dylib  # or libftq.so / ftq.dll
-```
 ```python
-import numpy as np
-import ftq
+import numpy as np, ftq
 
 W = np.random.randn(128, 256).astype(np.float32)
-x = np.random.randn(256).astype(np.float32)
-pool = ftq.ThreadPool(4)
-t = ftq.encode(W, bpw=4.0, pool=pool)  # set hadamard=True to enable FWHT-128 rotation
-y = t.gemv(x)
+t = ftq.encode(W, bpw=4.0, pool=ftq.ThreadPool(4))  # hadamard=True enables FWHT-128
+y = t.gemv(np.random.randn(256).astype(np.float32))
 
-# Multi-writer (.ftq or HuggingFace Safetensors v1) + unified zero-copy reader:
-writer = ftq.SafetensorsWriter()
-writer.add_tensor("model.layers.0.self_attn.q_proj", t)
-writer.write("model.safetensors")
+# Container I/O via HuggingFace Safetensors v1 (zero-copy mmap reader)
+w = ftq.SafetensorsWriter(); w.add_tensor("proj.weight", t); w.write("model.safetensors")
 with ftq.open_reader("model.safetensors") as r:
-    t2 = r.get_tensor("model.layers.0.self_attn.q_proj")
-
-# Optional PyTorch >= 2.10 + Triton CUDA / MPS GPU encoder & reference FTQLinear:
-# import torch
-# from ftq.nn import FTQLinear
-# t_gpu = ftq.encode_torch(torch.randn(256, 2304, dtype=torch.bfloat16, device="cuda"), bpw=4.0)
-# layer = FTQLinear.from_ftq_tensor(t_gpu, device="cuda")
+    t2 = r.get_tensor("proj.weight")
 ```
 
-### Rust Setup & Example
-After building `libftq`, run from the repository root (set `FTQ_LIB_DIR` when linking outside the source tree):
-```bash
-FTQ_LIB_DIR=$PWD/build/macos-arm64 cargo test --manifest-path bindings/rust/Cargo.toml --workspace
-```
-```rust
-use ftq::{EncodeOptions, OwnedTensor, TensorView};
+<details>
+<summary>Linux / Windows build presets, C++17 & Rust examples</summary>
 
-let mut opts = EncodeOptions::default();
-opts.rate_q3 = 32; // 4.000 bpw
-let tensor = OwnedTensor::encode_f32(&w, 128, 256, &opts, None)?;
-let blob = tensor.to_blob()?; // Vec<u64>, 8-byte aligned
-let view = TensorView::from_blob_u64(&blob)?;
-let y = view.gemv_f32(&x)?;
-```
+- **Linux CPU / CUDA**: `cmake --preset linux-x64-cuda && cmake --build --preset linux-x64-cuda -j 4 && ctest --preset linux-x64-cuda`
+- **Windows MSVC + CUDA**: `cmake --preset windows-msvc-cuda && cmake --build --preset windows-msvc-cuda -j 4`
+- **C11 / C++17 & Rust**: see [docs/API.md](docs/API.md) and [`bindings/rust`](bindings/rust/Cargo.toml).
+- **Security note**: when loading untrusted custom-quantized `3.0–5.375 bpw` blobs, configure with `-DFTQ_VERIFY_I8_OVERFLOW=ON` (see [docs/FORMAT.md](docs/FORMAT.md)).
+
+</details>
+
+---
+
+## Platform & Integration Matrix
+
+| Backend / Binding | Key Capabilities | Status |
+| :--- | :--- | :--- |
+| **CPU** (ARM64 NEON, x86 AVX2 / AVX-512) | Encode (`FAST`/`BALANCED`/`EXACT`), F32/F16 GEMV/GEMM, runtime ISA dispatch | Production |
+| **Apple Metal** (`macOS arm64` / M-series) | Decode GEMV, Prefill GEMM (`F16` + M5 `W8A8`), MoE grouped GEMM, zero-copy buffer | Production |
+| **NVIDIA CUDA** (Ampere / Ada / Blackwell `sm_120`) | Decode GEMV, Prefill (`F16` + `W8A8` Tensor Core), MoE + fused epilogues (`bias`, GLU) | Production |
+| **Python / PyTorch & Rust** | NumPy + Safetensors I/O, PyTorch Triton/MPS GPU encoder + `FTQLinear`, Rust crate | Production |
+| **Inference Engine Integrations** | Full GGUF type (`202`) + fused graphs in `llama.cpp` ([`ftq` branch](https://github.com/lifeiteng/llama.cpp/tree/ftq)); zero-copy C/CUDA/Metal device APIs ready for vLLM, SGLang, TensorRT-LLM, MLX, Candle | `llama.cpp` verified; C APIs for external engines |
 
 ---
 
 ## Documentation
-- [docs/FORMAT.md](docs/FORMAT.md) — Bit-exact `.ftq` wire format, tail-biting ring, emitter formula, plane-major fine sub-planes, FWHT-128 contract, and Safetensors v1 schema.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Language choice analysis (C11/C++17/Rust/Python) and hardware co-design.
-- [docs/API.md](docs/API.md) — Complete C11, C++17, Metal, CUDA, Python, and Rust API reference.
-- [CONTRIBUTING.md](CONTRIBUTING.md) & [SECURITY.md](SECURITY.md) — Contribution workflow (including [CLA.md](CLA.md)) and security reporting policy.
-- [CHANGELOG.md](CHANGELOG.md) — Release history.
+
+- [benchmarks/README.md](benchmarks/README.md) — Benchmark methodology, metric formulas, raw results ([`benchmarks/results/`](benchmarks/results/)), and reproduction scripts.
+- [docs/FORMAT.md](docs/FORMAT.md) — Bit-exact `.ftq` wire layout, tail-biting ring, plane-major fine bits, FWHT-128, and Safetensors v1 schema.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware co-design and multi-language architecture overview.
+- [docs/API.md](docs/API.md) — C11, C++17, Metal, CUDA, Python, and Rust API reference.
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [CLA.md](CLA.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md).
 
 ## License
-Dual-licensed under **GNU AGPL-3.0-only** (with `NOTICE`) or a **Commercial License**. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [LICENSING.md](LICENSING.md).
+
+Dual-licensed under **GNU AGPL-3.0-only** (with [NOTICE](NOTICE)) or a **Commercial License**. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).

@@ -1,9 +1,30 @@
 # FTQ vs GGUF Benchmarks
 
 Concise benchmark suite comparing FTQ against bpw-equivalent GGUF quantization formats across full core-layer forward-pass graphs for **Qwen4-35B-A3B (`qwen4`)** and **Inkling-2-Mini (`inkling2-mini`)** on `ggml-cuda` and Apple `ggml-metal`:
-- **Weight SQNR (`G-SQNR` / `F-SQNR` / `dSQNR`)**: parameter-weighted reconstruction SQNR across all physical projections of the model.
-- **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative L2 error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU.
-- **Full-Model Cold-VRAM Speed (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: full-model latency in milliseconds (`ms`), scaled by the exact active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
+
+## Metric Definitions
+
+- **Normalized Weight MSE ($\text{NMSE}$) & Weight MSE Reduction**:
+  - Defined per tensor or parameter-weighted across all physical projections as:
+    $$\text{NMSE} = \frac{\sum_i (w_i - \hat{w}_i)^2}{\sum_i w_i^2 + \epsilon} = 10^{-\text{SQNR} / 10}$$
+  - **Weight MSE Reduction** vs. a baseline GGUF format is $1 - \text{NMSE}_{\text{FTQ}} / \text{NMSE}_{\text{GGUF}}$ (equivalently **MSE reduction factor** $\text{NMSE}_{\text{GGUF}} / \text{NMSE}_{\text{FTQ}} = 10^{\text{dSQNR} / 10}$). A `+3.01 dB` gain corresponds to `2.0×` lower MSE (`-50%`).
+- **Weight SQNR (`G-SQNR` / `F-SQNR` / `dSQNR`)**: $\text{SQNR} = 10 \log_{10}(\sum w^2 / \sum (w - \hat{w})^2)$ in dB, with $\text{dSQNR} = \text{SQNR}_{\text{FTQ}} - \text{SQNR}_{\text{GGUF}}$ (kept in raw stdout for table continuity).
+- **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative $L_2$ error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU ($\|\hat{y} - y\|_2 / \|y\|_2 \times 100\%$).
+- **Full-Model Cold-VRAM Speed (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: full-model latency in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
+
+## Recorded Baseline Snapshot (README Charts)
+
+Raw captures live in [`benchmarks/results/`](results/) (`FTQ @ 10b23c2`, `llama.cpp @ c733ea89f`, `GPU-EXACT`, Gaussian weights, Hadamard OFF, `--prefill 512 --cold-mb 256 --iters 5 --threads 4`):
+- [`results/cuda_pro6000_qwen4.txt`](results/cuda_pro6000_qwen4.txt) & [`results/cuda_pro6000_inkling2.txt`](results/cuda_pro6000_inkling2.txt) — NVIDIA RTX PRO 6000 Blackwell (`sm_120`, CUDA 12.9, `GGML_CUDA_FTQ_W8A8=1`):
+  - `qwen4`: **`-53.8%` geomean weight MSE (`2.17×` lower MSE, `+3.36 dB` mean dSQNR)**, `-38.4%` geomean layer L2 error, `0.66x` Decode / `1.03x` Prefill geomean speedup.
+  - `inkling2-mini` (`K=1152`): **`-33.8%` geomean weight MSE (`1.51×` lower MSE, `+1.79 dB` mean dSQNR)**, `-37.8%` geomean layer L2 error, `0.59x` Decode / `0.98x` Prefill geomean speedup.
+- [`results/metal_m5ultra_qwen4.txt`](results/metal_m5ultra_qwen4.txt) & [`results/metal_m5ultra_inkling2.txt`](results/metal_m5ultra_inkling2.txt) — Apple M5 Ultra (Metal 4):
+  - `qwen4`: `-53.8%` geomean weight MSE, `0.82x` Decode / `0.95x` Prefill geomean speedup.
+  - `inkling2-mini`: `-33.8%` geomean weight MSE, `0.86x` Decode / `1.00x` Prefill geomean speedup.
+- Charts are regenerated directly from `benchmarks/results/` via:
+  ```bash
+  python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets
+  ```
 
 ## Build
 
