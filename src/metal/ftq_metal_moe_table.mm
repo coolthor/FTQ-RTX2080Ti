@@ -9,7 +9,9 @@ using namespace ftq_metal_internal;
 
 namespace {
 ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t lutEntries, bool use_clut,
-                          Pipeline *out_gemv, Pipeline *out_gemv_norot, Pipeline *out_mma, Pipeline *out_tensor,
+                          Pipeline *out_gemv, Pipeline *out_gemv_norot,
+                          Pipeline *out_gemv_norot_r4_s4, Pipeline *out_gemv_norot_r4_s8,
+                          Pipeline *out_mma, Pipeline *out_tensor,
                           Pipeline *out_w8a8_tensor) {
     std::lock_guard<std::mutex> guard(c->lock);
     uint32_t shift = lutEntries == 1024u ? 21u : 22u, mask = lutEntries - 1u;
@@ -29,6 +31,16 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
             pipeline(c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_clut" : @"moe_gemv_f32_uniform", v);
         Pipeline moe_gemv_uniform_norot = pipeline(
             c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_norot_clut" : @"moe_gemv_f32_uniform_norot", v);
+        Pipeline moe_gemv_norot_r4_s4 = use_clut
+                                            ? nil
+                                            : pipeline(c, c->libraryFast, @"moe_gemv_f32_uniform_norot_r4_s4", v);
+        Pipeline moe_gemv_norot_r4_s8 = use_clut
+                                            ? nil
+                                            : pipeline(c, c->libraryFast, @"moe_gemv_f32_uniform_norot_r4_s8", v);
+        if (moe_gemv_norot_r4_s4 && moe_gemv_norot_r4_s4.maxTotalThreadsPerThreadgroup < 128)
+            moe_gemv_norot_r4_s4 = nil;
+        if (moe_gemv_norot_r4_s8 && moe_gemv_norot_r4_s8.maxTotalThreadsPerThreadgroup < 256)
+            moe_gemv_norot_r4_s8 = nil;
         Pipeline moe_mma_uniform  = pipeline(c, c->libraryFast, @"moe_grouped_f16_mma_uniform", v);
         Pipeline moe_tensor_uniform = (c->hasTensor && c->libraryTensor)
                                           ? pipeline(c, c->libraryTensor, @"moe_grouped_f16_tensor_uniform", v)
@@ -46,7 +58,9 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
             moe_mma_uniform.threadExecutionWidth != 32 || moe_mma_uniform.maxTotalThreadsPerThreadgroup < 128)
             return FTQ_ERROR_UNSUPPORTED;
         pipelines = @[ moe_gemv_uniform, moe_mma_uniform, (moe_tensor_uniform ? (id)moe_tensor_uniform : (id)[NSNull null]),
-                       moe_gemv_uniform_norot, (moe_w8a8_tensor_uniform ? (id)moe_w8a8_tensor_uniform : (id)[NSNull null]) ];
+                       moe_gemv_uniform_norot, (moe_w8a8_tensor_uniform ? (id)moe_w8a8_tensor_uniform : (id)[NSNull null]),
+                       (moe_gemv_norot_r4_s4 ? (id)moe_gemv_norot_r4_s4 : (id)[NSNull null]),
+                       (moe_gemv_norot_r4_s8 ? (id)moe_gemv_norot_r4_s8 : (id)[NSNull null]) ];
         c->moeCache[key] = pipelines;
     }
     *out_gemv = pipelines[0];
@@ -54,6 +68,8 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
     *out_tensor = (pipelines[2] != [NSNull null]) ? pipelines[2] : nil;
     *out_gemv_norot = pipelines[3];
     *out_w8a8_tensor = (pipelines[4] != [NSNull null]) ? pipelines[4] : nil;
+    *out_gemv_norot_r4_s4 = (pipelines[5] != [NSNull null]) ? pipelines[5] : nil;
+    *out_gemv_norot_r4_s8 = (pipelines[6] != [NSNull null]) ? pipelines[6] : nil;
     return FTQ_OK;
 }
 } // namespace
@@ -344,12 +360,16 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         if (uniform_rate) {
             const bool use_clut = (u_nc < 32u || u_fb <= 1u) &&
                                   (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
-            Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
-            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot, &mma_u,
+            Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
+                     mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
+            ftq_status sp_st = specialize_moe(c, u_nc, u_fb, u_lut_entries, use_clut, &gemv_u, &gemv_u_norot,
+                                              &gemv_u_norot_r4_s4, &gemv_u_norot_r4_s8, &mma_u,
                                               &tensor_u, &w8a8_tensor_u);
             if (sp_st != FTQ_OK) return sp_st;
             tbl->moe_gemv_uniform = gemv_u;
             tbl->moe_gemv_uniform_norot = gemv_u_norot;
+            tbl->moe_gemv_uniform_norot_r4_s4 = gemv_u_norot_r4_s4;
+            tbl->moe_gemv_uniform_norot_r4_s8 = gemv_u_norot_r4_s8;
             tbl->moe_grouped_mma_uniform = mma_u;
             tbl->moe_grouped_tensor_uniform = tensor_u;
             tbl->moe_grouped_w8a8_tensor_uniform = w8a8_tensor_u;

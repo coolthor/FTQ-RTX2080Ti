@@ -494,11 +494,25 @@ static ftq_status encode_moe_gemm_f32_impl(
                 ma_gemv.x_tok_s = uint64_t(n_x_slots) * ma_gemv.x_slot_s;
                 ma_gemv.x_is_rot_buf = 0u;
             }
-            const uint32_t gemv_x = (tbl->pr_max + 15u) / 16u;
+            uint32_t gemv_x = (tbl->pr_max + 15u) / 16u;
             Pipeline gemv_pipe = fuse_moe_rot_in
                                      ? (tbl->uniform_rate ? tbl->moe_gemv_uniform : c->moeGemmF32Pairs)
                                      : (tbl->uniform_rate ? tbl->moe_gemv_uniform_norot : c->moeGemmF32PairsNorot);
-            const unsigned gemv_threads = moe_gemv_split_threads(gemv_pipe, tbl->pc_max / 16u, gemv_x * n_pairs);
+            unsigned gemv_threads = moe_gemv_split_threads(gemv_pipe, tbl->pc_max / 16u, gemv_x * n_pairs);
+            if (!fuse_moe_rot_in && tbl->uniform_rate && gemv_x >= 16u && n_pairs >= 4u) {
+                const uint32_t r4_x = (gemv_x + 3u) / 4u;
+                const uint32_t r4_groups = r4_x * n_pairs;
+                const uint32_t k_tiles = tbl->pc_max / 16u;
+                if (tbl->moe_gemv_uniform_norot_r4_s8 && r4_groups * 4u <= 1024u && k_tiles >= 8u) {
+                    gemv_pipe = tbl->moe_gemv_uniform_norot_r4_s8;
+                    gemv_x = r4_x;
+                    gemv_threads = 256u;
+                } else if (tbl->moe_gemv_uniform_norot_r4_s4 && r4_groups * 4u >= 512u) {
+                    gemv_pipe = tbl->moe_gemv_uniform_norot_r4_s4;
+                    gemv_x = r4_x;
+                    gemv_threads = 128u;
+                }
+            }
             [e setComputePipelineState:gemv_pipe];
             [e setBuffer:tbl->blob_buf offset:0 atIndex:0];
             [e setBuffer:tbl->row_rates_pool offset:0 atIndex:1];

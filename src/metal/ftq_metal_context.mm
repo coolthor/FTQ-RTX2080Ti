@@ -60,13 +60,27 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
 }
 
 Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent) {
-    if (c && c->scratch_pool && cmd) {
-        std::lock_guard<std::mutex> g(c->scratch_pool->mu);
-        FTQCmdScratchBatch *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
-        if (batch && batch->borrowedEnc != nil) {
-            *out_owned = false;
-            *out_concurrent = batch->borrowedConcurrent;
-            return batch->borrowedEnc;
+    if (c && cmd) {
+        if (c->borrowed_count.load(std::memory_order_acquire) != 0u) {
+            const void *cmd_key = (__bridge const void *)cmd;
+            std::lock_guard<std::mutex> bg(c->borrowed_mu);
+            for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
+                const auto &sl = c->borrowed_slots[i];
+                if (sl.cmd == cmd_key && sl.enc != nil) {
+                    *out_owned = false;
+                    *out_concurrent = sl.concurrent;
+                    return sl.enc;
+                }
+            }
+        }
+        if (c->borrowed_overflow.load(std::memory_order_acquire) != 0u && c->scratch_pool) {
+            std::lock_guard<std::mutex> g(c->scratch_pool->mu);
+            FTQCmdScratchBatch *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
+            if (batch && batch->borrowedEnc != nil) {
+                *out_owned = false;
+                *out_concurrent = batch->borrowedConcurrent;
+                return batch->borrowedEnc;
+            }
         }
     }
     *out_owned = true;
@@ -731,14 +745,63 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
 ftq_status ftq_metal_set_encoder(ftq_metal_ctx *c, void *mtl_cmd_buf, void *mtl_compute_encoder, uint32_t is_concurrent) {
     if (!c || !mtl_cmd_buf)
         return FTQ_ERROR_INVALID_ARG;
+    const void *cmd_key = mtl_cmd_buf;
+    if (!mtl_compute_encoder) {
+        if (c->borrowed_count.load(std::memory_order_acquire) != 0u) {
+            std::lock_guard<std::mutex> bg(c->borrowed_mu);
+            for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
+                if (c->borrowed_slots[i].cmd == cmd_key) {
+                    c->borrowed_slots[i].cmd = nullptr;
+                    c->borrowed_slots[i].enc = nil;
+                    c->borrowed_slots[i].concurrent = false;
+                    c->borrowed_count.fetch_sub(1u, std::memory_order_release);
+                    return FTQ_OK;
+                }
+            }
+        }
+        if (c->borrowed_overflow.load(std::memory_order_acquire) != 0u && c->scratch_pool) {
+            @autoreleasepool {
+                Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+                if (cmd.device != c->device) return FTQ_ERROR_INVALID_ARG;
+                std::lock_guard<std::mutex> g(c->scratch_pool->mu);
+                FTQCmdScratchBatch *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
+                if (batch && batch->borrowedEnc != nil) {
+                    batch->borrowedEnc = nil;
+                    batch->borrowedConcurrent = false;
+                    c->borrowed_overflow.fetch_sub(1u, std::memory_order_release);
+                }
+            }
+        }
+        return FTQ_OK;
+    }
+    Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+    if (cmd.device != c->device)
+        return FTQ_ERROR_INVALID_ARG;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder;
+    if (enc.device != c->device)
+        return FTQ_ERROR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> bg(c->borrowed_mu);
+        size_t free_idx = ftq_metal_ctx::kBorrowedSlots;
+        for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
+            if (c->borrowed_slots[i].cmd == cmd_key) {
+                c->borrowed_slots[i].enc = enc;
+                c->borrowed_slots[i].concurrent = (is_concurrent != 0u);
+                return FTQ_OK;
+            }
+            if (free_idx == ftq_metal_ctx::kBorrowedSlots && c->borrowed_slots[i].cmd == nullptr) {
+                free_idx = i;
+            }
+        }
+        if (free_idx < ftq_metal_ctx::kBorrowedSlots) {
+            c->borrowed_slots[free_idx].cmd = cmd_key;
+            c->borrowed_slots[free_idx].enc = enc;
+            c->borrowed_slots[free_idx].concurrent = (is_concurrent != 0u);
+            c->borrowed_count.fetch_add(1u, std::memory_order_release);
+            return FTQ_OK;
+        }
+    }
     @autoreleasepool {
-        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
-        if (cmd.device != c->device)
-            return FTQ_ERROR_INVALID_ARG;
-        id<MTLComputeCommandEncoder> enc =
-            mtl_compute_encoder ? (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder : nil;
-        if (enc && enc.device != c->device)
-            return FTQ_ERROR_INVALID_ARG;
         if (!c->scratch_pool)
             return FTQ_ERROR_BACKEND;
         std::shared_ptr<ScratchPool> pool = c->scratch_pool;
@@ -747,17 +810,13 @@ ftq_status ftq_metal_set_encoder(ftq_metal_ctx *c, void *mtl_cmd_buf, void *mtl_
         {
             std::lock_guard<std::mutex> g(pool->mu);
             batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
-            if (!enc) {
-                if (batch) {
-                    batch->borrowedEnc = nil;
-                    batch->borrowedConcurrent = false;
-                }
-                return FTQ_OK;
-            }
             if (!batch) {
                 batch = [FTQCmdScratchBatch new];
                 objc_setAssociatedObject(cmd, &kCmdScratchBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 need_handler = true;
+            }
+            if (batch->borrowedEnc == nil) {
+                c->borrowed_overflow.fetch_add(1u, std::memory_order_release);
             }
             batch->borrowedEnc = enc;
             batch->borrowedConcurrent = (is_concurrent != 0u);

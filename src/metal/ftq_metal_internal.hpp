@@ -231,6 +231,12 @@ struct I8RowParamsCache {
 } // namespace ftq_metal_internal
 
 /* Opaque public handles (declared in ftq/ftq_metal.h). */
+struct ftq_metal_borrowed_slot {
+    const void *cmd = nullptr;
+    id<MTLComputeCommandEncoder> enc = nil;
+    bool concurrent = false;
+};
+
 struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -258,6 +264,11 @@ struct ftq_metal_ctx {
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
     mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
     mutable id epilogue_state_owner;
+    static constexpr size_t kBorrowedSlots = 4u;
+    mutable std::mutex borrowed_mu;
+    mutable ftq_metal_borrowed_slot borrowed_slots[kBorrowedSlots];
+    mutable std::atomic<uint32_t> borrowed_count{0u};
+    mutable std::atomic<uint32_t> borrowed_overflow{0u};
 };
 
 struct ftq_metal_tensor {
@@ -296,7 +307,8 @@ struct ftq_metal_moe_table {
     uint16_t builtin_lut_id, builtin_lut_version;
     size_t shared_signs_in_off, shared_signs_out_off;
     ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
-    ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot, moe_grouped_mma_uniform,
+    ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot,
+                                 moe_gemv_uniform_norot_r4_s4, moe_gemv_uniform_norot_r4_s8, moe_grouped_mma_uniform,
                                  moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
 };
 

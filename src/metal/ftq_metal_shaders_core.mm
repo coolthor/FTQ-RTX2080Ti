@@ -1054,20 +1054,18 @@ inline void eval_tile_row_xvec_acc(device const uint *tile, LutPtr lut2,
                                      rp, lshift, lmask, nullptr, nullptr, x_src, c0, x_limit, a);
 }
 
-// Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K, 2-stage raw-word pipelining.
-template <bool HasF2Tg, typename LutPtr>
-inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
-                              threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
-                              device const float *stored_row_scales, device const float4 *x, device float *y,
-                              constant uint2 &cfg, threadgroup float (*partial)[16],
-                              uint group, uint sg, uint lane, uint nsg) {
+// Evaluate one tile-row `tr` from pre-populated threadgroup/constant LUT into raw accumulator + store.
+template <bool HasF2Tg, bool SingleSgPerRow, typename LutPtr>
+inline void gemv_f32_opt_eval_row(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
+                                  threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
+                                  device const float *stored_row_scales, device const float4 *x, device float *y,
+                                  constant uint2 &cfg, threadgroup float *part_row,
+                                  uint tr, uint ks_id, uint ks, uint sg, uint lane) {
     uint r = lane & 15u;
     uint half_base = lane & 16u;
     uint prev_lane = half_base | ((r - 1u) & 15u);
-    uint total_nr = (cfg.y + 15u) / 16u;
-    if (group >= total_nr) return;
 
-    TileRowRate row = tile_row_rates[group];
+    TileRowRate row = tile_row_rates[tr];
     uint nc = variable_rate ? row.nc : static_nc;
     uint fb = variable_rate ? row.fine_bits : static_fine_bits;
     uint stride_words = nc / 2u + 8u * fb;
@@ -1075,8 +1073,8 @@ inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRa
     if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
 
     GemvRowAcc ra = gemv_row_acc_zero();
-    uint k_step = 2u * nsg;
-    uint k = 2u * sg + (lane >> 4);
+    uint k_step = 2u * ks;
+    uint k = 2u * ks_id + (lane >> 4);
     if (k < cfg.x) {
         device const uint *row_payload = payload + row.word_offset;
         device const uint *tile_cur = row_payload + ulong(k) * stride_words;
@@ -1098,16 +1096,58 @@ inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRa
     }
     float acc = gemv_row_acc_finish(ra, fb, !variable_rate, row.fine_delta);
     acc += simd_shuffle_xor(acc, 16u);
-    if (lane < 16u) partial[sg][r] = acc;
+    if (SingleSgPerRow) {
+        if (lane < 16u) {
+            uint outRow = 16u * tr + r;
+            if (outRow < cfg.y) y[outRow] = acc * stored_row_scales[outRow];
+        }
+        return;
+    }
+    (void)sg;
+    if (lane < 16u) part_row[ks_id * 16u + r] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < 16u) {
-        uint outRow = 16u * group + r;
+    if (ks_id == 0u && lane < 16u) {
+        uint outRow = 16u * tr + r;
         if (outRow < cfg.y) {
             float sum = 0.0f;
-            for (uint i = 0u; i < nsg; ++i) sum += partial[i][r];
+            for (uint i = 0u; i < ks; ++i) sum += part_row[i * 16u + r];
             y[outRow] = sum * stored_row_scales[outRow];
         }
     }
+}
+
+// Fast overflow-safe F32 GEMV: 1 tile-row/TG, NSG = 4..16 SGs split K, 2-stage raw-word pipelining.
+template <bool HasF2Tg, typename LutPtr>
+inline void gemv_f32_opt_body(device const uint *payload, device const TileRowRate *tile_row_rates, LutPtr lut2,
+                              threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
+                              device const float *stored_row_scales, device const float4 *x, device float *y,
+                              constant uint2 &cfg, threadgroup float (*partial)[16],
+                              uint group, uint sg, uint lane, uint nsg) {
+    uint total_nr = (cfg.y + 15u) / 16u;
+    if (group >= total_nr) return;
+    gemv_f32_opt_eval_row<HasF2Tg, false>(payload, tile_row_rates, lut2, f2_tg, f3_tg, stored_row_scales,
+                                          x, y, cfg, &partial[0][0], group, sg, nsg, sg, lane);
+}
+
+inline void gemv_fill_lut_and_fine_tg(device const uint4 *lut_half2,
+                                      threadgroup uint4 *table, threadgroup half2 *fine_tg,
+                                      uint sg, uint lane, uint nsg) {
+    uint tid = 32u * sg + lane;
+    uint nthr = 32u * nsg;
+    for (uint i = tid; i <= lut_mask / 4u; i += nthr) table[i] = lut_half2[i];
+    if (!variable_rate) {
+        if (static_fine_bits == 3u) {
+            for (uint i = tid; i < 64u; i += nthr) {
+                uint u0 = (i & 3u) | ((i >> 2u) & 4u);
+                uint u1 = ((i >> 2u) & 3u) | ((i >> 3u) & 4u);
+                fine_tg[i] = half2(u0, u1) - 3.5h;
+            }
+        }
+        if ((static_fine_bits == 2u || static_fine_bits == 6u) && tid < 16u) {
+            fine_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 kernel void gemv_f32_opt(device const uint *payload [[buffer(0)]], device const TileRowRate *tile_row_rates [[buffer(1)]],
@@ -1117,26 +1157,10 @@ kernel void gemv_f32_opt(device const uint *payload [[buffer(0)]], device const 
                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
     threadgroup uint4 table[256];
-    threadgroup half2 f2_tg[16];
-    threadgroup half2 f3_tg[64];
+    threadgroup half2 fine_tg[64];
     threadgroup float partial[16][16];
-    uint tid = 32u * sg + lane;
-    uint nthr = 32u * nsg;
-    for (uint i = tid; i <= lut_mask / 4u; i += nthr) table[i] = lut_half2[i];
-    if (!variable_rate) {
-        if (static_fine_bits == 3u) {
-            for (uint i = tid; i < 64u; i += nthr) {
-                uint u0 = (i & 3u) | ((i >> 2u) & 4u);
-                uint u1 = ((i >> 2u) & 3u) | ((i >> 3u) & 4u);
-                f3_tg[i] = half2(u0, u1) - 3.5h;
-            }
-        }
-        if ((static_fine_bits == 2u || static_fine_bits == 6u) && tid < 16u) {
-            f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    gemv_f32_opt_body<true>(payload, tile_row_rates, (threadgroup const uint *)table, f2_tg, f3_tg,
+    gemv_fill_lut_and_fine_tg(lut_half2, table, fine_tg, sg, lane, nsg);
+    gemv_f32_opt_body<true>(payload, tile_row_rates, (threadgroup const uint *)table, fine_tg, fine_tg,
                             stored_row_scales, x, y, cfg, partial, group, sg, lane, nsg);
 }
 
@@ -1211,26 +1235,10 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
     if (group >= total_nr) return;
 
     threadgroup uint4 table[256];
-    threadgroup half2 f2_tg[16];
-    threadgroup half2 f3_tg[64];
+    threadgroup half2 fine_tg[64];
     threadgroup float partial[16][16];
     threadgroup float *x_sm = (threadgroup float *)x_sm4;
-    uint tid = 32u * sg + lane;
-    uint nthr = 32u * nsg;
-    for (uint i = tid; i <= lut_mask / 4u; i += nthr) table[i] = lut_half2[i];
-    if (!variable_rate) {
-        if (static_fine_bits == 3u) {
-            for (uint i = tid; i < 64u; i += nthr) {
-                uint u0 = (i & 3u) | ((i >> 2u) & 4u);
-                uint u1 = ((i >> 2u) & 3u) | ((i >> 3u) & 4u);
-                f3_tg[i] = half2(u0, u1) - 3.5h;
-            }
-        }
-        if ((static_fine_bits == 2u || static_fine_bits == 6u) && tid < 16u) {
-            f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    gemv_fill_lut_and_fine_tg(lut_half2, table, fine_tg, sg, lane, nsg);
     threadgroup const uint *lut2 = (threadgroup const uint *)table;
 
     uint r = lane & 15u;
@@ -1279,7 +1287,7 @@ kernel void gemv_f32_opt_rot_in(device const uint *payload [[buffer(0)]], device
                 threadgroup const float4 *xp = (threadgroup const float4 *)(x_sm + (k - k_base) * 16u);
                 float4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
                 eval_tile_raw_acc_f32<true>(tile_cur, cur, lut2, r, half_base, prev_lane, nc, fb, !variable_rate,
-                                            row.fine_delta, rp, lut_shift, lut_mask, f2_tg, f3_tg, xv, ra);
+                                            row.fine_delta, rp, lut_shift, lut_mask, fine_tg, fine_tg, xv, ra);
                 tile_cur = tile_nxt;
                 cur = nxt;
                 k = kn;
