@@ -426,9 +426,10 @@ __global__ void __launch_bounds__(256) gemm_w8a8_mma(
                         }
                         write_epilogue_value(y + ptrdiff_t(m_glob) * ld_y + row, v_d);
                     } else {
-                        float sx = x_scales[size_t(m_glob) * x_scale_stride_elems];
-                        if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_glob) * x_scale_post_stride_elems]);
-                        float v_f = scale_w8a8_acc(float(sum), w.scales[row], sx);
+                        const float sx = x_scales[size_t(m_glob) * x_scale_stride_elems];
+                        const float v_f = x_scale_post
+                            ? scale_w8a8_acc(float(sum), w.scales[row], sx, x_scale_post[size_t(m_glob) * x_scale_post_stride_elems])
+                            : scale_w8a8_acc(float(sum), w.scales[row], sx);
                         write_value(y + ptrdiff_t(m_glob) * ld_y + row, v_f);
                     }
                 }
@@ -451,16 +452,20 @@ static __device__ __forceinline__ void write_w8a8_mma_chunks(
         const uint64_t m_even = m_base + uint64_t(ch) * 8u + 2u * t;
         const uint64_t m_odd  = m_even + 1u;
         if (m_even < uint64_t(batch)) {
-            float sx = x_scales[size_t(m_even) * x_scale_stride_elems];
-            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_even) * x_scale_post_stride_elems]);
-            if (row0 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row0, scale_w8a8_acc(float(c[ch][0]), ws0, sx));
-            if (row1 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row1, scale_w8a8_acc(float(c[ch][2]), ws1, sx));
+            const float sx = x_scales[size_t(m_even) * x_scale_stride_elems];
+            const float xp = x_scale_post ? x_scale_post[size_t(m_even) * x_scale_post_stride_elems] : 1.0f;
+            if (row0 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row0,
+                x_scale_post ? scale_w8a8_acc(float(c[ch][0]), ws0, sx, xp) : scale_w8a8_acc(float(c[ch][0]), ws0, sx));
+            if (row1 < ny) write_value(y + ptrdiff_t(m_even) * ld_y + row1,
+                x_scale_post ? scale_w8a8_acc(float(c[ch][2]), ws1, sx, xp) : scale_w8a8_acc(float(c[ch][2]), ws1, sx));
         }
         if (m_odd < uint64_t(batch)) {
-            float sx = x_scales[size_t(m_odd) * x_scale_stride_elems];
-            if (x_scale_post) sx = mul_ieee(sx, x_scale_post[size_t(m_odd) * x_scale_post_stride_elems]);
-            if (row0 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row0, scale_w8a8_acc(float(c[ch][1]), ws0, sx));
-            if (row1 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row1, scale_w8a8_acc(float(c[ch][3]), ws1, sx));
+            const float sx = x_scales[size_t(m_odd) * x_scale_stride_elems];
+            const float xp = x_scale_post ? x_scale_post[size_t(m_odd) * x_scale_post_stride_elems] : 1.0f;
+            if (row0 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row0,
+                x_scale_post ? scale_w8a8_acc(float(c[ch][1]), ws0, sx, xp) : scale_w8a8_acc(float(c[ch][1]), ws0, sx));
+            if (row1 < ny) write_value(y + ptrdiff_t(m_odd) * ld_y + row1,
+                x_scale_post ? scale_w8a8_acc(float(c[ch][3]), ws1, sx, xp) : scale_w8a8_acc(float(c[ch][3]), ws1, sx));
         }
     }
 }

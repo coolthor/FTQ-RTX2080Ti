@@ -620,8 +620,8 @@ int ftq_test_cuda_core(void) {
         ftq_cuda_destroy(mix_cctx);
     }
 
-    /* 7e. Off-grid tiny scale (2^-125) dequant_i8 parity (cached + row-owned, odd 17x32 shape) */
-    {
+    /* 7e. Off-grid tiny/subnormal scale (2^-125 and 2^-135) dequant_i8 parity (cached + row-owned + device) */
+    for (float rs_val : {std::ldexp(1.0f, -125), std::ldexp(1.0f, -135)}) {
         const uint32_t Rt = 17u, Ct = 32u;
         ftq_format fmt_t{};
         ftq_format_init(&fmt_t, Rt, Ct, 16u); /* nc=32, fb=0 */
@@ -639,7 +639,7 @@ int ftq_test_cuda_core(void) {
         const uint16_t h05 = f32_to_f16(0.5f);
         std::memcpy(clut.data(), &h1, 2u);
         std::memcpy(clut.data() + 2u, &h05, 2u);
-        std::vector<float> sc(bsz.scales_bytes / sizeof(float), std::ldexp(1.0f, -125));
+        std::vector<float> sc(bsz.scales_bytes / sizeof(float), rs_val);
 
         ftq_tensor tv_t{};
         tv_t.fmt = fmt_t;
@@ -665,12 +665,15 @@ int ftq_test_cuda_core(void) {
         CHECK(std::memcmp(cs.data(), gs.data(), cs.size() * sizeof(float)) == 0, "tiny dq_i8 cached scales match CPU");
         ftq_cuda_tensor_destroy(ct_cached);
 
-        /* Also exercise row-owned path via from_device_ptrs */
+        /* Also exercise row-owned & device-output paths via from_device_ptrs */
         uint8_t *d_pay = nullptr, *d_lut = nullptr;
-        float *d_sc = nullptr;
+        float *d_sc = nullptr, *d_out_sc = nullptr;
+        int8_t *d_out_q = nullptr;
         CHECK(cudaMalloc(&d_pay, pay.size()) == cudaSuccess, "tiny dq_i8 d_pay");
         CHECK(cudaMalloc(&d_lut, clut.size()) == cudaSuccess, "tiny dq_i8 d_lut");
         CHECK(cudaMalloc(&d_sc, sc.size() * sizeof(float)) == cudaSuccess, "tiny dq_i8 d_sc");
+        CHECK(cudaMalloc(&d_out_q, gq.size()) == cudaSuccess, "tiny dq_i8 d_out_q");
+        CHECK(cudaMalloc(&d_out_sc, gs.size() * sizeof(float)) == cudaSuccess, "tiny dq_i8 d_out_sc");
         CHECK(cudaMemcpy(d_pay, pay.data(), pay.size(), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d pay");
         CHECK(cudaMemcpy(d_lut, clut.data(), clut.size(), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d lut");
         CHECK(cudaMemcpy(d_sc, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "tiny dq_i8 h2d sc");
@@ -687,7 +690,23 @@ int ftq_test_cuda_core(void) {
         CHECK(gq[0] == 127 && gq[1] == 64, "tiny dq_i8 row-owned produces [127, 64]");
         CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "tiny dq_i8 row-owned matches CPU bit-for-bit");
         CHECK(std::memcmp(cs.data(), gs.data(), cs.size() * sizeof(float)) == 0, "tiny dq_i8 row-owned scales match CPU");
+
+        cudaStream_t dq_stream = nullptr;
+        CHECK(cudaStreamCreate(&dq_stream) == cudaSuccess, "tiny dq_i8 stream");
+        CHECK(cudaMemset(d_out_q, 0, gq.size()) == cudaSuccess, "tiny dq_i8 memset q");
+        CHECK(cudaMemset(d_out_sc, 0, gs.size() * sizeof(float)) == cudaSuccess, "tiny dq_i8 memset sc");
+        CHECK(ftq_cuda_dequant_i8_device(tctx, ct_ptrs, d_out_q, (ptrdiff_t)Ct, d_out_sc, FTQ_DECODE_DEFAULT, dq_stream) == FTQ_OK,
+              "tiny dq_i8 device");
+        CHECK(cudaStreamSynchronize(dq_stream) == cudaSuccess, "tiny dq_i8 stream sync");
+        CHECK(cudaMemcpy(gq.data(), d_out_q, gq.size(), cudaMemcpyDeviceToHost) == cudaSuccess, "tiny dq_i8 d2h q");
+        CHECK(cudaMemcpy(gs.data(), d_out_sc, gs.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "tiny dq_i8 d2h sc");
+        CHECK(std::memcmp(cq.data(), gq.data(), cq.size()) == 0, "tiny dq_i8 device matches CPU bit-for-bit");
+        CHECK(std::memcmp(cs.data(), gs.data(), cs.size() * sizeof(float)) == 0, "tiny dq_i8 device scales match CPU");
+        cudaStreamDestroy(dq_stream);
+
         ftq_cuda_tensor_destroy(ct_ptrs);
+        cudaFree(d_out_sc);
+        cudaFree(d_out_q);
         cudaFree(d_sc);
         cudaFree(d_lut);
         cudaFree(d_pay);

@@ -4250,6 +4250,100 @@ int ftq_test_metal_interop(void) {
             MCHECK(std::memcmp(cq.data(), gq, cq.size()) == 0, "tiny metal dq_i8 matches CPU bit-for-bit");
             MCHECK(std::memcmp(cs.data(), gs, cs.size() * sizeof(float)) == 0, "tiny metal dq_i8 scales match CPU");
 
+            /* Opus B1 regression: tiny rs = 2^-120 with m_raw = 64.0 (exp_sum = -114 >= -115 else branch, -net_shift). */
+            {
+                const uint16_t h64 = f32_to_f16(64.0f), h32 = f32_to_f16(32.0f);
+                std::vector<uint8_t> clut_b1(bsz.lut_bytes, 0u);
+                std::memcpy(clut_b1.data(), &h64, 2u);
+                std::memcpy(clut_b1.data() + 2u, &h32, 2u);
+                std::vector<float> sc_b1(bsz.scales_bytes / sizeof(float), std::ldexp(1.0f, -120));
+                ftq_tensor tv_b1 = tv_t;
+                tv_b1.scales = sc_b1.data();
+                tv_b1.lut = clut_b1.data();
+                std::vector<int8_t> cq_b1((size_t)Rt * Ct);
+                std::vector<float> cs_b1(Rt);
+                MCHECK(ftq_dequant_i8(&tv_b1, 0, 0, cq_b1.data(), (ptrdiff_t)Ct, cs_b1.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+                       "opus b1 cpu ref");
+                MCHECK(cq_b1[0] == 127 && cq_b1[1] == 64, "opus b1 cpu ref [127, 64]");
+
+                ftq_metal_tensor *mt_b1 = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_b1, &mt_b1) == FTQ_OK, "opus b1 create");
+                id<MTLBuffer> bq1 = [dev newBufferWithLength:(size_t)Rt * Ct options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bs1 = [dev newBufferWithLength:(size_t)Rt * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cmd1 = [q commandBuffer];
+                MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_b1, (__bridge void *)cmd1,
+                                                   (__bridge void *)bq1, 0u, (ptrdiff_t)Ct,
+                                                   (__bridge void *)bs1, 0u, FTQ_DECODE_DEFAULT) == FTQ_OK,
+                       "opus b1 encode");
+                [cmd1 commit];
+                [cmd1 waitUntilCompleted];
+                MCHECK(cmd1.status == MTLCommandBufferStatusCompleted, "opus b1 completed");
+                const int8_t *gq1 = (const int8_t *)bq1.contents;
+                const float *gs1 = (const float *)bs1.contents;
+                MCHECK(gq1[0] == 127 && gq1[1] == 64, "opus b1 produces [127, 64] (no 2^128 zeroing)");
+                MCHECK(std::memcmp(cq_b1.data(), gq1, cq_b1.size()) == 0, "opus b1 matches CPU bit-for-bit");
+                MCHECK(std::memcmp(cs_b1.data(), gs1, cs_b1.size() * sizeof(float)) == 0, "opus b1 scales match CPU");
+                ftq_metal_tensor_destroy(mt_b1);
+            }
+
+            /* Opus B2 regression: quant_i8_exact_ratio half-way tie-break with |q_lo| < 2^-25 (q_hi=11.5, q_lo=-2.6e-8 -> 11). */
+            {
+                ftq_format fmt_b2{};
+                ftq_format_init(&fmt_b2, Rt, Ct, 28u); /* nc=40, fine_bits=1 */
+                fmt_b2.flags = FTQ_FLAG_CUSTOM_LUT;
+                fmt_b2.lut_kind = FTQ_LUT_FP16_1024;
+                fmt_b2.lut_id = FTQ_LUT_ID_CUSTOM;
+                fmt_b2.lut_version = FTQ_LUT_VER_CUSTOM;
+                fmt_b2.scale_kind = FTQ_SCALE_FP32;
+                uint32_t fd_bits = 0x3f95b7eau;
+                std::memcpy(&fmt_b2.fine_delta, &fd_bits, sizeof(float));
+
+                ftq_buffer_sizes bsz_b2{};
+                MCHECK(ftq_encode_sizes(&fmt_b2, nullptr, &bsz_b2) == FTQ_OK, "opus b2 sizes");
+                std::vector<uint8_t> pay_b2(bsz_b2.payload_bytes, 0u);
+                ftq_rate_spec sp28{};
+                MCHECK(ftq_rate_info(28u, &sp28) == FTQ_OK, "opus b2 rate28");
+                uint16_t fine_bit0 = 0x0001u; /* col 0 gets +0.5*fd -> max m_raw; col 1 gets -0.5*fd -> 11.5 - 2.6e-8 */
+                std::memcpy(pay_b2.data() + size_t(sp28.coarse_words) * 4u, &fine_bit0, sizeof(fine_bit0));
+
+                std::vector<uint8_t> clut_b2(bsz_b2.lut_bytes, 0u);
+                const uint16_t h4 = f32_to_f16(4.0f);
+                std::memcpy(clut_b2.data(), &h4, 2u);
+                std::memcpy(clut_b2.data() + 2u, &h1, 2u);
+                std::vector<float> sc_b2(bsz_b2.scales_bytes / sizeof(float), std::ldexp(1.0f, -120));
+
+                ftq_tensor tv_b2{};
+                tv_b2.fmt = fmt_b2;
+                tv_b2.payload = pay_b2.data(); tv_b2.payload_bytes = pay_b2.size();
+                tv_b2.scales = sc_b2.data();   tv_b2.scales_bytes = sc_b2.size() * sizeof(float);
+                tv_b2.lut = clut_b2.data();
+
+                std::vector<int8_t> cq_b2((size_t)Rt * Ct);
+                std::vector<float> cs_b2(Rt);
+                MCHECK(ftq_dequant_i8(&tv_b2, 0, 0, cq_b2.data(), (ptrdiff_t)Ct, cs_b2.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+                       "opus b2 cpu ref");
+                MCHECK(cq_b2[0] == 127 && cq_b2[1] == 11, "opus b2 cpu ref [127, 11]");
+
+                ftq_metal_tensor *mt_b2 = nullptr;
+                MCHECK(ftq_metal_tensor_create(ctx, &tv_b2, &mt_b2) == FTQ_OK, "opus b2 create");
+                id<MTLBuffer> bq2 = [dev newBufferWithLength:(size_t)Rt * Ct options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bs2 = [dev newBufferWithLength:(size_t)Rt * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cmd_b2 = [q commandBuffer];
+                MCHECK(ftq_metal_encode_dequant_i8(ctx, mt_b2, (__bridge void *)cmd_b2,
+                                                   (__bridge void *)bq2, 0u, (ptrdiff_t)Ct,
+                                                   (__bridge void *)bs2, 0u, FTQ_DECODE_DEFAULT) == FTQ_OK,
+                       "opus b2 encode");
+                [cmd_b2 commit];
+                [cmd_b2 waitUntilCompleted];
+                MCHECK(cmd_b2.status == MTLCommandBufferStatusCompleted, "opus b2 completed");
+                const int8_t *gq2 = (const int8_t *)bq2.contents;
+                const float *gs2 = (const float *)bs2.contents;
+                MCHECK(gq2[0] == 127 && gq2[1] == 11, "opus b2 tie-break gives [127, 11] (not 12)");
+                MCHECK(std::memcmp(cq_b2.data(), gq2, cq_b2.size()) == 0, "opus b2 matches CPU bit-for-bit");
+                MCHECK(std::memcmp(cs_b2.data(), gs2, cs_b2.size() * sizeof(float)) == 0, "opus b2 scales match CPU");
+                ftq_metal_tensor_destroy(mt_b2);
+            }
+
             /* Subnormal W8A8 product regression: ws = 2^-70 * 64, xs = 2^-70 -> y_ref ~ 2^-140 non-zero. */
             const uint32_t MR2 = 64u, MC2 = 64u, MB2 = 16u;
             ftq_format fmt_sub{};

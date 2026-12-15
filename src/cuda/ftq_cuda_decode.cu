@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(256) precompute_i8_row_params(
                     float scale = sym_i8_scale_from_amax(mx);
                     out_scales[row] = scale;
                     /* Non-FTZ sentinel: tiny amax < 2^-116 stores -mx (detected via sign+nonzero bits). */
-                    out_inv[row] = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
+                    out_inv[row] = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? make_neg_bits_ieee(umx) : __fdiv_rn(127.0f, mx));
                 }
             }
         }
@@ -243,11 +243,11 @@ __global__ void decode_i8_cached_t(
                     }
                     float inv = inv_k[k];
                     unsigned uinv = __float_as_uint(inv);
-                    if (inv <= -0.5f) {
+                    if (uinv == 0xbf800000u) {
                         ca8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(a, 64.0f)))));
                         cb8 = int8_t(max(-127, min(127, __float2int_rn(mul_ieee(b, 64.0f)))));
                     } else if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
-                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        float mx_pos = make_abs_bits_ieee(uinv);
                         ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
                         cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
                     } else {
@@ -467,7 +467,7 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
                 unsigned umx = smem_row_mx_bits[r];
                 float mx = __uint_as_float(umx);
                 float scale = sym_i8_scale_from_amax(mx);
-                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
+                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? make_neg_bits_ieee(umx) : __fdiv_rn(127.0f, mx));
                 smem_row_inv[r] = inv;
                 if (row < rows) dst_row_scales[row] = scale;
             }
@@ -508,7 +508,7 @@ __global__ void __launch_bounds__(256) decode_i8_grid_row_owned_t(
                     float inv = inv_k[k];
                     unsigned uinv = __float_as_uint(inv);
                     if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
-                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        float mx_pos = make_abs_bits_ieee(uinv);
                         ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
                         cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
                     } else {
@@ -625,7 +625,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
                 unsigned umx = smem_row_mx_bits[r];
                 float mx = __uint_as_float(umx);
                 float scale = sym_i8_scale_from_amax(mx);
-                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? -mx : __fdiv_rn(127.0f, mx));
+                float inv = (umx == 0u) ? 0.0f : ((umx < 0x05800000u) ? make_neg_bits_ieee(umx) : __fdiv_rn(127.0f, mx));
                 smem_row_inv[r] = inv;
                 dst_row_scales[row] = scale;
             }
@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(256) decode_i8_absmax_row_owned_t(
                     float inv = inv_k[k];
                     unsigned uinv = __float_as_uint(inv);
                     if ((uinv & 0x80000000u) != 0u && (uinv & 0x7fffffffu) != 0u) {
-                        float mx_pos = __uint_as_float(uinv & 0x7fffffffu);
+                        float mx_pos = make_abs_bits_ieee(uinv);
                         ca8 = quantize_sym_i8(mul_ieee(a, sc_k[k]), mx_pos);
                         cb8 = quantize_sym_i8(mul_ieee(b, sc_k[k]), mx_pos);
                     } else {

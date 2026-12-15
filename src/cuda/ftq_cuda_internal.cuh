@@ -430,6 +430,22 @@ static __device__ __forceinline__ float add_ieee(float a, float b) {
 static __device__ __forceinline__ unsigned abs_f32_bits(float v) {
     return __float_as_uint(v) & 0x7fffffffu;
 }
+/* Non-FTZ sign-bit set for tiny-amax sentinel (prevents --use_fast_math cicc folding to abs.ftz/neg.ftz). */
+static __device__ __forceinline__ float make_neg_bits_ieee(unsigned abs_bits) {
+    unsigned u;
+    asm("or.b32 %0, %1, 0x80000000;" : "=r"(u) : "r"(abs_bits));
+    float v;
+    asm("mov.b32 %0, %1;" : "=f"(v) : "r"(u));
+    return v;
+}
+/* Non-FTZ sign-bit clear (prevents --use_fast_math cicc folding __uint_as_float(u & 0x7fffffffu) to abs.ftz.f32). */
+static __device__ __forceinline__ float make_abs_bits_ieee(unsigned u) {
+    unsigned a;
+    asm("and.b32 %0, %1, 0x7fffffff;" : "=r"(a) : "r"(u));
+    float v;
+    asm("mov.b32 %0, %1;" : "=f"(v) : "r"(a));
+    return v;
+}
 /* Non-FTZ bitwise max for non-negative finite IEEE-754 floats (preserves subnormals down to 2^-149). */
 static __device__ __forceinline__ unsigned max_f32_abs_bits(unsigned cur_bits, float v) {
     unsigned ub = __float_as_uint(v) & 0x7fffffffu;
@@ -1751,6 +1767,25 @@ static __device__ __forceinline__ float scale_w8a8_acc(float acc_i32, float ws_r
         ? ((aw > ax) ? mul_ieee(mul_ieee(v, ws_raw), sx) : mul_ieee(mul_ieee(v, sx), ws_raw))
         : ((aw > ax) ? mul_ieee(mul_ieee(v, sx), ws_raw) : mul_ieee(mul_ieee(v, ws_raw), sx));
 }
+static __device__ __forceinline__ float scale_w8a8_acc(float acc_i32, float ws_raw, float sx, float x_post) {
+    const unsigned uw = __float_as_uint(ws_raw) & 0x7fffffffu;
+    const unsigned ux = __float_as_uint(sx) & 0x7fffffffu;
+    const unsigned up = __float_as_uint(x_post) & 0x7fffffffu;
+    const bool extreme_one = (uw != 0u && uw < 0x05800000u) || (ux != 0u && ux < 0x05800000u) ||
+                             (up != 0u && up < 0x05800000u) ||
+                             uw > 0x79800000u || ux > 0x79800000u || up > 0x79800000u;
+    bool extreme_prod = false;
+    if (ux != 0u && up != 0u) {
+        const int prod_exp = int((ux >> 23) & 0xffu) + int((up >> 23) & 0xffu) - 254;
+        extreme_prod = (prod_exp < -115 || prod_exp > 115);
+    }
+    if (extreme_one || extreme_prod) {
+        double p_scale = __dmul_rn(f32_to_f64_ieee(ws_raw), __dmul_rn(f32_to_f64_ieee(sx), f32_to_f64_ieee(x_post)));
+        double v_d = __dmul_rn(f32_to_f64_ieee(acc_i32), 0.015625);
+        return f64_to_f32_ieee(__dmul_rn(v_d, p_scale));
+    }
+    return scale_w8a8_acc(acc_i32, ws_raw, mul_ieee(sx, x_post));
+}
 static __device__ __forceinline__ float apply_fine_delta(float coarse, float delta, float code, bool fused) {
     if (!fused) return add_ieee(coarse, mul_ieee(delta, code));
     float v;
@@ -1961,8 +1996,8 @@ struct ftq_cuda_tensor {
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
     bool may_have_i8_grid_overflow = false;
     bool has_actual_i8_overflow = false;
-    bool fp16_mma_safe = true;
-    float max_abs_w = 0.0f;
+    bool fp16_mma_safe = false;
+    float max_abs_w = INFINITY;
     bool has_i8_cache = false;
     ftq_cuda_internal::TileRowRate fixed{};
     ftq_cuda_internal::Buffer<ftq_cuda_internal::TileRowRate> rates;

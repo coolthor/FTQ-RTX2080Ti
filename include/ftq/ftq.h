@@ -422,7 +422,9 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *tensor,
 /* Dequantize tile rows [tile_row_begin, tile_row_end) to signed int8_t codes + per-row FP32 scales
  * in the stored (rotated) domain. Pass FTQ_DECODE_DEFAULT for logical [rows, cols], or
  * FTQ_DECODE_PADDED (optionally combined with FTQ_DECODE_KEEP_ROTATED) for full
- * [padded_rows, padded_cols] stored weights (for rotated prefill GEMM). */
+ * [padded_rows, padded_cols] stored weights (for rotated prefill GEMM).
+ * Build option FTQ_VERIFY_I8_OVERFLOW (default OFF): when ON, payload overflow rows fall back to
+ * per-row absmax requantization; when OFF, eligible grid rows saturate out-of-range codes to [-127, 127]. */
 FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *tensor,
                                   uint32_t tile_row_begin, uint32_t tile_row_end,
                                   int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes,
@@ -449,8 +451,10 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  *                       inputs do not overflow. Omit only for strict unscaled FP32 rounding.
  * FTQ_GEMM_ALLOW_W8A8:   allows online per-token symmetric INT8 W8A8 MMA for eligible tensors/slots;
  *                        ineligible ones fall back to FP16 iff FTQ_GEMM_ALLOW_FP16 is set, else F32.
+ *                        (With FTQ_VERIFY_I8_OVERFLOW=OFF [default], grid W8A8 weights saturate to [-127, 127].)
  * FTQ_GEMM_STRICT_INT8:  dense ftq_cuda_gemm_i8_device only; requires FTQ_GEMM_ALLOW_W8A8 and forbids
- *                        dequant/requant fallbacks (byte repack/zero-pad allowed). Rejected on F32/F16/MoE.
+ *                        dequant/requant fallbacks (byte repack/zero-pad allowed; INT8 weight overflow
+ *                        still scanned only when built with FTQ_VERIFY_I8_OVERFLOW=ON). Rejected on F32/F16/MoE.
  * FTQ_MOE_SKIP_MISSING:  MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
  * Unknown or inapplicable bits return FTQ_ERROR_UNSUPPORTED. */
 #define FTQ_GEMM_DEFAULT      0u

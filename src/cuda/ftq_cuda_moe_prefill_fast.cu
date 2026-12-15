@@ -94,10 +94,10 @@ __device__ __forceinline__ float pf_bias(uint32_t kind, const float *b, ptrdiff_
 /* acc * (1/64) * ws * xs + bias with explicit non-FTZ rounding: matches "GEMM store, then epilogue add". */
 __device__ __forceinline__ float pf_glu_out(const PfGluDev &glu, float acc_g, float ws_g, float acc_u, float ws_u,
                                             float xs, int32_t raw_id, unsigned row) {
-    const float g = __fadd_rn(scale_w8a8_acc(acc_g, ws_g, xs),
-                              pf_bias(glu.gate_bias_kind, glu.gate_bias, glu.gate_bias_row_s, raw_id, row));
-    const float u = __fadd_rn(scale_w8a8_acc(acc_u, ws_u, xs),
-                              pf_bias(glu.bias_kind, glu.bias, glu.bias_row_s, raw_id, row));
+    const float g = add_ieee(scale_w8a8_acc(acc_g, ws_g, xs),
+                             pf_bias(glu.gate_bias_kind, glu.gate_bias, glu.gate_bias_row_s, raw_id, row));
+    const float u = add_ieee(scale_w8a8_acc(acc_u, ws_u, xs),
+                             pf_bias(glu.bias_kind, glu.bias, glu.bias_row_s, raw_id, row));
     return pf_apply_glu(glu.glu_op, g, u, glu.alpha, glu.limit);
 }
 

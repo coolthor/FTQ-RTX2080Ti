@@ -463,7 +463,7 @@ void quantize_row_absmax_i8_neon(const float *src, int8_t *dst, uint32_t cols, f
         float a = std::fabs(src[c]);
         if (a > mx) mx = a;
     }
-    if (!(mx > 0.0f) || mx < 1e-35f || !std::isfinite(127.0f / mx)) {
+    if (!(mx > 0.0f) || mx < 0x1.0p-116f || !std::isfinite(127.0f / mx)) {
         quantize_row_absmax_i8_from_absmax_scalar(src, dst, cols, mx, out_scale);
         return;
     }

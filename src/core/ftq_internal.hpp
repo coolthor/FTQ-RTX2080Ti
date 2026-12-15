@@ -585,7 +585,7 @@ static inline void quantize_row_absmax_i8_from_absmax_scalar(
         return;
     }
     const float inv_sc_f = 127.0f / mx;
-    if (mx < 1e-35f || !std::isfinite(inv_sc_f)) {
+    if (mx < 0x1.0p-116f || !std::isfinite(inv_sc_f)) {
         *out_scale = (float)((double)mx / 127.0);
         const double inv_sc = 127.0 / (double)mx;
         for (uint32_t col = 0; col < cols; col++) {

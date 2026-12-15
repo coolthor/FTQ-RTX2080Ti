@@ -127,6 +127,11 @@ inline float quant_i8_exact_ratio(float x, float m) {
     float q_lo = rem / m;
     float q_int = rint(q_hi);
     float diff = q_hi - q_int;
+    if (fabs(diff) == 0.5f) {
+        if (diff > 0.0f && q_lo > 0.0f) return q_int + 1.0f;
+        if (diff < 0.0f && q_lo < 0.0f) return q_int - 1.0f;
+        return q_int;
+    }
     float frac = diff + q_lo;
     if (frac > 0.5f) return q_int + 1.0f;
     if (frac < -0.5f) return q_int - 1.0f;
@@ -1484,7 +1489,7 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
             float m_raw = as_type<float>(m_raw_u);
             int exp_sum = int((rs_u >> 23u) & 0xFFu) + int((m_raw_u >> 23u) & 0xFFu) - 254;
             bool tiny_candidate = (rs_u < 0x05800000u) || (m_raw_u < 0x05800000u) || (exp_sum < -115);
-            if (tiny_candidate && (exp_sum < -115 || rs_u < 0x05800000u || m_raw_u < 0x05800000u)) {
+            if (tiny_candidate) {
                 float rs_b = rs, m_raw_b = m_raw;
                 int shift = 0;
                 uint mode = 0u;
@@ -1505,8 +1510,12 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
                 }
                 if (exp_sum < -115) {
                     float m_b = m_raw_b * rs_b;
-                    float sc = ldexp_pow2_f32(m_b / 127.0f, -shift);
-                    out_params[outRow] = I8RowParam{sc, rs_b, m_b, mode};
+                    if (m_b <= 0.0f) {
+                        out_params[outRow] = I8RowParam{0.0f, rs, 0.0f, 0u};
+                    } else {
+                        float sc = ldexp_pow2_f32(m_b / 127.0f, -shift);
+                        out_params[outRow] = I8RowParam{sc, rs_b, m_b, mode};
+                    }
                 } else {
                     float rs_s = rs_b, m_s = m_raw_b;
                     int net_shift = shift;
@@ -1518,7 +1527,7 @@ kernel void precompute_i8_row_params(device const uint *payload [[buffer(0)]], d
                         rs_s = ldexp_pow2_f32(rs_b, -64);
                         net_shift -= 64;
                     }
-                    float m = ldexp_pow2_f32(m_s * rs_s, net_shift);
+                    float m = ldexp_pow2_f32(m_s * rs_s, -net_shift);
                     float sc = m / 127.0f, inv = 127.0f / m;
                     out_params[outRow] = I8RowParam{sc, rs, inv, 0u};
                 }
