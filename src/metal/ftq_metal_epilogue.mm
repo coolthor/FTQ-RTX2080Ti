@@ -372,6 +372,10 @@ inline float ep_bias_dense(device const float *b, uint kind, ulong row_s, uint m
     return b[ulong(m) * row_s + r];
 }
 
+inline float ep_dense_single_out(float a_val, float b_val, uint mode, uint glu_op, float alpha, float limit) {
+    return (mode == 2u) ? ep_glu(glu_op, a_val, b_val, alpha, limit) : (a_val + b_val);
+}
+
 inline float ep_bias_moe(device const float *b, uint kind, ulong row_s, ulong tok_s,
                          uint t, uint s, int raw_id, uint r) {
     if (kind == 0u) return 0.0f;
@@ -763,7 +767,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
                               device float *y, constant EpDenseArgs &ea,
                               threadgroup uint4 *tgm, threadgroup half2 *f2_tg, threadgroup half2 *f3_tg,
                               uint2 group, uint sg, uint lane) {
-    const bool glu = (MB == 1u) ? GLU : (ea.mode != 0u);
+    const bool glu = (MB == 1u) ? GLU : (ea.mode == 1u);
     const bool own_b = glu && (ea.b_lut_same == 0u);
     const uint nthr = 32u * NSG;
     uint tid = 32u * sg + lane;
@@ -877,14 +881,16 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         float sa = 0.0f;
         #pragma unroll
         for (uint i = 0u; i < NSG; ++i) sa += part_a[(i * MB + m) * 16u + rr];
-        float u = sa * sc_a[16u * ea.a_tr_off + o] + ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
-        float val = u;
+        float a_val = sa * sc_a[16u * ea.a_tr_off + o];
+        float b_val = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+        float val = glu ? (a_val + b_val)
+                        : ep_dense_single_out(a_val, b_val, ea.mode, ea.glu_op, ea.glu_alpha, ea.glu_limit);
         if (glu) {
             float sb = 0.0f;
             #pragma unroll
             for (uint i = 0u; i < NSG; ++i) sb += part_b[(i * MB + m) * 16u + rr];
             float g = sb * sc_b[16u * ea.b_tr_off + o] + ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
-            val = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
+            val = ep_glu(ea.glu_op, g, val, ea.glu_alpha, ea.glu_limit);
         }
         y[ulong(mg) * ea.ld_y + o] = val;
     }
@@ -953,7 +959,7 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
     threadgroup half *W_sm = (threadgroup half *)(smem + 8192u);
     threadgroup half *X_sm = (threadgroup half *)(smem + 8192u + 5120u);
 
-    const bool glu = ea.mode != 0u;
+    const bool glu = ea.mode == 1u;
     const bool own_b = glu && (ea.b_lut_same == 0u);
     uint tid = 32u * sg + lane;
     for (uint i = tid; i <= ep_lmask(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
@@ -1058,8 +1064,10 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
             uint o = group.x * 64u + (idx & 63u);
             uint mg = m_base + m;
             if (mg < ea.batch && o < ea.out_rows) {
-                y[ulong(mg) * ea.ld_y + o] = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg] +
-                                             ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                float a_val = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg];
+                float b_val = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                y[ulong(mg) * ea.ld_y + o] = ep_dense_single_out(a_val, b_val, ea.mode, ea.glu_op, ea.glu_alpha,
+                                                                 ea.glu_limit);
             }
         }
     } else {
@@ -1597,11 +1605,12 @@ kernel void ep_apply_dense(device const float *src_u [[buffer(0)]], device const
     uint r = gid.x;
     uint m = gid.y;
     if (r >= aa.out_rows || m >= aa.n_rows) return;
-    float u = src_u[ulong(m) * aa.ld_u + aa.u_off + r] + ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
-    float val = u;
-    if (aa.has_g != 0u) {
+    float src_val = src_u[ulong(m) * aa.ld_u + aa.u_off + r];
+    float b_val = ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
+    float val = (aa.has_g == 2u) ? ep_glu(aa.glu_op, src_val, b_val, aa.glu_alpha, aa.glu_limit) : (src_val + b_val);
+    if (aa.has_g == 1u) {
         float g = src_g[ulong(m) * aa.ld_g + aa.g_off + r] + ep_bias_dense(gbias, aa.gbias_kind, aa.gbias_row_s, m, r);
-        val = ep_glu(aa.glu_op, g, u, aa.glu_alpha, aa.glu_limit);
+        val = ep_glu(aa.glu_op, g, val, aa.glu_alpha, aa.glu_limit);
     }
     y[ulong(m) * aa.ld_y + r] = val;
 }
@@ -1671,7 +1680,7 @@ kernel void ep_fwht_post_apply_dense(device const float *y_rot_u [[buffer(0)]],
     float4 u = ep_fwht_load_vec(y_rot_u + ulong(m) * aa.ld_u + aa.u_off, signs_u, blk_off, aa.u_off,
                                 aa.out_rows, lane, aa.rot_u != 0u);
     float4 g(0.0f);
-    if (aa.has_g != 0u) {
+    if (aa.has_g == 1u) {
         g = ep_fwht_load_vec(y_rot_g + ulong(m) * aa.ld_g + aa.g_off, signs_g, blk_off, aa.g_off,
                              aa.out_rows, lane, aa.rot_g != 0u);
     }
@@ -1680,11 +1689,12 @@ kernel void ep_fwht_post_apply_dense(device const float *y_rot_u [[buffer(0)]],
     for (uint j = 0u; j < 4u; ++j) {
         uint r = index + 32u * j;
         if (r < aa.out_rows) {
-            float uv = u[j] + ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
-            float val = uv;
-            if (aa.has_g != 0u) {
+            float b_val = ep_bias_dense(bias, aa.bias_kind, aa.bias_row_s, m, r);
+            float val = (aa.has_g == 2u) ? ep_glu(aa.glu_op, u[j], b_val, aa.glu_alpha, aa.glu_limit)
+                                         : (u[j] + b_val);
+            if (aa.has_g == 1u) {
                 float gv = g[j] + ep_bias_dense(gbias, aa.gbias_kind, aa.gbias_row_s, m, r);
-                val = ep_glu(aa.glu_op, gv, uv, aa.glu_alpha, aa.glu_limit);
+                val = ep_glu(aa.glu_op, gv, val, aa.glu_alpha, aa.glu_limit);
             }
             y_dst[r] = val;
         }
@@ -1876,7 +1886,7 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
 
     uint m_base = group.y * 64u;
     if (m_base >= ea.batch) return;
-    const bool glu = ea.mode != 0u;
+    const bool glu = ea.mode == 1u;
     const bool own_b = glu && (ea.b_lut_same == 0u);
     uint tid = 32u * sg + lane;
     for (uint i = tid; i <= ep_lmask(ea.a_lmask) / 4u; i += 128u) tab_a[i] = lut_a[i];
@@ -1931,8 +1941,10 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
             uint o = group.x * 64u + (idx & 63u);
             uint mg = m_base + m;
             if (o < ea.out_rows) {
-                y[ulong(mg) * ea.ld_y + o] = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg] +
-                                             ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                float a_val = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg];
+                float b_val = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
+                y[ulong(mg) * ea.ld_y + o] = ep_dense_single_out(a_val, b_val, ea.mode, ea.glu_op, ea.glu_alpha,
+                                                                 ea.glu_limit);
             }
         }
     } else {
@@ -2221,7 +2233,7 @@ kernel void ep_gemm_w8a8_tensor(device const uint *pay_a [[buffer(0)]], device c
 
     uint m_base = group.y * 64u;
     if (m_base >= ea.batch) return;
-    const bool glu = ea.mode != 0u;
+    const bool glu = ea.mode == 1u;
     const bool own_b = glu && (ea.b_lut_same == 0u);
     uint tid = 32u * sg + lane;
     for (uint i = tid; i <= ep_lmask(ea.a_lmask) / 8u; i += 128u) tab_a[i] = lut_a[i];
@@ -2280,7 +2292,9 @@ kernel void ep_gemm_w8a8_tensor(device const uint *pay_a [[buffer(0)]], device c
             if (o < ea.out_rows) {
                 float b = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
                 float val = scale_w8a8_dot(C_sm[idx], sc_a[16u * ea.a_tr_off + o], x_scales[mg]);
-                y[ulong(mg) * ea.ld_y + o] = (b != 0.0f) ? (val + b) : val;
+                y[ulong(mg) * ea.ld_y + o] = (ea.mode == 2u)
+                                                 ? ep_glu(ea.glu_op, val, b, ea.glu_alpha, ea.glu_limit)
+                                                 : ((b != 0.0f) ? (val + b) : val);
             }
         }
     } else {
@@ -2715,10 +2729,18 @@ ftq_status validate_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe) {
     for (uint32_t i = 64u; i < ep->struct_size; ++i) {
         if (raw[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
-    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED |
+                                 (is_moe ? 0u : FTQ_EPILOGUE_EXT_UP);
     if ((ep->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if ((ep->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(ep->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
         return FTQ_ERROR_UNSUPPORTED;
+    }
+    if ((ep->flags & FTQ_EPILOGUE_EXT_UP) != 0u) {
+        if ((ep->flags & (FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED)) != 0u ||
+            ep->glu_op == FTQ_GLU_NONE || ep->bias_kind == FTQ_BIAS_NONE ||
+            ep->gate_bias_kind != FTQ_BIAS_NONE) {
+            return FTQ_ERROR_UNSUPPORTED;
+        }
     }
     if (ep->glu_op > FTQ_GLU_SITU) return FTQ_ERROR_UNSUPPORTED;
     if (ep->glu_op == FTQ_GLU_SITU &&
@@ -2930,7 +2952,8 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
     const uint32_t glu_op = epilogue->glu_op;
     const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
     const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
-    const bool glu = glu_op != FTQ_GLU_NONE;
+    const bool is_ext_up = (epilogue->flags & FTQ_EPILOGUE_EXT_UP) != 0u;
+    const bool glu = (glu_op != FTQ_GLU_NONE) && !is_ext_up;
     const bool dual = glu && !is_packed;
     uint32_t out_rows = wa.fmt.rows;
     if (!glu) {
@@ -2994,11 +3017,12 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
         if (vs != FTQ_OK) return vs;
         vs = check_bias_buffer(dev, bgb, off_gate_bias, rgb);
         if (vs != FTQ_OK) return vs;
-        vs = check_bias_y_aliasing(rb, bb, off_bias, rgb, bgb, off_gate_bias, glu_op, by, off_y, span_y,
+        vs = check_bias_y_aliasing(rb, bb, off_bias, rgb, bgb, off_gate_bias,
+                                   is_ext_up ? FTQ_GLU_NONE : glu_op, by, off_y, span_y,
                                    ld_y * sizeof(float), 0u, false);
         if (vs != FTQ_OK) return vs;
 
-        if (!glu && rb.kind == FTQ_BIAS_NONE) {
+        if (!glu && !is_ext_up && rb.kind == FTQ_BIAS_NONE) {
             return ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,
                                              mtl_buf_y, off_y, y_row_stride_bytes, gemm_flags);
         }
@@ -3028,7 +3052,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
         const bool mma_avail = use_w8a8 || want_tensor || (pp && (pp->gemmMma != nil));
 
         EpDenseArgs ea{};
-        ea.mode = glu ? 1u : 0u;
+        ea.mode = is_ext_up ? 2u : (glu ? 1u : 0u);
         ea.glu_op = glu_op;
         ea.glu_alpha = resolved_alpha(epilogue);
         ea.glu_limit = resolved_limit(epilogue);
@@ -3251,7 +3275,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
             fa.n_rows = batch;
             fa.u_off = (is_packed && !is_swapped) ? out_rows : 0u;
             fa.g_off = (is_packed && is_swapped) ? out_rows : 0u;
-            fa.has_g = glu ? 1u : 0u;
+            fa.has_g = is_ext_up ? 2u : (glu ? 1u : 0u);
             fa.rot_u = wa.out_signs ? 1u : 0u;
             fa.rot_g = dual ? (wg.out_signs ? 1u : 0u) : fa.rot_u;
             fa.dual = dual ? 1u : 0u;
@@ -3293,6 +3317,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
         aa.bias_row_s = rb.row_b / sizeof(float);
         aa.gbias_row_s = rgb.row_b / sizeof(float);
         if (!glu) {
+            aa.has_g = is_ext_up ? 2u : 0u;
             const bool inplace = (rb.kind == FTQ_BIAS_FULL && bb == by && off_bias == off_y);
             if (!inplace) {
                 ftq_status s2 = ftq_metal_encode_gemm_f32(ctx, w, mtl_cmd_buf, batch, mtl_buf_x, off_x, x_row_stride_bytes,

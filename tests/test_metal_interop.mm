@@ -404,6 +404,68 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                 }
                 ftq_metal_moe_table_destroy(t_red);
             }
+
+            if (q3 == 32u || q3 == 52u) {
+                /* FTQ_EPILOGUE_EXT_UP with strided bias (row stride = 2*R floats) for M=1 (GEMV), M=64 (MMA/W8A8),
+                 * plus in-place up==y general apply path. */
+                ftq_tensor wv = set.host[0].view();
+                for (uint32_t M : {1u, 64u}) {
+                    for (uint32_t flags : (M == 1u ? std::initializer_list<uint32_t>{FTQ_GEMM_DEFAULT}
+                                                     : std::initializer_list<uint32_t>{FTQ_GEMM_DEFAULT,
+                                                                                       FTQ_GEMM_ALLOW_FP16,
+                                                                                       FTQ_GEMM_ALLOW_W8A8})) {
+                        if ((flags & FTQ_GEMM_ALLOW_W8A8) && !ftq_metal_tensor_is_w8a8_eligible(set.dev[0])) continue;
+                        std::vector<float> hx((size_t)M * K);
+                        std::vector<float> hup((size_t)M * (2u * R), 0.0f);
+                        fill(hx, M + q3 + flags, 0.35f);
+                        fill(hup, 71u + M + q3, 0.25f);
+                        ftq_epilogue_desc noop_ep = ep_init(FTQ_GLU_NONE, FTQ_BIAS_NONE);
+                        std::vector<float> gate_ref((size_t)M * R);
+                        MCHECK(ftq_gemm_f32_with_epilogue(&wv, nullptr, M, hx.data(), (ptrdiff_t)K * 4, nullptr, nullptr,
+                                                          &noop_ep, gate_ref.data(), (ptrdiff_t)R * 4, nullptr) == FTQ_OK,
+                               "15f ext_up cpu ref");
+                        std::vector<float> yref((size_t)M * R);
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t r = 0; r < R; ++r) {
+                                float g = gate_ref[(size_t)m * R + r];
+                                float sig = 1.0f / (1.0f + std::exp(-g));
+                                yref[(size_t)m * R + r] = (g * sig) * hup[(size_t)m * (2u * R) + r];
+                            }
+                        }
+                        ftq_epilogue_desc ext_ep{};
+                        ftq_epilogue_desc_init(&ext_ep);
+                        ext_ep.glu_op = FTQ_GLU_SWIGLU;
+                        ext_ep.flags = FTQ_EPILOGUE_EXT_UP;
+                        ext_ep.bias_kind = FTQ_BIAS_FULL;
+                        ext_ep.bias_row_stride_bytes = uint64_t(2u * R) * sizeof(float);
+                        id<MTLBuffer> bx = newbuf(hx.size() * 4u), bup = newbuf(hup.size() * 4u),
+                                      by = newbuf(yref.size() * 4u);
+                        std::memcpy(bx.contents, hx.data(), hx.size() * 4u);
+                        std::memcpy(bup.contents, hup.data(), hup.size() * 4u);
+                        id<MTLCommandBuffer> cmd = [q commandBuffer];
+                        MCHECK(ftq_metal_encode_gemm_f32_with_epilogue(
+                                   ctx, set.dev[0], nullptr, (__bridge void *)cmd, M, (__bridge void *)bx, 0u, 0,
+                                   (__bridge void *)bup, 0u, nullptr, 0u, &ext_ep, (__bridge void *)by, 0u, 0, flags) ==
+                                   FTQ_OK,
+                               "15f ext_up encode");
+                        [cmd commit];
+                        [cmd waitUntilCompleted];
+                        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "15f ext_up cmd");
+                        RelErr re;
+                        const float *gy = (const float *)by.contents;
+                        for (size_t i = 0; i < yref.size(); ++i) re.add(gy[i], yref[i]);
+                        const double tol = (flags == FTQ_GEMM_DEFAULT) ? kF32Tol
+                                         : (flags & FTQ_GEMM_ALLOW_W8A8) ? 2.5e-2
+                                                                         : kF16GroupedTol;
+                        if (flags == FTQ_GEMM_DEFAULT) worst_dense = std::max(worst_dense, re.value());
+                        if (!(re.finite && re.value() < tol)) {
+                            std::fprintf(stderr, "15f ext_up q3=%u M=%u flags=%u rel_err=%.3g (tol %.1e)\n",
+                                         q3, M, flags, re.value(), tol);
+                            MCHECK(false, "15f ext_up parity");
+                        }
+                    }
+                }
+            }
         }
         for (ftq_metal_tensor *t : set.dev) ftq_metal_tensor_destroy(t);
     }

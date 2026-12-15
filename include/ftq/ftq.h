@@ -562,6 +562,8 @@ static inline void ftq_moe_gemm_desc_init(ftq_moe_gemm_desc *desc) {
 #define FTQ_EPILOGUE_DEFAULT         0u
 #define FTQ_EPILOGUE_PACKED_GATE_UP  (1u << 0) /* w holds packed [gate; up] rows = 2 * out_rows; w_gate must be NULL */
 #define FTQ_EPILOGUE_PACKED_SWAPPED  (1u << 1) /* packed [up; gate] instead of [gate; up]; requires PACKED_GATE_UP */
+#define FTQ_EPILOGUE_EXT_UP          (1u << 2) /* dense single-matrix GLU: w computes gate, bias supplies external up (w_gate NULL, bias_kind != NONE, gate_bias_kind == NONE) */
+#define FTQ_HAS_EPILOGUE_EXT_UP      1u
 
 #define FTQ_BIAS_NONE                0u
 #define FTQ_BIAS_BCAST               1u /* Dense/MoE [out_rows] broadcast across tokens (and top_k) */
