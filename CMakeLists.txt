@@ -338,6 +338,7 @@ if(FTQ_BUILD_TESTS)
     if(TARGET ftq_cuda)
         set_tests_properties(test_ftq_cuda_core PROPERTIES
             LABELS "cuda;smoke;full"
+            ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
             RESOURCE_LOCK gpu
         )
         set_tests_properties(
@@ -347,6 +348,7 @@ if(FTQ_BUILD_TESTS)
             test_ftq_cuda_moe
             PROPERTIES
                 LABELS "cuda;full"
+                ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
                 RESOURCE_LOCK gpu
         )
     endif()
