@@ -1447,7 +1447,8 @@ ftq_status moe_grouped_prefill(
     const uint32_t n_pairs = n_tokens * top_k;
     const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
     const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
-    const bool keep_rot_out = ((flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) && !glu;
+    if (glu && (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
     const bool use_shared_rot_in = tbl->shared_rot_in && (size_t(n_pairs) > n_unique_x);
     const bool need_sorted_rot_in = tbl->has_rot_in && !use_shared_rot_in;
     const bool write_rot_out = (tbl->has_rot_out && !keep_rot_out) || overlap;
@@ -1631,7 +1632,6 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
     const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
-    if (keep_rot_out && glu) return FTQ_ERROR_UNSUPPORTED;
     if (keep_rot_out && !tbl->shared_rot_out) return FTQ_ERROR_UNSUPPORTED;
 
     if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
