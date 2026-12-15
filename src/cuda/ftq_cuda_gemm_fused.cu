@@ -894,13 +894,15 @@ static ftq_status launch_dense_gemv_bias(
     }
     const unsigned pairs = v.pc / 32u;
     const unsigned rem = (ctx->sm_count > 0u) ? (tr_count % ctx->sm_count) : 0u;
-    const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count * 2u) &&
+    const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count) &&
                           (rem > 0u) && (rem <= ctx->sm_count / 3u) && (pairs >= 64u);
     const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 512u);
-    if (pool_ok && ctx->sm_count > 0u && (tr_count <= ctx->sm_count * 2u || bad_tail) && pairs >= 32u) {
-        const unsigned want = (tr_count <= ctx->sm_count * 2u) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
+    if (pool_ok && ctx->sm_count > 0u &&
+        (((tr_count < ctx->sm_count || bad_tail) && pairs >= 32u) || (tr_count < ctx->sm_count && pairs >= 16u))) {
+        const unsigned want = (tr_count < ctx->sm_count * 2u) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
         const unsigned max_sk = (tr_count <= ctx->sm_count / 2u) ? 8u : 4u;
-        const unsigned split_k = std::min<unsigned>({want, pairs / 8u, max_sk});
+        const unsigned k_cap = (pairs < 32u) ? (pairs / 4u) : (pairs / 8u);
+        const unsigned split_k = std::min<unsigned>({want, k_cap, max_sk});
         if (split_k >= 2u) {
             SplitKScratch sk{};
             bool acquired = false;
@@ -1457,19 +1459,20 @@ ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
         const bool try_glu_splitk = full_aligned && (ctx->splitk_pool != nullptr) && (ctx->sm_count > 0u) &&
                                     (total_glu_ctas <= 512u) && (tbl->pc_max >= 1024u) && ((tbl->pc_max % 32u) == 0u) &&
                                     (total_glu_ctas < ctx->sm_count * 2u);
-        const bool use_w8 = !try_glu_splitk && (tbl->pc_max >= 1024u) &&
-                            (uint64_t(out_tr) * n_pairs <= uint64_t(ctx->sm_count) * 6u);
-        return use_w8
-            ? dispatch_moe_glu_warps<8>(
-                  ctx, tbl_g, tbl, is_packed, is_swapped, out_tr, n_pairs,
-                  top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                  d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
-                  d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream)
-            : dispatch_moe_glu_warps<4>(
-                  ctx, tbl_g, tbl, is_packed, is_swapped, out_tr, n_pairs,
-                  top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                  d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
-                  d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
+        const bool use_w16 = !try_glu_splitk && (tbl->pc_max >= 1024u) &&
+                             (ctx->sm_count > 0u) && (uint64_t(total_glu_ctas) <= uint64_t(ctx->sm_count) * 2u);
+        const bool use_w8 = !try_glu_splitk && !use_w16 && (tbl->pc_max >= 1024u) &&
+                            (uint64_t(total_glu_ctas) <= uint64_t(ctx->sm_count) * 4u);
+        auto launch_glu = [&](auto warps_tag) {
+            return dispatch_moe_glu_warps<decltype(warps_tag)::value>(
+                ctx, tbl_g, tbl, is_packed, is_swapped, out_tr, n_pairs,
+                top_k, n_x_slots, n_logical_experts, d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
+                d_x, x_slot_s, x_tok_s, rgb, rb, epilogue->glu_op, epilogue->glu_alpha, epilogue->glu_limit,
+                d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
+        };
+        if (use_w16) return launch_glu(std::integral_constant<int, 16>{});
+        if (use_w8) return launch_glu(std::integral_constant<int, 8>{});
+        return launch_glu(std::integral_constant<int, 4>{});
     }
 
     /* Fused packed gate/up + GLU grouped Prefill (declines when not applicable) */

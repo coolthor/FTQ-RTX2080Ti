@@ -1058,13 +1058,13 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
             const unsigned pairs = v.pc / 32u;
             const unsigned rem = tr_count % sm_count;
             const bool bad_tail = std::is_same<X, float>::value &&
-                                  (tr_count > sm_count * 2u) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
+                                  (tr_count > sm_count) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
             const bool want_splitk = std::is_same<X, float>::value
-                ? (((tr_count <= sm_count * 2u || bad_tail) && pairs >= 32u) || (tr_count < sm_count && pairs >= 16u))
+                ? (((tr_count < sm_count || bad_tail) && pairs >= 32u) || (tr_count < sm_count && pairs >= 16u))
                 : (tr_count < sm_count * 3u && pairs >= 16u && tr_count * pairs >= 2048u);
             if (want_splitk) {
                 const unsigned want = std::is_same<X, float>::value
-                    ? ((tr_count <= sm_count * 2u) ? ((sm_count * 4u + tr_count - 1u) / tr_count) : 2u)
+                    ? ((tr_count < sm_count * 2u) ? ((sm_count * 4u + tr_count - 1u) / tr_count) : 2u)
                     : ((sm_count * 4u + tr_count - 1u) / tr_count);
                 const unsigned max_sk = std::is_same<X, float>::value
                     ? ((tr_count <= sm_count / 2u) ? 8u : 4u)
