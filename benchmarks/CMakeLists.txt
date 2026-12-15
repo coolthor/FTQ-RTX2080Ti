@@ -140,3 +140,44 @@ target_link_libraries(bench_vs_gguf PRIVATE
 set_target_properties(bench_vs_gguf PROPERTIES
     BUILD_RPATH "${_ftq_lib_dir};${_llama_lib_dir}"
 )
+
+if(_use_metal)
+    enable_language(OBJCXX)
+    add_executable(bench_rowtile_moe_vs_gguf
+        bench_rowtile_moe_vs_gguf.cpp
+        bench_rowtile_moe_metal.mm
+    )
+    target_compile_options(bench_rowtile_moe_vs_gguf PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-Wall -Wextra -Wpedantic -fobjc-arc>
+    )
+    target_link_libraries(bench_rowtile_moe_vs_gguf PRIVATE "-framework Foundation" "-framework Metal")
+else()
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(bench_rowtile_moe_vs_gguf
+        bench_rowtile_moe_vs_gguf.cpp
+    )
+    target_compile_options(bench_rowtile_moe_vs_gguf PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(bench_rowtile_moe_vs_gguf PRIVATE CUDA::cudart)
+endif()
+
+target_compile_definitions(bench_rowtile_moe_vs_gguf PRIVATE ${_bench_backend_def})
+target_include_directories(bench_rowtile_moe_vs_gguf PRIVATE
+    "${FTQ_ROOT_DIR}/include"
+    "${LLAMA_CPP_DIR}/ggml/include"
+)
+target_link_directories(bench_rowtile_moe_vs_gguf PRIVATE
+    "${_ftq_lib_dir}"
+    "${_llama_lib_dir}"
+)
+target_link_libraries(bench_rowtile_moe_vs_gguf PRIVATE
+    "${FTQ_LIBRARY}"
+    "${_ftq_gpu_lib}"
+    ggml
+    ggml-base
+    ggml-cpu
+    ${_ggml_gpu_lib}
+)
+set_target_properties(bench_rowtile_moe_vs_gguf PROPERTIES
+    BUILD_RPATH "${_ftq_lib_dir};${_llama_lib_dir}"
+)
