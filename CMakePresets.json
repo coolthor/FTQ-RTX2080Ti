@@ -52,6 +52,40 @@
         "FTQ_ENABLE_CUDA": "ON",
         "CMAKE_CUDA_ARCHITECTURES": "80;86;89;120"
       }
+    },
+    {
+      "name": "macos-arm64-dev",
+      "displayName": "macOS Apple Silicon Dev (Ninja + ccache)",
+      "inherits": "macos-arm64",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "FTQ_CCACHE": "ON",
+        "FTQ_BUILD_STATIC": "OFF"
+      },
+      "environment": {
+        "CCACHE_BASEDIR": "${sourceDir}/..",
+        "CCACHE_NOHASHDIR": "1"
+      }
+    },
+    {
+      "name": "linux-x64-cuda-dev",
+      "displayName": "Linux x86_64 + CUDA Dev (sm_120-real, Ninja + ccache)",
+      "inherits": "linux-x64-cuda",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120-real",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "FTQ_CCACHE": "ON",
+        "FTQ_CUDA_LINEINFO": "OFF",
+        "FTQ_BUILD_STATIC": "OFF"
+      },
+      "environment": {
+        "CCACHE_BASEDIR": "${sourceDir}/..",
+        "CCACHE_NOHASHDIR": "1"
+      }
     }
   ],
   "buildPresets": [
@@ -59,6 +93,38 @@
     { "name": "linux-x64",         "configurePreset": "linux-x64" },
     { "name": "linux-x64-cuda",    "configurePreset": "linux-x64-cuda" },
     { "name": "windows-msvc",      "configurePreset": "windows-msvc",      "configuration": "Release" },
-    { "name": "windows-msvc-cuda", "configurePreset": "windows-msvc-cuda", "configuration": "Release" }
+    { "name": "windows-msvc-cuda", "configurePreset": "windows-msvc-cuda", "configuration": "Release" },
+    { "name": "macos-arm64-dev",   "configurePreset": "macos-arm64-dev",   "jobs": 4 },
+    { "name": "linux-x64-cuda-dev","configurePreset": "linux-x64-cuda-dev","jobs": 4 }
+  ],
+  "testPresets": [
+    {
+      "name": "macos-arm64-smoke",
+      "configurePreset": "macos-arm64-dev",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^smoke$" } },
+      "execution": { "jobs": 4, "noTestsAction": "error" }
+    },
+    {
+      "name": "macos-arm64-full",
+      "configurePreset": "macos-arm64-dev",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^full$" } },
+      "execution": { "jobs": 4, "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-x64-cuda-smoke",
+      "configurePreset": "linux-x64-cuda-dev",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^smoke$" } },
+      "execution": { "jobs": 4, "noTestsAction": "error" }
+    },
+    {
+      "name": "linux-x64-cuda-full",
+      "configurePreset": "linux-x64-cuda-dev",
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^full$" } },
+      "execution": { "jobs": 4, "noTestsAction": "error" }
+    }
   ]
 }

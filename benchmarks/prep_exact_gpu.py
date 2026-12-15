@@ -2,7 +2,11 @@
 """Generate model-specific GPU-EXACT FTQ blobs and source float32 weights for bench_vs_gguf."""
 
 import argparse
+import hashlib
+import json
+import os
 import pathlib
+import sys
 import time
 import numpy as np
 import torch
@@ -29,26 +33,94 @@ MODEL_SHAPES: dict[str, list[tuple[int, int]]] = {
 }
 
 
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_cache_key(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> str:
+    script_path = pathlib.Path(__file__).resolve()
+    ftq_file = getattr(ftq, "__file__", None)
+    payload = {
+        "version": 1,
+        "model": args.model,
+        "shapes": shapes,
+        "rates_q3": UNIQUE_RATES_Q3,
+        "dist": args.dist,
+        "seed": args.seed,
+        "hadamard": bool(args.hadamard),
+        "script_sha256": _sha256_file(script_path),
+        "ftq_module_sha256": _sha256_file(pathlib.Path(ftq_file).resolve()) if ftq_file and pathlib.Path(ftq_file).is_file() else "",
+        "torch_version": getattr(torch, "__version__", ""),
+        "numpy_version": getattr(np, "__version__", ""),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _verify_manifest(out_dir: pathlib.Path, cache_key: str) -> bool:
+    manifest_path = out_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if manifest.get("cache_key") != cache_key:
+        return False
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        return False
+    for entry in files:
+        rel = entry.get("path")
+        if not isinstance(rel, str) or pathlib.Path(rel).is_absolute():
+            return False
+        fpath = out_dir / rel
+        if not fpath.is_file():
+            return False
+        if fpath.stat().st_size != entry.get("size"):
+            return False
+        if _sha256_file(fpath) != entry.get("sha256"):
+            return False
+    return True
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Prepare GPU-EXACT FTQ blobs for model core benchmarks")
     ap.add_argument("--model", required=True, choices=tuple(MODEL_SHAPES.keys()), help="Target model preset")
-    ap.add_argument("--out-dir", required=True, help="Output directory for meta.txt, w_<r>x<c>.f32, and ftq_r<q3>_<r>x<c>.ftq")
+    ap.add_argument("--out-dir", default="", help="Output directory (defaults to benchmarks/.cache/<model>/<digest>)")
     ap.add_argument("--dist", choices=("gaussian", "outlier"), default="gaussian")
     ap.add_argument("--hadamard", "--rot", action="store_true", help="Enable dual FWHT-128 Hadamard rotation (disabled by default)")
     ap.add_argument("--no-hadamard", "--no-rot", action="store_false", dest="hadamard", help=argparse.SUPPRESS)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--force", action="store_true", help="Regenerate blobs even when manifest.json matches")
     args = ap.parse_args()
 
-    out_dir = pathlib.Path(args.out_dir)
+    shapes = MODEL_SHAPES[args.model]
+    cache_key = _compute_cache_key(args, shapes)
+    if args.out_dir:
+        out_dir = pathlib.Path(args.out_dir)
+    else:
+        cache_root = pathlib.Path(__file__).resolve().parent / ".cache"
+        out_dir = cache_root / args.model / cache_key[:16]
+
+    if not args.force and _verify_manifest(out_dir, cache_key):
+        print(f"[cache hit] {args.model} key={cache_key[:16]} -> {out_dir}")
+        return
+
     out_dir.mkdir(parents=True, exist_ok=True)
     h_flag = 1 if args.hadamard else 0
-    (out_dir / "meta.txt").write_text(
+    meta_path = out_dir / "meta.txt"
+    meta_path.write_text(
         f"model={args.model}\ndist={args.dist}\nhadamard={h_flag}\nrot={h_flag}\n",
         encoding="utf-8",
     )
 
+    generated_files: list[pathlib.Path] = [meta_path]
     t_all = time.perf_counter()
-    shapes = MODEL_SHAPES[args.model]
     for rows, cols in shapes:
         shape_seed = args.seed ^ ((rows * 1000003 + cols * 9176) & 0xFFFFFFFF)
         rng = np.random.default_rng(shape_seed)
@@ -60,6 +132,7 @@ def main() -> None:
 
         w_path = out_dir / f"w_{rows}x{cols}.f32"
         w_np.tofile(w_path)
+        generated_files.append(w_path)
         w_dev = torch.from_numpy(w_np).to("cuda")
 
         print(f"=== {args.model} shape ({rows}, {cols}) ===", flush=True)
@@ -74,10 +147,30 @@ def main() -> None:
             )
             raw = ten.to_bytes()
             out_path.write_bytes(raw)
+            generated_files.append(out_path)
             print(
                 f"  r={q3:2d} ({q3 / 8.0:.3f} bpw) | {len(raw):10d} B | {time.perf_counter() - t0:5.2f} s -> {out_path.name}",
                 flush=True,
             )
+
+    manifest = {
+        "cache_key": cache_key,
+        "model": args.model,
+        "dist": args.dist,
+        "seed": args.seed,
+        "hadamard": h_flag,
+        "files": [
+            {
+                "path": p.name,
+                "size": p.stat().st_size,
+                "sha256": _sha256_file(p),
+            }
+            for p in generated_files
+        ],
+    }
+    tmp_manifest = out_dir / "manifest.json.tmp"
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_manifest, out_dir / "manifest.json")
 
     print(f"Done ({len(shapes)} shapes x {len(UNIQUE_RATES_Q3)} rates) in {time.perf_counter() - t_all:.1f} s")
 

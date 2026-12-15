@@ -3,6 +3,8 @@
 
 cmake_minimum_required(VERSION 3.22)
 project(ftq VERSION 1.0.0 LANGUAGES C CXX)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(FTQCompilerCache)
 
 if(APPLE)
     set(FTQ_DEFAULT_METAL ON)
@@ -17,6 +19,7 @@ option(FTQ_BUILD_TOOLS  "Build ftq-cli tool" ON)
 option(FTQ_ENABLE_METAL "Build Metal backend (macOS Apple Silicon)" ${FTQ_DEFAULT_METAL})
 option(FTQ_ENABLE_CUDA  "Build CUDA backend (NVIDIA GPU)" OFF)
 option(FTQ_VERIFY_I8_OVERFLOW "Scan tensor payloads on load to verify reconstructed INT8 values fit in [-127, 127] when fine_bits >= 1 permits theoretical overflow" OFF)
+option(FTQ_CUDA_LINEINFO "Generate CUDA device line info (-lineinfo)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -240,7 +243,11 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
     if(FTQ_VERIFY_I8_OVERFLOW)
         target_compile_definitions(ftq_cuda PRIVATE FTQ_VERIFY_I8_OVERFLOW=1)
     endif()
-    target_compile_options(ftq_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -lineinfo>)
+    target_compile_options(ftq_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${FTQ_CUDA_LINEINFO}>>:-lineinfo>
+    )
     target_link_libraries(ftq_cuda PRIVATE ${FTQ_GPU_LINK_TARGET})
 endif()
 
@@ -324,6 +331,46 @@ if(FTQ_BUILD_TESTS)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
     endif()
     target_sources(test_ftq PRIVATE ${FTQ_TEST_OBJECTS})
+
+    set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
+    set_tests_properties(test_ftq_cpu_security PROPERTIES LABELS "cpu;full")
+
+    if(TARGET ftq_cuda)
+        set_tests_properties(test_ftq_cuda_core PROPERTIES
+            LABELS "cuda;smoke;full"
+            RESOURCE_LOCK gpu
+        )
+        set_tests_properties(
+            test_ftq_cuda_gemm_matrix
+            test_ftq_cuda_gemm_f32
+            test_ftq_cuda_gemm_i8
+            test_ftq_cuda_moe
+            PROPERTIES
+                LABELS "cuda;full"
+                RESOURCE_LOCK gpu
+        )
+    endif()
+
+    if(TARGET ftq_metal)
+        set_tests_properties(test_ftq_metal PROPERTIES
+            LABELS "metal;full"
+            RESOURCE_LOCK gpu
+        )
+        add_test(NAME test_ftq_metal_smoke COMMAND test_ftq_metal)
+        set_tests_properties(test_ftq_metal_smoke PROPERTIES
+            LABELS "metal;smoke"
+            ENVIRONMENT "FTQ_METAL_SECTION=15f"
+            RESOURCE_LOCK gpu
+        )
+    endif()
+
+    add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec)
+    if(TARGET test_ftq_cuda_core)
+        add_dependencies(ftq_smoke test_ftq_cuda_core)
+    endif()
+    if(TARGET test_ftq_metal)
+        add_dependencies(ftq_smoke test_ftq_metal)
+    endif()
 endif()
 
 set(FTQ_INSTALL_TARGETS)
