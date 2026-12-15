@@ -855,6 +855,112 @@ static __device__ __forceinline__ void init_fine_tables_h2(
     }
 }
 
+static __device__ __forceinline__ float u6_to_f32_fast(unsigned u) {
+    return __uint_as_float(0x4B000000u | u) - 8388608.0f;
+}
+
+static __device__ __forceinline__ float tile_sum_x2(const float2 (&x2)[8]) {
+    return ((x2[0].x + x2[0].y) + (x2[1].x + x2[1].y)) +
+           ((x2[2].x + x2[2].y) + (x2[3].x + x2[3].y)) +
+           ((x2[4].x + x2[4].y) + (x2[5].x + x2[5].y)) +
+           ((x2[6].x + x2[6].y) + (x2[7].x + x2[7].y));
+}
+
+template<int FB_STATIC>
+static __device__ __forceinline__ void dot_tile_x2_fast(
+    const float2 (&x2)[8], const uint32_t *lut_h2,
+    const unsigned (&states)[8], Planes planes, unsigned fb,
+    unsigned lut_shift, unsigned lut_mask,
+    float &coarse, float &low, float &high,
+    bool has_pre_sumx = false, float pre_sumx = 0.0f) {
+    float c0 = 0.0f, c1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        uint32_t h0 = states[i] * 0x61C88647u;
+        float2 w0 = __half22float2(as_half2(lut_h2[(h0 >> lut_shift) & lut_mask] ^ (h0 & 0x80008000u)));
+        c0 = fmaf(w0.x, x2[i].x, fmaf(w0.y, x2[i].y, c0));
+        uint32_t h1 = states[i + 1] * 0x61C88647u;
+        float2 w1 = __half22float2(as_half2(lut_h2[(h1 >> lut_shift) & lut_mask] ^ (h1 & 0x80008000u)));
+        c1 = fmaf(w1.x, x2[i + 1].x, fmaf(w1.y, x2[i + 1].y, c1));
+    }
+    coarse += c0 + c1;
+    if constexpr (FB_STATIC != 0) {
+        if (fb == 0u) return;
+        const float sum_x = (fb >= 2u) ? (has_pre_sumx ? pre_sumx : tile_sum_x2(x2)) : 0.0f;
+        if (fb == 6u) {
+            float f6a = 0.0f, f6b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned v4a = (planes.lo >> (8 * i)) & 255u;
+                const unsigned v2a = (planes.two >> (4 * i)) & 15u;
+                const unsigned c6a0 = (v4a & 15u) | ((v2a & 3u) << 4);
+                const unsigned c6a1 = (v4a >> 4) | ((v2a & 12u) << 2);
+                f6a = fmaf(u6_to_f32_fast(c6a0), x2[i].x, fmaf(u6_to_f32_fast(c6a1), x2[i].y, f6a));
+                const unsigned v4b = (planes.hi >> (8 * i)) & 255u;
+                const unsigned v2b = (planes.two >> (4 * (i + 4))) & 15u;
+                const unsigned c6b0 = (v4b & 15u) | ((v2b & 3u) << 4);
+                const unsigned c6b1 = (v4b >> 4) | ((v2b & 12u) << 2);
+                f6b = fmaf(u6_to_f32_fast(c6b0), x2[i + 4].x, fmaf(u6_to_f32_fast(c6b1), x2[i + 4].y, f6b));
+            }
+            low += fmaf(-63.0f, sum_x, 2.0f * (f6a + f6b));
+            return;
+        }
+        if (fb == 3u) {
+            float f3a = 0.0f, f3b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                const unsigned c0a = ((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2);
+                const unsigned c0b = ((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2);
+                f3a = fmaf(u6_to_f32_fast(c0a), x2[i].x, fmaf(u6_to_f32_fast(c0b), x2[i].y, f3a));
+                const unsigned c1a = ((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2);
+                const unsigned c1b = ((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2);
+                f3b = fmaf(u6_to_f32_fast(c1a), x2[i + 1].x, fmaf(u6_to_f32_fast(c1b), x2[i + 1].y, f3b));
+            }
+            low += fmaf(-7.0f, sum_x, 2.0f * (f3a + f3b));
+            return;
+        }
+        if (fb & 4u) {
+            float f4a = 0.0f, f4b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned id0 = (planes.lo >> (8 * i)) & 255u;
+                f4a = fmaf(u6_to_f32_fast(id0 & 15u), x2[i].x, fmaf(u6_to_f32_fast(id0 >> 4), x2[i].y, f4a));
+                const unsigned id1 = (planes.hi >> (8 * i)) & 255u;
+                f4b = fmaf(u6_to_f32_fast(id1 & 15u), x2[i + 4].x, fmaf(u6_to_f32_fast(id1 >> 4), x2[i + 4].y, f4b));
+            }
+            low += fmaf(-15.0f, sum_x, 2.0f * (f4a + f4b));
+        }
+        if (fb & 2u) {
+            float f2a = 0.0f, f2b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                f2a = fmaf(u6_to_f32_fast((planes.two >> (4 * i)) & 3u), x2[i].x,
+                           fmaf(u6_to_f32_fast((planes.two >> (4 * i + 2)) & 3u), x2[i].y, f2a));
+                f2b = fmaf(u6_to_f32_fast((planes.two >> (4 * (i + 1))) & 3u), x2[i + 1].x,
+                           fmaf(u6_to_f32_fast((planes.two >> (4 * (i + 1) + 2)) & 3u), x2[i + 1].y, f2b));
+            }
+            const float d2 = fmaf(-3.0f, sum_x, 2.0f * (f2a + f2b));
+            if (fb >= 4u) high += d2;
+            else low += d2;
+        }
+        if (fb & 1u) {
+            auto x_sign = [](float xv, unsigned bit) -> float {
+                return __uint_as_float(__float_as_uint(xv) ^ (((~bit) & 1u) << 31));
+            };
+            float f1a = 0.0f, f1b = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i += 2) {
+                f1a += x_sign(x2[i].x, planes.one >> (2 * i));
+                f1a += x_sign(x2[i].y, planes.one >> (2 * i + 1));
+                f1b += x_sign(x2[i + 1].x, planes.one >> (2 * (i + 1)));
+                f1b += x_sign(x2[i + 1].y, planes.one >> (2 * (i + 1) + 1));
+            }
+            if (fb == 1u) low += f1a + f1b;
+            else high += f1a + f1b;
+        }
+    }
+}
+
 template<int FB_STATIC, bool FullTile>
 static __device__ __forceinline__ void dot_tile_f32_fast(
     const float *x, unsigned valid, const uint32_t *lut_h2,
@@ -877,83 +983,7 @@ static __device__ __forceinline__ void dot_tile_f32_fast(
             };
         }
     }
-    float c0 = 0.0f, c1 = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 8; i += 2) {
-        uint32_t h0 = states[i] * 0x61C88647u;
-        float2 w0 = __half22float2(as_half2(lut_h2[(h0 >> w.lut_shift) & w.lut_mask] ^ (h0 & 0x80008000u)));
-        c0 = fmaf(w0.x, x2[i].x, fmaf(w0.y, x2[i].y, c0));
-        uint32_t h1 = states[i + 1] * 0x61C88647u;
-        float2 w1 = __half22float2(as_half2(lut_h2[(h1 >> w.lut_shift) & w.lut_mask] ^ (h1 & 0x80008000u)));
-        c1 = fmaf(w1.x, x2[i + 1].x, fmaf(w1.y, x2[i + 1].y, c1));
-    }
-    coarse += c0 + c1;
-    if constexpr (FB_STATIC != 0) {
-        if (fb == 0u) return;
-        if (fb == 3u) {
-            const float sum_x = ((x2[0].x + x2[0].y) + (x2[1].x + x2[1].y)) +
-                                ((x2[2].x + x2[2].y) + (x2[3].x + x2[3].y)) +
-                                ((x2[4].x + x2[4].y) + (x2[5].x + x2[5].y)) +
-                                ((x2[6].x + x2[6].y) + (x2[7].x + x2[7].y));
-            float f3a = 0.0f, f3b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                const unsigned c0a = ((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2);
-                const unsigned c0b = ((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2);
-                f3a = fmaf(float(c0a), x2[i].x, fmaf(float(c0b), x2[i].y, f3a));
-                const unsigned c1a = ((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2);
-                const unsigned c1b = ((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2);
-                f3b = fmaf(float(c1a), x2[i + 1].x, fmaf(float(c1b), x2[i + 1].y, f3b));
-            }
-            low += fmaf(-7.0f, sum_x, 2.0f * (f3a + f3b));
-            return;
-        }
-        const bool need_sumx = (fb >= 2u);
-        const float sum_x = need_sumx ? (
-            ((x2[0].x + x2[0].y) + (x2[1].x + x2[1].y)) +
-            ((x2[2].x + x2[2].y) + (x2[3].x + x2[3].y)) +
-            ((x2[4].x + x2[4].y) + (x2[5].x + x2[5].y)) +
-            ((x2[6].x + x2[6].y) + (x2[7].x + x2[7].y))) : 0.0f;
-        if (fb & 4u) {
-            float f4a = 0.0f, f4b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                unsigned id0 = (planes.lo >> (8 * i)) & 255u;
-                f4a = fmaf(float(id0 & 15u), x2[i].x, fmaf(float(id0 >> 4), x2[i].y, f4a));
-                unsigned id1 = (planes.hi >> (8 * i)) & 255u;
-                f4b = fmaf(float(id1 & 15u), x2[i + 4].x, fmaf(float(id1 >> 4), x2[i + 4].y, f4b));
-            }
-            low += fmaf(-15.0f, sum_x, 2.0f * (f4a + f4b));
-        }
-        if (fb & 2u) {
-            float f2a = 0.0f, f2b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                f2a = fmaf(float((planes.two >> (4 * i)) & 3u), x2[i].x,
-                           fmaf(float((planes.two >> (4 * i + 2)) & 3u), x2[i].y, f2a));
-                f2b = fmaf(float((planes.two >> (4 * (i + 1))) & 3u), x2[i + 1].x,
-                           fmaf(float((planes.two >> (4 * (i + 1) + 2)) & 3u), x2[i + 1].y, f2b));
-            }
-            const float d2 = fmaf(-3.0f, sum_x, 2.0f * (f2a + f2b));
-            if (fb >= 4u) high += d2;
-            else low += d2;
-        }
-        if (fb & 1u) {
-            auto x_sign = [](float xv, unsigned bit) -> float {
-                return __uint_as_float(__float_as_uint(xv) ^ (((~bit) & 1u) << 31));
-            };
-            float f1a = 0.0f, f1b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                f1a += x_sign(x2[i].x, planes.one >> (2 * i));
-                f1a += x_sign(x2[i].y, planes.one >> (2 * i + 1));
-                f1b += x_sign(x2[i + 1].x, planes.one >> (2 * (i + 1)));
-                f1b += x_sign(x2[i + 1].y, planes.one >> (2 * (i + 1) + 1));
-            }
-            if (fb == 1u) low += f1a + f1b;
-            else high += f1a + f1b;
-        }
-    }
+    dot_tile_x2_fast<FB_STATIC>(x2, lut_h2, states, planes, fb, w.lut_shift, w.lut_mask, coarse, low, high);
 }
 
 template<int FB_STATIC, bool FullTile, class X>
@@ -1080,11 +1110,6 @@ static __device__ __forceinline__ void load_states_halfwarp(
     }
     unsigned half_base = lane & 16u;
     unsigned end0 = ((8u * r + 1u) * nc) >> 3;
-    unsigned wi_min = (end0 - 1u) >> 5;
-    unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
-    unsigned idx1 = wi_min;
-    unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
-    unsigned idx3 = (idx2 + 1u < N) ? (idx2 + 1u) : 0u;
     auto fetch = [&](unsigned idx) -> uint32_t {
         uint32_t lo = __shfl_sync(0xFFFFFFFFu, w_lo, half_base | (idx & 15u));
         if constexpr (NC_STATIC == 0 || NC_STATIC > 32) {
@@ -1093,13 +1118,30 @@ static __device__ __forceinline__ void load_states_halfwarp(
         }
         return lo;
     };
-    uint32_t w0 = fetch(idx0);
-    uint32_t w1 = fetch(idx1);
-    uint32_t w2 = fetch(idx2);
-    if constexpr (NC_STATIC == 40 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
-        // For nc <= 36 and nc == 40, one row spans at most 1 word boundary (d is only 0 or 1), omitting w3.
+    if constexpr (NC_STATIC == 16 || NC_STATIC == 18 || NC_STATIC == 20 || NC_STATIC == 24) {
+        int base_wi_s = (int(end0) - 16) >> 5;
+        unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+        unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+        uint32_t w0 = fetch(idx0);
+        uint32_t w1 = fetch(idx1);
         #pragma unroll
-        for (unsigned i = 0; i < 8u; ++i) {
+        for (unsigned i = 0u; i < 8u; ++i) {
+            unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
+            int wi = int((end_i - 1u) >> 5);
+            bool step = (wi != base_wi_s);
+            uint32_t curr = step ? w1 : w0;
+            states[i] = __funnelshift_r(curr, w0, (32u - end_i) & 31u) & 0xffffu;
+        }
+    } else if constexpr (NC_STATIC == 40 || NC_STATIC == 48 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
+        unsigned wi_min = (end0 - 1u) >> 5;
+        unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
+        unsigned idx1 = wi_min;
+        unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
+        uint32_t w0 = fetch(idx0);
+        uint32_t w1 = fetch(idx1);
+        uint32_t w2 = fetch(idx2);
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
             unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
             unsigned wi = (end_i - 1u) >> 5;
             bool step = (wi != wi_min);
@@ -1108,14 +1150,20 @@ static __device__ __forceinline__ void load_states_halfwarp(
             states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
         }
     } else {
-        uint32_t w3 = fetch(idx3);
+        int base_wi_s = (int(end0) - 16) >> 5;
+        unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+        unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+        unsigned idx2 = (idx1 + 1u < N) ? (idx1 + 1u) : 0u;
+        uint32_t w0 = fetch(idx0);
+        uint32_t w1 = fetch(idx1);
+        uint32_t w2 = fetch(idx2);
         #pragma unroll
-        for (unsigned i = 0; i < 8u; ++i) {
+        for (unsigned i = 0u; i < 8u; ++i) {
             unsigned end_i = ((8u * r + i + 1u) * nc) >> 3;
-            unsigned wi = (end_i - 1u) >> 5;
-            unsigned d = wi - wi_min;
-            uint32_t curr = (d == 0u) ? w1 : ((d == 1u) ? w2 : w3);
-            uint32_t prev = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+            int wi = int((end_i - 1u) >> 5);
+            unsigned d = unsigned(wi - base_wi_s);
+            uint32_t curr = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+            uint32_t prev = (d <= 1u) ? w0 : w1;
             states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
         }
     }
@@ -1130,6 +1178,26 @@ struct TileSmStorage<H2_WARPS, true> {
     uint32_t buf[H2_WARPS][128];
     __device__ __forceinline__ uint32_t *row(unsigned warp) { return buf[warp]; }
 };
+
+template<unsigned LO, unsigned HI>
+static __device__ __forceinline__ uint32_t select_bank_val_u32(
+    unsigned idx, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
+    constexpr unsigned B0 = LO >> 5;
+    constexpr unsigned B1 = (HI - 1u) >> 5;
+    static_assert(B1 - B0 <= 1u, "Interval spans more than 2 32-word banks");
+    if constexpr (B0 == B1) {
+        if constexpr (B0 == 0u) return s0;
+        else if constexpr (B0 == 1u) return s1;
+        else if constexpr (B0 == 2u) return s2;
+        else return s3;
+    } else if constexpr (B0 == 0u) {
+        return (idx < 32u) ? s0 : s1;
+    } else if constexpr (B0 == 1u) {
+        return (idx < 64u) ? s1 : s2;
+    } else {
+        return (idx < 96u) ? s2 : s3;
+    }
+}
 
 // Single warp-coalesced sweep across two consecutive FullTile tiles via warp-private staging SMEM (or register-only shuffle).
 template<int NC_STATIC, int FB_STATIC>
@@ -1197,6 +1265,23 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
         }
         return;
     }
+    if constexpr (NC_STATIC == 32 && FB_STATIC == 6) {
+        const uint32_t *pair_w = base + size_t(first) * 64u + lane;
+        const uint32_t v0 = pair_w[0], v1 = pair_w[32], v2 = pair_w[64], v3 = pair_w[96];
+        const uint32_t x02 = __shfl_xor_sync(full, (lane < 16u) ? v2 : v0, 16);
+        const uint32_t x13 = __shfl_xor_sync(full, (lane < 16u) ? v3 : v1, 16);
+        const uint32_t curr = (lane < 16u) ? v0 : x02;
+        planes = Planes{};
+        planes.lo  = (lane < 16u) ? x02 : v2;
+        planes.hi  = (lane < 16u) ? v1  : x13;
+        planes.two = (lane < 16u) ? x13 : v3;
+        const uint32_t prev = __shfl_sync(full, curr, (lane & 16u) | ((r - 1u) & 15u));
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
+        }
+        return;
+    }
     if constexpr ((NC_STATIC == 36 || NC_STATIC == 40) && FB_STATIC == 2) {
         constexpr unsigned N = unsigned(NC_STATIC >> 1);
         constexpr unsigned TW = N + 16u;
@@ -1250,63 +1335,139 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
     if constexpr (TW2 > 64u) v2 = (TW2 >= 96u || (64u + lane) < TW2) ? pair_base[64u + lane] : 0u;
     if constexpr (TW2 > 96u) v3 = (TW2 >= 128u || (96u + lane) < TW2) ? pair_base[96u + lane] : 0u;
 
-    auto fetch = [&](unsigned idx) -> uint32_t {
-        if constexpr (TW2 <= 32u) {
-            return __shfl_sync(full, v0, idx & 31u);
-        } else if constexpr (TW2 <= 64u) {
-            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
-            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
-            return (idx < 32u) ? r0 : r1;
-        } else if constexpr (TW2 <= 96u) {
-            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
-            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
-            const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
-            return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
+    const bool is_t1 = (lane >= 16u);
+    auto fetch_pair = [&](auto t0_lo_tag, auto t0_hi_tag, auto t1_lo_tag, auto t1_hi_tag,
+                          unsigned idx0, unsigned idx1) -> uint32_t {
+        constexpr unsigned T0_LO = decltype(t0_lo_tag)::value;
+        constexpr unsigned T0_HI = decltype(t0_hi_tag)::value;
+        constexpr unsigned T1_LO = decltype(t1_lo_tag)::value;
+        constexpr unsigned T1_HI = decltype(t1_hi_tag)::value;
+        constexpr bool u0_0 = (T0_LO < 32u) && (T0_HI > 0u);
+        constexpr bool u0_1 = (T0_LO < 64u) && (T0_HI > 32u);
+        constexpr bool u0_2 = (T0_LO < 96u) && (T0_HI > 64u);
+        constexpr bool u0_3 = (T0_HI > 96u);
+        constexpr bool u1_0 = (T1_LO < 32u) && (T1_HI > 0u);
+        constexpr bool u1_1 = (T1_LO < 64u) && (T1_HI > 32u);
+        constexpr bool u1_2 = (T1_LO < 96u) && (T1_HI > 64u);
+        constexpr bool u1_3 = (T1_HI > 96u);
+        uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
+        if constexpr (u0_0 || u1_0) {
+            const unsigned sl = (u0_0 && u1_0) ? ((is_t1 ? idx1 : idx0) & 31u)
+                                               : ((u0_0 ? idx0 : idx1) & 31u);
+            s0 = __shfl_sync(full, v0, sl);
+        }
+        if constexpr (TW2 > 32u && (u0_1 || u1_1)) {
+            const unsigned sl = (u0_1 && u1_1) ? ((is_t1 ? idx1 : idx0) & 31u)
+                                               : ((u0_1 ? idx0 : idx1) & 31u);
+            s1 = __shfl_sync(full, v1, sl);
+        }
+        if constexpr (TW2 > 64u && (u0_2 || u1_2)) {
+            const unsigned sl = (u0_2 && u1_2) ? ((is_t1 ? idx1 : idx0) & 31u)
+                                               : ((u0_2 ? idx0 : idx1) & 31u);
+            s2 = __shfl_sync(full, v2, sl);
+        }
+        if constexpr (TW2 > 96u && (u0_3 || u1_3)) {
+            const unsigned sl = (u0_3 && u1_3) ? ((is_t1 ? idx1 : idx0) & 31u)
+                                               : ((u0_3 ? idx0 : idx1) & 31u);
+            s3 = __shfl_sync(full, v3, sl);
+        }
+        const uint32_t r0 = select_bank_val_u32<T0_LO, T0_HI>(idx0, s0, s1, s2, s3);
+        const uint32_t r1 = select_bank_val_u32<T1_LO, T1_HI>(idx1, s0, s1, s2, s3);
+        return is_t1 ? r1 : r0;
+    };
+    auto fetch_t1 = [&](auto t1_lo_tag, auto t1_hi_tag, unsigned idx1) -> uint32_t {
+        constexpr unsigned T1_LO = decltype(t1_lo_tag)::value;
+        constexpr unsigned T1_HI = decltype(t1_hi_tag)::value;
+        constexpr unsigned B0 = T1_LO >> 5;
+        constexpr unsigned B1 = (T1_HI - 1u) >> 5;
+        static_assert(B1 - B0 <= 1u, "T1 interval spans more than 2 banks");
+        auto bank_v = [&](unsigned b) -> uint32_t {
+            if (b == 0u) return __shfl_sync(full, v0, idx1 & 31u);
+            if (b == 1u) return __shfl_sync(full, v1, idx1 & 31u);
+            if (b == 2u) return __shfl_sync(full, v2, idx1 & 31u);
+            return __shfl_sync(full, v3, idx1 & 31u);
+        };
+        if constexpr (B0 == B1) {
+            return bank_v(B0);
         } else {
-            const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
-            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
-            const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
-            const uint32_t r3 = __shfl_sync(full, v3, idx & 31u);
-            if (idx < 64u) return (idx < 32u) ? r0 : r1;
-            return (idx < 96u) ? r2 : r3;
+            const uint32_t a = bank_v(B0);
+            const uint32_t b = bank_v(B1);
+            return (idx1 < 32u * (B0 + 1u)) ? a : b;
         }
     };
 
-    const unsigned tile_off = (lane >> 4) * TW;
     planes = Planes{};
     if constexpr (FB_STATIC != 0) {
-        unsigned f_off = tile_off + N;
+        constexpr unsigned F4_0 = N;
+        constexpr unsigned F4_1 = TW + N;
         if constexpr ((FB_STATIC & 4) != 0) {
-            planes.lo = fetch(f_off + r);
-            planes.hi = fetch(f_off + 16u + r);
-            f_off += 32u;
+            planes.lo = fetch_pair(
+                std::integral_constant<unsigned, F4_0>{}, std::integral_constant<unsigned, F4_0 + 16u>{},
+                std::integral_constant<unsigned, F4_1>{}, std::integral_constant<unsigned, F4_1 + 16u>{},
+                F4_0 + r, F4_1 + r);
+            planes.hi = fetch_pair(
+                std::integral_constant<unsigned, F4_0 + 16u>{}, std::integral_constant<unsigned, F4_0 + 32u>{},
+                std::integral_constant<unsigned, F4_1 + 16u>{}, std::integral_constant<unsigned, F4_1 + 32u>{},
+                F4_0 + 16u + r, F4_1 + 16u + r);
         }
+        constexpr unsigned F2_0 = F4_0 + ((FB_STATIC & 4) ? 32u : 0u);
+        constexpr unsigned F2_1 = F4_1 + ((FB_STATIC & 4) ? 32u : 0u);
         if constexpr ((FB_STATIC & 2) != 0) {
-            planes.two = fetch(f_off + r);
-            f_off += 16u;
+            planes.two = fetch_pair(
+                std::integral_constant<unsigned, F2_0>{}, std::integral_constant<unsigned, F2_0 + 16u>{},
+                std::integral_constant<unsigned, F2_1>{}, std::integral_constant<unsigned, F2_1 + 16u>{},
+                F2_0 + r, F2_1 + r);
         }
+        constexpr unsigned F1_0 = F2_0 + ((FB_STATIC & 2) ? 16u : 0u);
+        constexpr unsigned F1_1 = F2_1 + ((FB_STATIC & 2) ? 16u : 0u);
         if constexpr ((FB_STATIC & 1) != 0) {
-            const uint32_t ow = fetch(f_off + (r >> 1));
+            const uint32_t ow = fetch_pair(
+                std::integral_constant<unsigned, F1_0>{}, std::integral_constant<unsigned, F1_0 + 8u>{},
+                std::integral_constant<unsigned, F1_1>{}, std::integral_constant<unsigned, F1_1 + 8u>{},
+                F1_0 + (r >> 1), F1_1 + (r >> 1));
             planes.one = (r & 1u) ? (ow >> 16) : (ow & 0xffffu);
         }
     }
     if constexpr (NC_STATIC == 32) {
-        const uint32_t curr = fetch(tile_off + r);
-        const uint32_t prev = fetch(tile_off + ((r - 1u) & 15u));
+        const uint32_t c1 = fetch_t1(
+            std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + 16u>{},
+            TW + r);
+        const uint32_t curr = is_t1 ? c1 : v0;
+        const uint32_t prev = __shfl_sync(full, curr, (lane & 16u) | ((r - 1u) & 15u));
         #pragma unroll
         for (unsigned i = 0u; i < 8u; ++i) {
             states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
         }
     } else {
         const unsigned end0 = ((8u * r + 1u) * unsigned(NC_STATIC)) >> 3;
-        const unsigned wi_min = (end0 - 1u) >> 5;
-        const unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
-        const unsigned idx1 = wi_min;
-        const unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
-        const uint32_t w0 = fetch(tile_off + idx0);
-        const uint32_t w1 = fetch(tile_off + idx1);
-        const uint32_t w2 = fetch(tile_off + idx2);
-        if constexpr (NC_STATIC <= 36 || NC_STATIC == 40) {
+        auto fp_c = [&](unsigned c_idx) -> uint32_t {
+            return fetch_pair(
+                std::integral_constant<unsigned, 0u>{}, std::integral_constant<unsigned, N>{},
+                std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N>{},
+                c_idx, TW + c_idx);
+        };
+        if constexpr (NC_STATIC == 16 || NC_STATIC == 18 || NC_STATIC == 20 || NC_STATIC == 24) {
+            const int base_wi_s = (int(end0) - 16) >> 5;
+            const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+            const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+            const uint32_t w0 = fp_c(idx0);
+            const uint32_t w1 = fp_c(idx1);
+            #pragma unroll
+            for (unsigned i = 0u; i < 8u; ++i) {
+                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
+                const int wi = int((end_i - 1u) >> 5);
+                const bool step = (wi != base_wi_s);
+                const uint32_t curr = step ? w1 : w0;
+                states[i] = __funnelshift_r(curr, w0, (32u - end_i) & 31u) & 0xffffu;
+            }
+        } else if constexpr (NC_STATIC == 40 || NC_STATIC == 48 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
+            const unsigned wi_min = (end0 - 1u) >> 5;
+            const unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
+            const unsigned idx1 = wi_min;
+            const unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
+            const uint32_t w0 = fp_c(idx0);
+            const uint32_t w1 = fp_c(idx1);
+            const uint32_t w2 = fp_c(idx2);
             #pragma unroll
             for (unsigned i = 0u; i < 8u; ++i) {
                 const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
@@ -1317,15 +1478,20 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
                 states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
             }
         } else {
-            const unsigned idx3 = (idx2 + 1u < N) ? (idx2 + 1u) : 0u;
-            const uint32_t w3 = fetch(tile_off + idx3);
+            const int base_wi_s = (int(end0) - 16) >> 5;
+            const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+            const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+            const unsigned idx2 = (idx1 + 1u < N) ? (idx1 + 1u) : 0u;
+            const uint32_t w0 = fp_c(idx0);
+            const uint32_t w1 = fp_c(idx1);
+            const uint32_t w2 = fp_c(idx2);
             #pragma unroll
             for (unsigned i = 0u; i < 8u; ++i) {
                 const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
-                const unsigned wi = (end_i - 1u) >> 5;
-                const unsigned d = wi - wi_min;
-                const uint32_t curr = (d == 0u) ? w1 : ((d == 1u) ? w2 : w3);
-                const uint32_t prev = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+                const int wi = int((end_i - 1u) >> 5);
+                const unsigned d = unsigned(wi - base_wi_s);
+                const uint32_t curr = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
+                const uint32_t prev = (d <= 1u) ? w0 : w1;
                 states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
             }
         }

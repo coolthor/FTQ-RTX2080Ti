@@ -936,23 +936,31 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                     return (idx < 96u) ? r2 : r3;
                                 }
                             };
-                            auto emit_tile = [&](auto lo_tag, auto hi_tag, uint32_t w_lane, unsigned f_base, unsigned tc_rel) {
+                            auto emit_tile = [&](auto f_base_tag, uint32_t w_lane, unsigned tc_rel) {
+                                constexpr unsigned F_BASE = decltype(f_base_tag)::value;
+                                constexpr unsigned F2_BASE = F_BASE + ((FB & 4) ? 32u : 0u);
+                                [[maybe_unused]] constexpr unsigned F1_BASE = F2_BASE + ((FB & 2) ? 16u : 0u);
                                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                                 {
                                     FineRowWords fr0{};
                                     if constexpr (FB != 0) {
-                                        unsigned f_off = f_base;
                                         if constexpr ((FB & 4) != 0) {
-                                            fr0.lh_lo = fetch_span(lo_tag, hi_tag, f_off + gid);
-                                            fr0.lh_hi = fetch_span(lo_tag, hi_tag, f_off + 16u + gid);
-                                            f_off += 32u;
+                                            fr0.lh_lo = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE>{},
+                                                std::integral_constant<unsigned, F_BASE + 8u>{}, F_BASE + gid);
+                                            fr0.lh_hi = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 16u>{},
+                                                std::integral_constant<unsigned, F_BASE + 24u>{}, F_BASE + 16u + gid);
                                         }
                                         if constexpr ((FB & 2) != 0) {
-                                            fr0.two = fetch_span(lo_tag, hi_tag, f_off + gid);
-                                            f_off += 16u;
+                                            fr0.two = fetch_span(
+                                                std::integral_constant<unsigned, F2_BASE>{},
+                                                std::integral_constant<unsigned, F2_BASE + 8u>{}, F2_BASE + gid);
                                         }
                                         if constexpr ((FB & 1) != 0) {
-                                            const uint32_t ow0 = fetch_span(lo_tag, hi_tag, f_off + (gid >> 1));
+                                            const uint32_t ow0 = fetch_span(
+                                                std::integral_constant<unsigned, F1_BASE>{},
+                                                std::integral_constant<unsigned, F1_BASE + 4u>{}, F1_BASE + (gid >> 1));
                                             fr0.one = (gid & 1u) ? (ow0 >> 16) : (ow0 & 0xffffu);
                                         }
                                     }
@@ -962,18 +970,23 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                 {
                                     FineRowWords fr1{};
                                     if constexpr (FB != 0) {
-                                        unsigned f_off = f_base;
                                         if constexpr ((FB & 4) != 0) {
-                                            fr1.lh_lo = fetch_span(lo_tag, hi_tag, f_off + 8u + gid);
-                                            fr1.lh_hi = fetch_span(lo_tag, hi_tag, f_off + 24u + gid);
-                                            f_off += 32u;
+                                            fr1.lh_lo = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 8u>{},
+                                                std::integral_constant<unsigned, F_BASE + 16u>{}, F_BASE + 8u + gid);
+                                            fr1.lh_hi = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 24u>{},
+                                                std::integral_constant<unsigned, F_BASE + 32u>{}, F_BASE + 24u + gid);
                                         }
                                         if constexpr ((FB & 2) != 0) {
-                                            fr1.two = fetch_span(lo_tag, hi_tag, f_off + 8u + gid);
-                                            f_off += 16u;
+                                            fr1.two = fetch_span(
+                                                std::integral_constant<unsigned, F2_BASE + 8u>{},
+                                                std::integral_constant<unsigned, F2_BASE + 16u>{}, F2_BASE + 8u + gid);
                                         }
                                         if constexpr ((FB & 1) != 0) {
-                                            const uint32_t ow1 = fetch_span(lo_tag, hi_tag, f_off + ((gid + 8u) >> 1));
+                                            const uint32_t ow1 = fetch_span(
+                                                std::integral_constant<unsigned, F1_BASE + 4u>{},
+                                                std::integral_constant<unsigned, F1_BASE + 8u>{}, F1_BASE + ((gid + 8u) >> 1));
                                             fr1.one = (gid & 1u) ? (ow1 >> 16) : (ow1 & 0xffffu);
                                         }
                                     }
@@ -982,13 +995,18 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                 }
                                 run_mma_tile(a0, a1, a2, a3, tc_rel);
                             };
-                            emit_tile(std::integral_constant<unsigned, N_C>{}, std::integral_constant<unsigned, TW>{},
-                                      v0, N_C, tc2 - tc_beg);
-                            const uint32_t w_lane1 = fetch_span(
-                                std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW2>{},
-                                min(TW + lane, TW2 - 1u));
-                            emit_tile(std::integral_constant<unsigned, TW + N_C>{}, std::integral_constant<unsigned, TW2>{},
-                                      w_lane1, TW + N_C, tc2 - tc_beg + 1u);
+                            emit_tile(std::integral_constant<unsigned, N_C>{}, v0, tc2 - tc_beg);
+                            uint32_t w_lane1 = 0u;
+                            if constexpr (TW == 32u && N_C <= 32u) {
+                                w_lane1 = v1;
+                            } else if constexpr (TW == 64u && N_C <= 32u) {
+                                w_lane1 = v2;
+                            } else {
+                                w_lane1 = fetch_span(
+                                    std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N_C>{},
+                                    min(TW + lane, TW + N_C - 1u));
+                            }
+                            emit_tile(std::integral_constant<unsigned, TW + N_C>{}, w_lane1, tc2 - tc_beg + 1u);
                             continue;
                         }
                     }
