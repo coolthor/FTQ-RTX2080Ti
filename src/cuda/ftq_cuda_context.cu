@@ -296,7 +296,7 @@ bool check_fp16_mma_safe(const ftq_internal::PairLutF32 &precise, const TileRowR
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
 ftq_status probe_actual_i8_overflow(const ftq_cuda_tensor &w, bool *out_ovf) {
     *out_ovf = false;
-    if (w.i8_grid_mode == i8_grid_none_eligible || !w.lut_i8_u16.p || !w.may_have_i8_grid_overflow) {
+    if (w.i8_grid_mode == i8_grid_none_eligible || !w.lut_i8_u16_ptr || !w.may_have_i8_grid_overflow) {
         return FTQ_OK;
     }
     Buffer<int> d_ovf;
@@ -323,13 +323,13 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
         static constexpr uint8_t kKinds[4] = {
             FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, FTQ_LUT_FP16_512
         };
-        std::vector<std::unique_ptr<BuiltinLutCacheEntry>> created;
+        std::vector<std::shared_ptr<BuiltinLutCacheEntry>> created;
         created.reserve(4);
         for (uint32_t k = 0; k < 4u; ++k) {
             uint8_t lk = kKinds[k];
             const void *raw = ftq_builtin_lut_resolve(lk, FTQ_LUT_ID_GAUSS_FIB, FTQ_LUT_VER_V1);
             if (!raw) return FTQ_ERROR_UNSUPPORTED;
-            std::unique_ptr<BuiltinLutCacheEntry> e(new(std::nothrow) BuiltinLutCacheEntry{});
+            std::shared_ptr<BuiltinLutCacheEntry> e(new(std::nothrow) BuiltinLutCacheEntry{});
             if (!e) return FTQ_ERROR_OUT_OF_MEMORY;
             e->lut_kind = lk;
             e->lut_id = FTQ_LUT_ID_GAUSS_FIB;
@@ -357,6 +357,7 @@ ftq_status ensure_builtin_lut_cache(ftq_cuda_ctx *ctx) {
             if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(e->lut_i8_u16.upload(lut_i8, i8_entries));
             created.push_back(std::move(e));
         }
+        FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
         ctx->builtin_luts = std::move(created);
     }
     return FTQ_OK;
@@ -369,6 +370,49 @@ ftq_status get_builtin_lut_entry(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t l
     FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
     std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
     *out_entry = ctx->builtin_luts[lut_kind].get();
+    return FTQ_OK;
+}
+
+ftq_status get_builtin_lut_entry_shared(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version,
+                                        std::shared_ptr<const BuiltinLutCacheEntry> *out_entry) {
+    out_entry->reset();
+    if (lut_id != FTQ_LUT_ID_GAUSS_FIB || lut_version != FTQ_LUT_VER_V1 || lut_kind > 3u) return FTQ_OK;
+    FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
+    std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
+    *out_entry = ctx->builtin_luts[lut_kind];
+    return FTQ_OK;
+}
+
+static ftq_status populate_tensor_luts(ftq_cuda_ctx *ctx, const ftq_format *fmt, const void *raw_lut,
+                                       const ftq_internal::PairLutF32 &precise, ftq_cuda_tensor *w) {
+    if (!(fmt->flags & FTQ_FLAG_CUSTOM_LUT)) {
+        std::shared_ptr<const BuiltinLutCacheEntry> be;
+        FTQ_RETURN_IF_ERROR(get_builtin_lut_entry_shared(ctx, fmt->lut_kind, fmt->lut_id, fmt->lut_version, &be));
+        if (be != nullptr) {
+            w->builtin_lut = std::move(be);
+            w->precise_ptr = w->builtin_lut->precise.p;
+            w->lut_h2_ptr = w->builtin_lut->lut_h2.p;
+            w->lut_i8_u16_ptr = w->builtin_lut->lut_i8_u16.p;
+            w->lut_shift = w->builtin_lut->lut_shift;
+            w->lut_mask = w->builtin_lut->lut_mask;
+            return FTQ_OK;
+        }
+    }
+    float2 pairs[FTQ_LUT_MAX_ENTRIES];
+    for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
+    FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
+    uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
+    ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, raw_lut, lut_h2, &entries);
+    FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
+    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
+    uint32_t i8_entries = 0u;
+    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(fmt->lut_kind, fmt->lut_id, fmt->lut_version, raw_lut, lut_i8, &i8_entries));
+    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
+    w->precise_ptr = w->precise.p;
+    w->lut_h2_ptr = w->lut_h2.p;
+    w->lut_i8_u16_ptr = w->lut_i8_u16.p;
+    w->lut_shift = precise.shift;
+    w->lut_mask = precise.mask;
     return FTQ_OK;
 }
 
@@ -531,18 +575,7 @@ ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cu
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32(t, precise);
     w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
-    float2 pairs[FTQ_LUT_MAX_ENTRIES];
-    for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
-    FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
-    uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
-    ftq_internal::resolve_lut_half2_u32(t->fmt.lut_kind, t->lut, lut_h2, &entries);
-    FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
-    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
-    uint32_t i8_entries = 0u;
-    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(t->fmt.lut_kind, t->fmt.lut_id, t->fmt.lut_version, t->lut, lut_i8, &i8_entries));
-    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
-    w->lut_shift = precise.shift;
-    w->lut_mask = precise.mask;
+    FTQ_RETURN_IF_ERROR(populate_tensor_luts(ctx, &t->fmt, t->lut, precise, w.get()));
     if (t->fmt.flags & FTQ_FLAG_ROT_IN_128) FTQ_RETURN_IF_ERROR(w->signs_in.upload(t->signs_in, w->pc / 8));
     if (t->fmt.flags & FTQ_FLAG_ROT_OUT_128) FTQ_RETURN_IF_ERROR(w->signs_out.upload(t->signs_out, w->pr / 8));
     w->payload_ptr = w->payload.p;
@@ -735,18 +768,7 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise);
     w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
-    float2 pairs[FTQ_LUT_MAX_ENTRIES];
-    for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
-    FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
-    uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES], entries;
-    ftq_internal::resolve_lut_half2_u32(fmt->lut_kind, h_lut_ptr, lut_h2, &entries);
-    FTQ_RETURN_IF_ERROR(w->lut_h2.upload(lut_h2, entries));
-    uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
-    uint32_t i8_entries = 0u;
-    FTQ_RETURN_IF_ERROR(resolve_lut_i8_u16(fmt->lut_kind, fmt->lut_id, fmt->lut_version, h_lut_ptr, lut_i8, &i8_entries));
-    if (i8_entries > 0u) FTQ_RETURN_IF_ERROR(w->lut_i8_u16.upload(lut_i8, i8_entries));
-    w->lut_shift = precise.shift;
-    w->lut_mask = precise.mask;
+    FTQ_RETURN_IF_ERROR(populate_tensor_luts(ctx, fmt, h_lut_ptr, precise, w.get()));
     w->may_have_i8_grid_overflow = false;
     w->has_actual_i8_overflow = false;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
@@ -832,7 +854,7 @@ void ftq_cuda_tensor_destroy(ftq_cuda_tensor *w) {
 
 int ftq_cuda_tensor_is_w8a8_eligible(const ftq_cuda_tensor *w) {
     return (w && w->sm_major >= 8 && w->i8_grid_mode == i8_grid_all_eligible &&
-            w->lut_i8_u16.p != nullptr && !w->has_actual_i8_overflow) ? 1 : 0;
+            w->lut_i8_u16_ptr != nullptr && !w->has_actual_i8_overflow) ? 1 : 0;
 }
 
 } // extern "C"

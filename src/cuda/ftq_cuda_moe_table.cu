@@ -1236,16 +1236,18 @@ int ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl) {
 }
 
 ftq_status ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
-    if (!tbl || !out_d_ptr) return FTQ_ERROR_INVALID_ARG;
+    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
     *out_d_ptr = nullptr;
+    if (!tbl) return FTQ_ERROR_INVALID_ARG;
     if (!tbl->shared_rot_in || !tbl->shared_signs_in) return FTQ_ERROR_UNSUPPORTED;
     *out_d_ptr = tbl->shared_signs_in;
     return FTQ_OK;
 }
 
 ftq_status ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl, const uint8_t **out_d_ptr) {
-    if (!tbl || !out_d_ptr) return FTQ_ERROR_INVALID_ARG;
+    if (!out_d_ptr) return FTQ_ERROR_INVALID_ARG;
     *out_d_ptr = nullptr;
+    if (!tbl) return FTQ_ERROR_INVALID_ARG;
     if (!tbl->shared_rot_out || !tbl->shared_signs_out) return FTQ_ERROR_UNSUPPORTED;
     *out_d_ptr = tbl->shared_signs_out;
     return FTQ_OK;

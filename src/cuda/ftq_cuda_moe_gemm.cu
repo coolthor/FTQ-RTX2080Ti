@@ -725,6 +725,27 @@ __device__ __forceinline__ void moe_write_y_f32(
     d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = val;
 }
 
+__device__ __forceinline__ void f16_cp_async_cg_16(void *smem_dst, const void *gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<uint4 *>(smem_dst) = *reinterpret_cast<const uint4 *>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ void f16_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void f16_cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
 template<int NC, int FB, int M_TILE>
 __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_mma_kernel(
     const Weights *d_experts, const unsigned *d_expert_pr, const uint8_t * const *d_signs_in,
@@ -777,43 +798,52 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
     const unsigned nx_row = (x_is_sorted && d_signs_in[td.slot]) ? w.pc : cols;
     const bool fast_x16 = (nx_row == w.pc) && ((x16_stride & 7u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(d_x16) & 15u) == 0u);
-    auto load_x16_u4 = [&](size_t x_row_idx, unsigned col_off) -> uint4 {
-        if (col_off >= nx_row) return make_uint4(0u, 0u, 0u, 0u);
+    auto load_x16_to_smem = [&](uint32_t *dst, size_t x_row_idx, unsigned col_off) {
+        if (col_off >= nx_row) {
+            *reinterpret_cast<uint4 *>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
         const uint16_t *xp = d_x16 + x_row_idx * x16_stride + col_off;
         if (fast_x16 || (col_off + 8u <= nx_row && (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
-            return *reinterpret_cast<const uint4 *>(xp);
+            f16_cp_async_cg_16(dst, xp);
+            return;
         }
         uint16_t arr[8];
         #pragma unroll
         for (unsigned q = 0u; q < 8u; ++q) arr[q] = (col_off + q < nx_row) ? xp[q] : 0u;
-        return *reinterpret_cast<const uint4 *>(arr);
+        *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(arr);
     };
     auto load_b = [&](unsigned stage, unsigned k0) {
         if constexpr (M_TILE == 32) {
             const unsigned b_row = tid >> 3;
             const unsigned b_seg = tid & 7u;
-            const uint4 bv = (b_row < td.count)
-                ? load_x16_u4(sm_x_rows[b_row], k0 + b_seg * 8u)
-                : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][(b_seg ^ (b_row & 7u)) * 4u]) = bv;
+            uint32_t *dst = &sm_b[stage][b_row][(b_seg ^ (b_row & 7u)) * 4u];
+            if (b_row < td.count) {
+                load_x16_to_smem(dst, sm_x_rows[b_row], k0 + b_seg * 8u);
+            } else {
+                *reinterpret_cast<uint4 *>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
         } else {
             const unsigned b_row = tid >> 2;
             const unsigned b_seg = tid & 3u;
-            uint4 bv0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 bv1 = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t *dst0 = &sm_b[stage][b_row][((b_seg * 2u) ^ (b_row & 7u)) * 4u];
+            uint32_t *dst1 = &sm_b[stage][b_row][((b_seg * 2u + 1u) ^ (b_row & 7u)) * 4u];
             if (b_row < td.count) {
                 const size_t x_row_idx = sm_x_rows[b_row];
                 const unsigned col0 = k0 + b_seg * 16u;
-                bv0 = load_x16_u4(x_row_idx, col0);
-                bv1 = load_x16_u4(x_row_idx, col0 + 8u);
+                load_x16_to_smem(dst0, x_row_idx, col0);
+                load_x16_to_smem(dst1, x_row_idx, col0 + 8u);
+            } else {
+                *reinterpret_cast<uint4 *>(dst0) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(dst1) = make_uint4(0u, 0u, 0u, 0u);
             }
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u) ^ (b_row & 7u)) * 4u]) = bv0;
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u + 1u) ^ (b_row & 7u)) * 4u]) = bv1;
         }
+        f16_cp_async_commit();
     };
 
     unsigned cur = 0u;
     load_b(0u, 0u);
+    f16_cp_async_wait_all();
     __syncthreads();
 
     const bool active_n = (tr * 16u < ny);
@@ -936,23 +966,31 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                     return (idx < 96u) ? r2 : r3;
                                 }
                             };
-                            auto emit_tile = [&](auto lo_tag, auto hi_tag, uint32_t w_lane, unsigned f_base, unsigned tc_rel) {
+                            auto emit_tile = [&](auto f_base_tag, uint32_t w_lane, unsigned tc_rel) {
+                                constexpr unsigned F_BASE = decltype(f_base_tag)::value;
+                                constexpr unsigned F2_BASE = F_BASE + ((FB & 4) ? 32u : 0u);
+                                [[maybe_unused]] constexpr unsigned F1_BASE = F2_BASE + ((FB & 2) ? 16u : 0u);
                                 uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
                                 {
                                     FineRowWords fr0{};
                                     if constexpr (FB != 0) {
-                                        unsigned f_off = f_base;
                                         if constexpr ((FB & 4) != 0) {
-                                            fr0.lh_lo = fetch_span(lo_tag, hi_tag, f_off + gid);
-                                            fr0.lh_hi = fetch_span(lo_tag, hi_tag, f_off + 16u + gid);
-                                            f_off += 32u;
+                                            fr0.lh_lo = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE>{},
+                                                std::integral_constant<unsigned, F_BASE + 8u>{}, F_BASE + gid);
+                                            fr0.lh_hi = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 16u>{},
+                                                std::integral_constant<unsigned, F_BASE + 24u>{}, F_BASE + 16u + gid);
                                         }
                                         if constexpr ((FB & 2) != 0) {
-                                            fr0.two = fetch_span(lo_tag, hi_tag, f_off + gid);
-                                            f_off += 16u;
+                                            fr0.two = fetch_span(
+                                                std::integral_constant<unsigned, F2_BASE>{},
+                                                std::integral_constant<unsigned, F2_BASE + 8u>{}, F2_BASE + gid);
                                         }
                                         if constexpr ((FB & 1) != 0) {
-                                            const uint32_t ow0 = fetch_span(lo_tag, hi_tag, f_off + (gid >> 1));
+                                            const uint32_t ow0 = fetch_span(
+                                                std::integral_constant<unsigned, F1_BASE>{},
+                                                std::integral_constant<unsigned, F1_BASE + 4u>{}, F1_BASE + (gid >> 1));
                                             fr0.one = (gid & 1u) ? (ow0 >> 16) : (ow0 & 0xffffu);
                                         }
                                     }
@@ -962,18 +1000,23 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                 {
                                     FineRowWords fr1{};
                                     if constexpr (FB != 0) {
-                                        unsigned f_off = f_base;
                                         if constexpr ((FB & 4) != 0) {
-                                            fr1.lh_lo = fetch_span(lo_tag, hi_tag, f_off + 8u + gid);
-                                            fr1.lh_hi = fetch_span(lo_tag, hi_tag, f_off + 24u + gid);
-                                            f_off += 32u;
+                                            fr1.lh_lo = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 8u>{},
+                                                std::integral_constant<unsigned, F_BASE + 16u>{}, F_BASE + 8u + gid);
+                                            fr1.lh_hi = fetch_span(
+                                                std::integral_constant<unsigned, F_BASE + 24u>{},
+                                                std::integral_constant<unsigned, F_BASE + 32u>{}, F_BASE + 24u + gid);
                                         }
                                         if constexpr ((FB & 2) != 0) {
-                                            fr1.two = fetch_span(lo_tag, hi_tag, f_off + 8u + gid);
-                                            f_off += 16u;
+                                            fr1.two = fetch_span(
+                                                std::integral_constant<unsigned, F2_BASE + 8u>{},
+                                                std::integral_constant<unsigned, F2_BASE + 16u>{}, F2_BASE + 8u + gid);
                                         }
                                         if constexpr ((FB & 1) != 0) {
-                                            const uint32_t ow1 = fetch_span(lo_tag, hi_tag, f_off + ((gid + 8u) >> 1));
+                                            const uint32_t ow1 = fetch_span(
+                                                std::integral_constant<unsigned, F1_BASE + 4u>{},
+                                                std::integral_constant<unsigned, F1_BASE + 8u>{}, F1_BASE + ((gid + 8u) >> 1));
                                             fr1.one = (gid & 1u) ? (ow1 >> 16) : (ow1 & 0xffffu);
                                         }
                                     }
@@ -982,13 +1025,18 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                                 }
                                 run_mma_tile(a0, a1, a2, a3, tc_rel);
                             };
-                            emit_tile(std::integral_constant<unsigned, N_C>{}, std::integral_constant<unsigned, TW>{},
-                                      v0, N_C, tc2 - tc_beg);
-                            const uint32_t w_lane1 = fetch_span(
-                                std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW2>{},
-                                min(TW + lane, TW2 - 1u));
-                            emit_tile(std::integral_constant<unsigned, TW + N_C>{}, std::integral_constant<unsigned, TW2>{},
-                                      w_lane1, TW + N_C, tc2 - tc_beg + 1u);
+                            emit_tile(std::integral_constant<unsigned, N_C>{}, v0, tc2 - tc_beg);
+                            uint32_t w_lane1 = 0u;
+                            if constexpr (TW == 32u && N_C <= 32u) {
+                                w_lane1 = v1;
+                            } else if constexpr (TW == 64u && N_C <= 32u) {
+                                w_lane1 = v2;
+                            } else {
+                                w_lane1 = fetch_span(
+                                    std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N_C>{},
+                                    min(TW + lane, TW + N_C - 1u));
+                            }
+                            emit_tile(std::integral_constant<unsigned, TW + N_C>{}, w_lane1, tc2 - tc_beg + 1u);
                             continue;
                         }
                     }
@@ -1030,6 +1078,7 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                 }
             }
             if (k0 + 64u < w.pc) {
+                f16_cp_async_wait_all();
                 __syncthreads();
                 cur = next;
             }

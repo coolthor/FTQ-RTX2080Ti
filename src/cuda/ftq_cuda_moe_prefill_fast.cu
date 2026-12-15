@@ -279,33 +279,45 @@ __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 
             return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
         }
     };
-    auto tile = [&](auto lo_tag, auto hi_tag, uint32_t w_lane, unsigned f_base, uint32_t &o0, uint32_t &o1) {
+    auto tile = [&](auto f_base_tag, uint32_t w_lane, uint32_t &o0, uint32_t &o1) {
+        constexpr unsigned F_BASE = decltype(f_base_tag)::value;
+        constexpr unsigned F2_BASE = F_BASE + ((FB & 4) ? 32u : 0u);
+        [[maybe_unused]] constexpr unsigned F1_BASE = F2_BASE + ((FB & 2) ? 16u : 0u);
         FineRowWords fr0{}, fr1{};
         if constexpr (FB != 0) {
-            unsigned f = f_base;
             if constexpr ((FB & 4) != 0) {
                 const unsigned hi = (t >= 2u) ? 16u : 0u;
-                fr0.lh_lo = fetch_span(lo_tag, hi_tag, f + hi + gid);
-                fr1.lh_lo = fetch_span(lo_tag, hi_tag, f + hi + 8u + gid);
-                f += 32u;
+                fr0.lh_lo = fetch_span(
+                    std::integral_constant<unsigned, F_BASE>{},
+                    std::integral_constant<unsigned, F_BASE + 24u>{}, F_BASE + hi + gid);
+                fr1.lh_lo = fetch_span(
+                    std::integral_constant<unsigned, F_BASE + 8u>{},
+                    std::integral_constant<unsigned, F_BASE + 32u>{}, F_BASE + hi + 8u + gid);
             }
             if constexpr ((FB & 2) != 0) {
-                fr0.two = fetch_span(lo_tag, hi_tag, f + gid);
-                fr1.two = fetch_span(lo_tag, hi_tag, f + 8u + gid);
-                f += 16u;
+                fr0.two = fetch_span(
+                    std::integral_constant<unsigned, F2_BASE>{},
+                    std::integral_constant<unsigned, F2_BASE + 8u>{}, F2_BASE + gid);
+                fr1.two = fetch_span(
+                    std::integral_constant<unsigned, F2_BASE + 8u>{},
+                    std::integral_constant<unsigned, F2_BASE + 16u>{}, F2_BASE + 8u + gid);
             }
             if constexpr ((FB & 1) != 0) {
                 const unsigned sh = (gid & 1u) * 16u;
-                fr0.one = (fetch_span(lo_tag, hi_tag, f + (gid >> 1)) >> sh) & 0xffffu;
-                fr1.one = (fetch_span(lo_tag, hi_tag, f + ((gid + 8u) >> 1)) >> sh) & 0xffffu;
+                fr0.one = (fetch_span(
+                    std::integral_constant<unsigned, F1_BASE>{},
+                    std::integral_constant<unsigned, F1_BASE + 4u>{}, F1_BASE + (gid >> 1)) >> sh) & 0xffffu;
+                fr1.one = (fetch_span(
+                    std::integral_constant<unsigned, F1_BASE + 4u>{},
+                    std::integral_constant<unsigned, F1_BASE + 8u>{}, F1_BASE + ((gid + 8u) >> 1)) >> sh) & 0xffffu;
             }
         }
         pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1, sm_fine4);
     };
-    tile(std::integral_constant<unsigned, N_C>{}, std::integral_constant<unsigned, TW>{}, v0, N_C, a0, a1);
-    const uint32_t w_lane1 = fetch_span(
+    tile(std::integral_constant<unsigned, N_C>{}, v0, a0, a1);
+    const uint32_t w_lane1 = (TW == 32u && N_C <= 32u) ? v1 : fetch_span(
         std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N_C>{}, min(TW + lane, TW + N_C - 1u));
-    tile(std::integral_constant<unsigned, TW + N_C>{}, std::integral_constant<unsigned, TW2>{}, w_lane1, TW + N_C, a2, a3);
+    tile(std::integral_constant<unsigned, TW + N_C>{}, w_lane1, a2, a3);
 }
 
 /* Single-tile decode (odd tail tile, wide static rates, and dynamic rates). */
