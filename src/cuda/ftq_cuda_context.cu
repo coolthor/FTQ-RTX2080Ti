@@ -138,7 +138,7 @@ ftq_status free_scratch_async(ftq_cuda_ctx *ctx, void *ptr, cudaStream_t stream)
 struct SplitKPool {
     static constexpr size_t kMaxStreamSlots = 16u;
     static constexpr size_t kSlotPartialsBytes = size_t(256u) * 8u * 32u * sizeof(float);
-    static constexpr size_t kSlotCounterBytes = size_t(256u) * sizeof(uint32_t);
+    static constexpr size_t kSlotCounterBytes = size_t(512u) * sizeof(uint32_t);
     static constexpr size_t kSlotStrideBytes = kSlotPartialsBytes + kSlotCounterBytes;
     static_assert((kSlotPartialsBytes % 256u) == 0u, "SplitK partials slice must be 256-byte aligned");
     static_assert((kSlotStrideBytes % 256u) == 0u, "SplitK slot stride must be 256-byte aligned");

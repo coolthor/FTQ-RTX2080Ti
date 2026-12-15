@@ -170,7 +170,7 @@ __global__ void __launch_bounds__(256) moe_gemv_f32_kernel(
                 unsigned states[8];
                 Planes planes{};
                 if constexpr (FullTile) {
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
                     if constexpr (NC == 32 && FB == 4) {
                         const uint32_t *pair_w = base + size_t(first) * tw + lane;
                         uint32_t a = pair_w[0], b = pair_w[32], c = pair_w[64];
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_kernel(
                     if constexpr (NC > 0 && FB >= 0) {
                         load_tile_pair_coalesced<NC, FB>(base, first, lane, r, tile_sm.row(warp), states, planes);
                     } else {
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
                         if constexpr (NC == 32 && FB == 4) {
                             const uint32_t *pair_w = base + size_t(first) * tw + lane;
                             uint32_t a = pair_w[0], b = pair_w[32], c = pair_w[64];

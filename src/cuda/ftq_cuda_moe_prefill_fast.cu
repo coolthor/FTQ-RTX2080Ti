@@ -120,28 +120,44 @@ __device__ __forceinline__ void pf_pair_meta(uint32_t p, uint32_t top_k, const P
 /* ---------- Register-only W8A8 fine-bit decode ---------- */
 
 /* Wide-signed addition of coarse int8x4 and FB=1/2 fine residuals, clamped to [-127, 127]. */
+struct PfRowW8 {
+    const uint32_t *words;
+    unsigned nc, n_coarse, fb, tw;
+    int fine_base, fine_step;
+    uint32_t f_neg1_4, f_xor1_4, f_neg2_4, f_xor2_4;
+    bool fine_i8_ok;
+};
+
 template<int FB>
 __device__ __forceinline__ uint32_t pf_add_fine_sat127(
-    uint32_t c_i8x4, FineRowWords fr, unsigned t, int fine_base, int fine_step) {
+    uint32_t c_i8x4, FineRowWords fr, unsigned t, const PfRowW8 &rd) {
     static_assert(FB == 1 || FB == 2, "register fine-bit arithmetic covers FB 1 and 2");
     const unsigned bits = (FB == 1) ? ((fr.one >> (4u * t)) & 15u) : ((fr.two >> (8u * t)) & 0xFFu);
+    if (rd.fine_i8_ok) {
+        uint32_t fine;
+        if constexpr (FB == 1) {
+            const uint32_t m = ((bits * 0x00204081u) & 0x01010101u) * 255u;
+            fine = rd.f_neg1_4 ^ (m & rd.f_xor1_4);
+        } else {
+            const uint32_t m0 = (((bits & 0x55u) * 0x00041041u) & 0x01010101u) * 255u;
+            const uint32_t m1 = ((((bits >> 1) & 0x55u) * 0x00041041u) & 0x01010101u) * 255u;
+            const uint32_t f0 = rd.f_neg1_4 ^ (m0 & rd.f_xor1_4);
+            const uint32_t f1 = rd.f_neg2_4 ^ (m1 & rd.f_xor2_4);
+            fine = __vaddss4(f1, f0);
+        }
+        return __vmaxs4(__vaddss4(c_i8x4, fine), 0x81818181u);
+    }
     const unsigned mask = (FB == 1) ? 1u : 3u;
     const unsigned shift = unsigned(FB);
-    int a0 = max(-127, min(127, int(int8_t(c_i8x4 & 0xFFu))         + fine_base + int((bits >> (0u * shift)) & mask) * fine_step));
-    int a1 = max(-127, min(127, int(int8_t((c_i8x4 >> 8) & 0xFFu))  + fine_base + int((bits >> (1u * shift)) & mask) * fine_step));
-    int a2 = max(-127, min(127, int(int8_t((c_i8x4 >> 16) & 0xFFu)) + fine_base + int((bits >> (2u * shift)) & mask) * fine_step));
-    int a3 = max(-127, min(127, int(int8_t(c_i8x4 >> 24))           + fine_base + int((bits >> (3u * shift)) & mask) * fine_step));
+    int a0 = max(-127, min(127, int(int8_t(c_i8x4 & 0xFFu))         + rd.fine_base + int((bits >> (0u * shift)) & mask) * rd.fine_step));
+    int a1 = max(-127, min(127, int(int8_t((c_i8x4 >> 8) & 0xFFu))  + rd.fine_base + int((bits >> (1u * shift)) & mask) * rd.fine_step));
+    int a2 = max(-127, min(127, int(int8_t((c_i8x4 >> 16) & 0xFFu)) + rd.fine_base + int((bits >> (2u * shift)) & mask) * rd.fine_step));
+    int a3 = max(-127, min(127, int(int8_t(c_i8x4 >> 24))           + rd.fine_base + int((bits >> (3u * shift)) & mask) * rd.fine_step));
     return uint32_t(uint8_t(int8_t(a0))) |
            (uint32_t(uint8_t(int8_t(a1))) << 8) |
            (uint32_t(uint8_t(int8_t(a2))) << 16) |
            (uint32_t(uint8_t(int8_t(a3))) << 24);
 }
-
-struct PfRowW8 {
-    const uint32_t *words;
-    unsigned nc, n_coarse, fb, tw;
-    int fine_base, fine_step;
-};
 
 template<int NC, int FB>
 __device__ __forceinline__ PfRowW8 pf_make_row_w8(const Weights &w, unsigned tr) {
@@ -167,6 +183,21 @@ __device__ __forceinline__ PfRowW8 pf_make_row_w8(const Weights &w, unsigned tr)
     const int lf_m1 = r.fb ? int((1u << r.fb) - 1u) : 0;
     r.fine_base = -lf_m1 * hs;
     r.fine_step = 2 * hs;
+    const int abs_hs = (hs >= 0) ? hs : -hs;
+    r.fine_i8_ok = (r.fb == 1u || r.fb == 2u) && (abs_hs * lf_m1 <= 127);
+    if (r.fine_i8_ok) {
+        auto splat4 = [](int v) -> uint32_t {
+            return uint32_t(uint8_t(int8_t(v))) * 0x01010101u;
+        };
+        const uint32_t p1 = splat4(hs), n1 = splat4(-hs);
+        r.f_neg1_4 = n1;
+        r.f_xor1_4 = p1 ^ n1;
+        if (r.fb == 2u) {
+            const uint32_t p2 = splat4(2 * hs), n2 = splat4(-2 * hs);
+            r.f_neg2_4 = n2;
+            r.f_xor2_4 = p2 ^ n2;
+        }
+    }
     r.words = reinterpret_cast<const uint32_t *>(w.payload + off);
     return r;
 }
@@ -193,8 +224,8 @@ __device__ __forceinline__ void pf_w8_rows(uint32_t w_lane, const PfRowW8 &rd, F
             o0 = c0;
             o1 = c1;
         } else {
-            o0 = pf_add_fine_sat127<FB>(c0, fr0, t, rd.fine_base, rd.fine_step);
-            o1 = pf_add_fine_sat127<FB>(c1, fr1, t, rd.fine_base, rd.fine_step);
+            o0 = pf_add_fine_sat127<FB>(c0, fr0, t, rd);
+            o1 = pf_add_fine_sat127<FB>(c1, fr1, t, rd);
         }
     } else {
         /* FB 3..6 and dynamic FB: already register-only in the shared helper. */
@@ -220,13 +251,23 @@ __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 
     uint32_t v1 = 0u, v2 = 0u;
     if constexpr (TW2 > 32u) v1 = (TW2 >= 64u || (32u + lane) < TW2) ? w0[32u + lane] : 0u;
     if constexpr (TW2 > 64u) v2 = ((64u + lane) < TW2) ? w0[64u + lane] : 0u;
-    auto fetch = [&](unsigned idx) -> uint32_t {
-        if constexpr (TW2 <= 32u) {
-            return __shfl_sync(full, v0, idx & 31u);
-        } else if constexpr (TW2 <= 64u) {
+    auto fetch_span = [&](auto lo_tag, auto hi_tag, unsigned idx) -> uint32_t {
+        constexpr unsigned LO = decltype(lo_tag)::value;
+        constexpr unsigned HI = decltype(hi_tag)::value;
+        constexpr unsigned B0 = LO >> 5;
+        constexpr unsigned B1 = (HI - 1u) >> 5;
+        if constexpr (B0 == B1) {
+            if constexpr (B0 == 0u) return __shfl_sync(full, v0, idx & 31u);
+            else if constexpr (B0 == 1u) return __shfl_sync(full, v1, idx & 31u);
+            else return __shfl_sync(full, v2, idx & 31u);
+        } else if constexpr (B0 == 0u && B1 == 1u) {
             const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
             const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
             return (idx < 32u) ? r0 : r1;
+        } else if constexpr (B0 == 1u && B1 == 2u) {
+            const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
+            const uint32_t r2 = __shfl_sync(full, v2, idx & 31u);
+            return (idx < 64u) ? r1 : r2;
         } else {
             const uint32_t r0 = __shfl_sync(full, v0, idx & 31u);
             const uint32_t r1 = __shfl_sync(full, v1, idx & 31u);
@@ -234,31 +275,33 @@ __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 
             return (idx < 32u) ? r0 : ((idx < 64u) ? r1 : r2);
         }
     };
-    auto tile = [&](uint32_t w_lane, unsigned f_base, uint32_t &o0, uint32_t &o1) {
+    auto tile = [&](auto lo_tag, auto hi_tag, uint32_t w_lane, unsigned f_base, uint32_t &o0, uint32_t &o1) {
         FineRowWords fr0{}, fr1{};
         if constexpr (FB != 0) {
             unsigned f = f_base;
             if constexpr ((FB & 4) != 0) {
                 const unsigned hi = (t >= 2u) ? 16u : 0u;
-                fr0.lh_lo = fetch(f + hi + gid);
-                fr1.lh_lo = fetch(f + hi + 8u + gid);
+                fr0.lh_lo = fetch_span(lo_tag, hi_tag, f + hi + gid);
+                fr1.lh_lo = fetch_span(lo_tag, hi_tag, f + hi + 8u + gid);
                 f += 32u;
             }
             if constexpr ((FB & 2) != 0) {
-                fr0.two = fetch(f + gid);
-                fr1.two = fetch(f + 8u + gid);
+                fr0.two = fetch_span(lo_tag, hi_tag, f + gid);
+                fr1.two = fetch_span(lo_tag, hi_tag, f + 8u + gid);
                 f += 16u;
             }
             if constexpr ((FB & 1) != 0) {
                 const unsigned sh = (gid & 1u) * 16u;
-                fr0.one = (fetch(f + (gid >> 1)) >> sh) & 0xffffu;
-                fr1.one = (fetch(f + ((gid + 8u) >> 1)) >> sh) & 0xffffu;
+                fr0.one = (fetch_span(lo_tag, hi_tag, f + (gid >> 1)) >> sh) & 0xffffu;
+                fr1.one = (fetch_span(lo_tag, hi_tag, f + ((gid + 8u) >> 1)) >> sh) & 0xffffu;
             }
         }
         pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1);
     };
-    tile(v0, N_C, a0, a1);
-    tile(fetch(min(TW + lane, TW2 - 1u)), TW + N_C, a2, a3);
+    tile(std::integral_constant<unsigned, N_C>{}, std::integral_constant<unsigned, TW>{}, v0, N_C, a0, a1);
+    const uint32_t w_lane1 = fetch_span(
+        std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW2>{}, min(TW + lane, TW2 - 1u));
+    tile(std::integral_constant<unsigned, TW + N_C>{}, std::integral_constant<unsigned, TW2>{}, w_lane1, TW + N_C, a2, a3);
 }
 
 /* Single-tile decode (odd tail tile, wide static rates, and dynamic rates). */

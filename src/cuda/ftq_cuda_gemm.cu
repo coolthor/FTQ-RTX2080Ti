@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
                 if constexpr (IsF32 && NC > 0 && FB >= 0) {
                     load_tile_pair_coalesced<NC, FB>(base, first, lane, r, nullptr, states, planes);
                 } else {
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
                     if constexpr (NC == 32 && FB == 4) {
                         const uint32_t *pair = base + size_t(first) * tw + lane;
                         uint32_t a = pair[0], b = pair[32], c = pair[64];
@@ -650,7 +650,7 @@ __global__ void __launch_bounds__(256, 2) gemm_f16_mma_bn128_bm64(
         load_b(0u, m0, 0u);
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
         if constexpr (F16Acc) {
             uint32_t h0[N_CHUNKS], h1[N_CHUNKS];
             #pragma unroll
@@ -1053,7 +1053,7 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
     }
     const unsigned tr_count = pr / 16u;
     if constexpr (std::is_same<Y, float>::value) {
-        const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 256u);
+        const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 512u);
         if (pool_ok && sm_count > 0u) {
             const unsigned pairs = v.pc / 32u;
             const unsigned rem = tr_count % sm_count;

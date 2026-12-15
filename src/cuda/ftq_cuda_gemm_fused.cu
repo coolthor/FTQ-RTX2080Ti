@@ -903,7 +903,7 @@ static ftq_status launch_dense_gemv_bias(
     const unsigned rem = (ctx->sm_count > 0u) ? (tr_count % ctx->sm_count) : 0u;
     const bool bad_tail = (ctx->sm_count > 0u) && (tr_count > ctx->sm_count * 2u) &&
                           (rem > 0u) && (rem <= ctx->sm_count / 3u) && (pairs >= 64u);
-    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 256u);
+    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (tr_count <= 512u);
     if (pool_ok && ctx->sm_count > 0u && (tr_count <= ctx->sm_count * 2u || bad_tail) && pairs >= 32u) {
         const unsigned want = (tr_count <= ctx->sm_count * 2u) ? ((ctx->sm_count * 4u + tr_count - 1u) / tr_count) : 2u;
         const unsigned max_sk = (tr_count <= ctx->sm_count / 2u) ? 8u : 4u;
@@ -978,7 +978,7 @@ static ftq_status launch_dense_gemv_glu(
     const Weights vu = w->view();
     const unsigned out_tr = out_rows / 16u;
     const unsigned pairs = vg.pc / 32u;
-    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (out_tr <= 256u);
+    const bool pool_ok = ctx && (ctx->splitk_pool != nullptr) && (out_tr <= 512u);
     if (pool_ok && ctx->sm_count > 0u && out_tr <= ctx->sm_count * 2u && (vg.pc % 32u == 0u) && pairs >= 32u) {
         const unsigned want = (ctx->sm_count * 4u + out_tr - 1u) / out_tr;
         const unsigned max_sk = (out_tr <= ctx->sm_count / 2u) ? 8u : 4u;

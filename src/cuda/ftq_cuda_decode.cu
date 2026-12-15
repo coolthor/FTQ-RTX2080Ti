@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(256) gemm_f16_fused(
             const uint32_t *tile = base + size_t(tc) * tw;
             unsigned states[8];
             Planes planes{};
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
             if constexpr (FullTile && NC == 32 && FB == 4) {
                 const uint32_t *pair = base + size_t(first) * tw + lane;
                 uint32_t a = pair[0], b = pair[32], c = pair[64];
@@ -974,7 +974,7 @@ __global__ void __launch_bounds__(256) gemv(Weights w, const X *x, unsigned nx, 
         if constexpr (FullTile) {
             unsigned states[8];
             Planes planes;
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
             if constexpr (NC == 32 && FB == 4) {
                 const uint32_t *pair = base + size_t(first) * tw + lane;
                 uint32_t a = pair[0], b = pair[32], c = pair[64];
@@ -1141,7 +1141,7 @@ static ftq_status dispatch_decode_rate(const ftq_cuda_tensor *w, Launch &&launch
     if (w->fixed.nc == 32u && w->fixed.fine_bits > 6u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
-    if (!dispatch_rate<Rate14>(w->fixed.nc, w->fixed.fine_bits, launch)) {
+    if (!dispatch_rate<Rate20>(w->fixed.nc, w->fixed.fine_bits, launch)) {
         launch(RateTag<0, -1>{});
     }
     return FTQ_OK;
