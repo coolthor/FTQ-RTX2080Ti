@@ -2239,7 +2239,7 @@ struct ftq_cuda_ctx {
     cudaMemPool_t scratch_pool = nullptr;
     std::shared_ptr<ftq_cuda_internal::SplitKPool> splitk_pool;
     std::mutex lut_cache_mtx;
-    std::vector<std::unique_ptr<ftq_cuda_internal::BuiltinLutCacheEntry>> builtin_luts;
+    std::vector<std::shared_ptr<ftq_cuda_internal::BuiltinLutCacheEntry>> builtin_luts;
 };
 struct ftq_cuda_tensor {
     int device;
@@ -2269,9 +2269,13 @@ struct ftq_cuda_tensor {
     const uint8_t *signs_in_ptr;
     const uint8_t *signs_out_ptr;
     const float   *scales_ptr;
+    const float2   *precise_ptr = nullptr;
+    const uint32_t *lut_h2_ptr = nullptr;
+    const uint16_t *lut_i8_u16_ptr = nullptr;
+    std::shared_ptr<const ftq_cuda_internal::BuiltinLutCacheEntry> builtin_lut;
     unsigned lut_shift, lut_mask;
     ftq_cuda_internal::Weights view() const {
-        return {payload_ptr, rates.p, fixed, precise.p, scales_ptr, lut_h2.p, lut_i8_u16.p, lut_shift, lut_mask, pc, tile_row_pitch_bytes};
+        return {payload_ptr, rates.p, fixed, precise_ptr, scales_ptr, lut_h2_ptr, lut_i8_u16_ptr, lut_shift, lut_mask, pc, tile_row_pitch_bytes};
     }
 };
 
@@ -2374,6 +2378,9 @@ ftq_status probe_actual_i8_overflow(const ::ftq_cuda_tensor &w, bool *out_ovf);
 #endif
 ftq_status get_builtin_lut_entry(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
                                  uint16_t lut_version, const BuiltinLutCacheEntry **out_entry);
+ftq_status get_builtin_lut_entry_shared(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
+                                        uint16_t lut_version,
+                                        std::shared_ptr<const BuiltinLutCacheEntry> *out_entry);
 
 // Cross-TU internal kernel launchers implemented in ftq_cuda_fwht.cu
 ftq_status transform_rows(float *p, size_t blocks, size_t pitch, size_t sign_blocks,
