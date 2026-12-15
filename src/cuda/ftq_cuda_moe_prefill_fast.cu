@@ -662,7 +662,8 @@ ftq_status launch_moe_grouped_w8a8_fast(
     const MoePrefillFastTile *d_tiles, const uint32_t *d_bucket_begin, const uint32_t *d_bucket_count,
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
     const int8_t *d_qx, unsigned k_pad32, const float *d_xsc,
-    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream) {
+    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned eff_rows, cudaStream_t stream) {
     if (!tbl || !d_tiles || !d_bucket_begin || !d_bucket_count || !d_pair_ids || !d_qx || !d_xsc) {
         return FTQ_ERROR_INVALID_ARG;
     }
@@ -670,7 +671,7 @@ ftq_status launch_moe_grouped_w8a8_fast(
     if (g_tiles.x == 0u || g_tiles.y == 0u) return FTQ_OK;
     const PfW8Launch a{tbl->d_experts.p, tbl->d_expert_pr.p, d_tiles, d_bucket_begin, d_bucket_count,
                        d_pair_ids, top_k, n_x_slots, x_is_sorted, d_qx, k_pad32, d_xsc,
-                       d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows};
+                       d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows};
     const PfGluDev glu{};
     if (mma_tile_m <= 32u) pf_launch_w8<32, false>(tbl, a, glu, g_tiles, stream);
     else pf_launch_w8<64, false>(tbl, a, glu, g_tiles, stream);

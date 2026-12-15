@@ -532,5 +532,150 @@ int ftq_test_cpu_codec(void) {
         printf("[PASS] 11. Regression tests: tiny-scale dequant_i8 (2^-125) and 512-LUT GEMV/GEMM verified\n");
     }
 
+    /* 12. Row-trellis (1x128, FTQ_FLAG_ROW_TILE) & ftq_get_rows_f32/f16 */
+    {
+        /* 12a. Validation & size contracts */
+        ftq_format bad_rt_out{};
+        ftq_format_init(&bad_rt_out, 7u, 128u, 16u);
+        bad_rt_out.flags = FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_OUT_128;
+        ftq_buffer_sizes bsz_bad{};
+        CHECK(ftq_encode_sizes(&bad_rt_out, nullptr, &bsz_bad) != FTQ_OK, "ROW_TILE forbids ROT_OUT_128");
+
+        ftq_format bad_rt_vr{};
+        ftq_format_init(&bad_rt_vr, 7u, 128u, 16u);
+        bad_rt_vr.flags = FTQ_FLAG_ROW_TILE | FTQ_FLAG_VAR_RATE;
+        CHECK(ftq_encode_sizes(&bad_rt_vr, nullptr, &bsz_bad) != FTQ_OK, "ROW_TILE forbids VAR_RATE");
+
+        /* 12b. Encode/decode/blob/get_rows across multiple rates, non-multiple cols, ROT_IN_128, custom LUT & LDLQ */
+        struct RtCase { uint32_t R, C; uint16_t q3; uint32_t flags; uint32_t wkind; uint32_t fit_clut; double min_snr; };
+        const RtCase rt_cases[] = {
+            {7u, 128u,  9u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u,  5.0},
+            {7u, 200u, 16u, FTQ_FLAG_ROW_TILE,                      FTQ_WEIGHT_NONE, 0u, 10.0},
+            {7u, 200u, 32u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 0u, 21.0},
+            {7u, 128u, 48u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_NONE, 1u, 30.0},
+            {7u, 128u, 16u, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_WEIGHT_LDLQ, 0u,  9.5},
+        };
+        for (const auto &rc : rt_cases) {
+            std::vector<float> W((size_t)rc.R * rc.C);
+            for (float &v : W) v = rng.grand();
+
+            std::vector<float> H;
+            ftq_encode_opts eo{};
+            ftq_encode_opts_init(&eo);
+            eo.quality = FTQ_QUALITY_EXACT;
+            eo.fit_custom_lut = rc.fit_clut;
+            if (rc.wkind == FTQ_WEIGHT_LDLQ) {
+                H.assign((size_t)rc.C * rc.C, 0.0f);
+                for (uint32_t i = 0; i < rc.C; ++i) H[(size_t)i * rc.C + i] = 1.0f + 0.01f * (float)(i & 15u);
+                eo.weight_kind = FTQ_WEIGHT_LDLQ;
+                eo.weights_imp = H.data();
+            }
+
+            const uint32_t eff_flags = rc.flags | (rc.fit_clut ? FTQ_FLAG_CUSTOM_LUT : 0u);
+            auto enc = ftq::encode_f32(W.data(), rc.R, rc.C, rc.q3, eff_flags,
+                                       FTQ_QUALITY_EXACT, &pool, &eo, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16);
+            auto tv = enc.view();
+
+            ftq_buffer_sizes rsz{};
+            CHECK(ftq_encode_sizes(&tv.fmt, nullptr, &rsz) == FTQ_OK, "row_tile sizes");
+            const uint32_t pc = ((rc.C + 127u) / 128u) * 128u;
+            CHECK(rsz.padded_rows == rc.R && rsz.padded_cols == pc, "row_tile zero row padding");
+            CHECK(rsz.payload_bytes == (uint64_t)rc.R * (pc / 128u) * 2u * rc.q3, "row_tile payload formula");
+
+            ftq_exec ex{};
+            ex.pfor = ftq_pool_parallel_for;
+            ex.pfor_ctx = pool.raw();
+            ex.n_workers = 4u;
+
+            std::vector<float> dec32((size_t)rc.R * rc.C);
+            std::vector<uint16_t> dec16((size_t)rc.R * rc.C);
+            CHECK(ftq_decode_f32(&tv, 0, 0, dec32.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
+                  "row_tile decode_f32");
+            CHECK(ftq_decode_f16(&tv, 0, 0, dec16.data(), (ptrdiff_t)(rc.C * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, &ex) == FTQ_OK,
+                  "row_tile decode_f16");
+            double snr = ftq_test::calc_snr_db(W, dec32);
+            CHECK(snr >= rc.min_snr, "row_tile SNR above floor");
+
+            /* .ftq blob roundtrip & header parser */
+            uint64_t bsz = 0u, written = 0u;
+            CHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "row_tile blob_size");
+            std::vector<uint8_t> blob((size_t)bsz);
+            CHECK(ftq_blob_write(&tv, blob.data(), bsz, &written) == FTQ_OK && written == bsz, "row_tile blob_write");
+            ftq_blob_layout lay{};
+            CHECK(ftq_blob_parse_header(blob.data(), bsz, &lay) == FTQ_OK && lay.blob_bytes == bsz, "row_tile parse_header");
+            ftq_tensor tv_blob{};
+            CHECK(ftq_blob_read(blob.data(), bsz, &tv_blob) == FTQ_OK, "row_tile blob_read");
+            std::vector<float> dec_blob((size_t)rc.R * rc.C);
+            CHECK(ftq_decode_f32(&tv_blob, 0, 0, dec_blob.data(), (ptrdiff_t)(rc.C * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+                  "row_tile blob decode");
+            CHECK(std::memcmp(dec32.data(), dec_blob.data(), dec32.size() * sizeof(float)) == 0, "row_tile blob decode bit-exact");
+
+            /* ftq_get_rows_f32 & ftq_get_rows_f16 with duplicate/reordered IDs & padded dst stride */
+            const int32_t ids[] = {5, 0, 6, 2, 0};
+            const uint32_t n_ids = 5u;
+            const uint32_t dst_cols = rc.C + 11u;
+            std::vector<float> gr32((size_t)n_ids * dst_cols, -99.0f);
+            std::vector<uint16_t> gr16((size_t)n_ids * dst_cols, 0xFFFFu);
+            CHECK(ftq_get_rows_f32(&tv, ids, n_ids, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), &ex) == FTQ_OK,
+                  "row_tile get_rows_f32");
+            CHECK(ftq_get_rows_f16(&tv, ids, n_ids, gr16.data(), (ptrdiff_t)(dst_cols * sizeof(uint16_t)), &ex) == FTQ_OK,
+                  "row_tile get_rows_f16");
+            for (uint32_t k = 0; k < n_ids; ++k) {
+                uint32_t r = (uint32_t)ids[k];
+                CHECK(std::memcmp(&gr32[(size_t)k * dst_cols], &dec32[(size_t)r * rc.C], rc.C * sizeof(float)) == 0,
+                      "row_tile get_rows_f32 matches decode_f32");
+                CHECK(std::memcmp(&gr16[(size_t)k * dst_cols], &dec16[(size_t)r * rc.C], rc.C * sizeof(uint16_t)) == 0,
+                      "row_tile get_rows_f16 matches decode_f16");
+            }
+            CHECK(ftq_get_rows_f32(&tv, nullptr, 0u, nullptr, (ptrdiff_t)(rc.C * sizeof(float)), nullptr) == FTQ_OK,
+                  "row_tile get_rows n_rows=0");
+            const int32_t bad_neg = -1, bad_oob = (int32_t)rc.R;
+            CHECK(ftq_get_rows_f32(&tv, &bad_neg, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
+                  "row_tile get_rows rejects negative id");
+            CHECK(ftq_get_rows_f32(&tv, &bad_oob, 1u, gr32.data(), (ptrdiff_t)(dst_cols * sizeof(float)), nullptr) == FTQ_ERROR_INVALID_ARG,
+                  "row_tile get_rows rejects oob id");
+
+            /* Unsupported compute/GEMV ops reject ROW_TILE cleanly */
+            size_t ws_b = 0, ws_a = 0;
+            CHECK(ftq_workspace_size(FTQ_OP_GEMV, &tv.fmt, nullptr, 1u, &ws_b, &ws_a) == FTQ_ERROR_UNSUPPORTED,
+                  "workspace_size(GEMV) rejects ROW_TILE");
+            std::vector<float> dummy_x(rc.C, 1.0f), dummy_y(rc.R, 0.0f), dummy_sc(rc.R, 0.0f);
+            std::vector<int8_t> dummy_q8((size_t)rc.R * rc.C, 0);
+            CHECK(ftq_dequant_i8(&tv, 0, 0, dummy_q8.data(), (ptrdiff_t)rc.C, dummy_sc.data(), 0u, nullptr) == FTQ_ERROR_UNSUPPORTED,
+                  "dequant_i8 rejects ROW_TILE");
+            CHECK(ftq_gemv_f32(&tv, dummy_x.data(), dummy_y.data(), nullptr) == FTQ_ERROR_UNSUPPORTED,
+                  "gemv_f32 rejects ROW_TILE");
+            CHECK(ftq_gemm_f32(&tv, 1u, dummy_x.data(), (ptrdiff_t)(rc.C * sizeof(float)),
+                               dummy_y.data(), (ptrdiff_t)(rc.R * sizeof(float)), nullptr) == FTQ_ERROR_UNSUPPORTED,
+                  "gemm_f32 rejects ROW_TILE");
+        }
+
+        /* 12c. ftq_get_rows_f32/f16 also supports 16x16 tensors with ROT_BOTH_128 */
+        const uint32_t Rm = 19u, Cm = 135u;
+        std::vector<float> Wm((size_t)Rm * Cm);
+        for (float &v : Wm) v = rng.grand();
+        auto enc16 = ftq::encode_f32(Wm.data(), Rm, Cm, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool);
+        auto tv16 = enc16.view();
+        std::vector<float> dec16_f32((size_t)Rm * Cm);
+        ftq_exec ex16{};
+        ex16.pfor = ftq_pool_parallel_for;
+        ex16.pfor_ctx = pool.raw();
+        ex16.n_workers = 4u;
+        CHECK(ftq_decode_f32(&tv16, 0, 0, dec16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), FTQ_DECODE_DEFAULT, &ex16) == FTQ_OK,
+              "16x16 rot_both decode");
+        const int32_t ids16[] = {18, 0, 15, 16, 3};
+        std::vector<float> gr16_f32(5u * Cm, 0.0f);
+        CHECK(ftq_get_rows_f32(&tv16, ids16, 5u, gr16_f32.data(), (ptrdiff_t)(Cm * sizeof(float)), &ex16) == FTQ_OK,
+              "16x16 rot_both get_rows_f32");
+        for (uint32_t k = 0; k < 5u; ++k) {
+            for (uint32_t c = 0; c < Cm; ++c) {
+                float a = gr16_f32[(size_t)k * Cm + c];
+                float b = dec16_f32[(size_t)ids16[k] * Cm + c];
+                CHECK(std::fabs(a - b) <= 1e-5f * (1.0f + std::fabs(b)), "16x16 rot_both get_rows_f32 matches decode");
+            }
+        }
+        printf("[PASS] 12. Row-trellis (1x128, FTQ_FLAG_ROW_TILE) & ftq_get_rows_f32/f16 (incl. 16x16 ROT_BOTH_128) verified\n");
+    }
+
     return 0;
 }

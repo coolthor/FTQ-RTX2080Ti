@@ -734,6 +734,37 @@ kernel void moe_fwht_pre_pairs_f32(device const int32_t *ids [[buffer(0)]],
     for (uint j = 0; j < 4u; ++j) drow[index + 32u * j] = v[j];
 }
 
+// Rotate each unique [n_tokens, n_x_slots, valid_cols] input once into tight [n_tokens * n_x_slots, pc_max].
+kernel void moe_fwht_pre_unique_f32(device const uchar *signs [[buffer(0)]],
+                                    device const float *x [[buffer(1)]],
+                                    device float *x_rot [[buffer(2)]],
+                                    constant MetalMoeArgs &ma [[buffer(3)]],
+                                    constant uint &n_tokens [[buffer(4)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint u = group.y * 8u + sg;
+    uint bx = group.x;
+    uint n_unique = n_tokens * ma.n_x_slots;
+    if (u >= n_unique) return;
+    uint blk_off = bx * 128u;
+    if (blk_off >= ma.pc_max) return;
+    uint t = u / ma.n_x_slots;
+    uint sx = u % ma.n_x_slots;
+    uint index = blk_off + lane;
+    device const float *srow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
+    device float *drow = x_rot + ulong(u) * ma.pc_max;
+    float4 v;
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) {
+        uint i = index + 32u * j;
+        v[j] = (i < ma.valid_cols) ? srow[i] : 0.0f;
+    }
+    v = fwht128_step_f32(v * load_fwht128_signs(signs, blk_off, lane), lane);
+    #pragma unroll
+    for (uint j = 0u; j < 4u; ++j) drow[index + 32u * j] = v[j];
+}
+
 // Split-K MoE GEMV body: 1 tile-row/TG, NSG = 4..16 SGs per TG (host-sized). allow_rot enables the fused
 // FWHT128_in branch, which stages NSG rotated 128-col blocks in x_sm (NSG * 512 B, host-sized).
 template <typename LutPtr>
@@ -1489,7 +1520,7 @@ kernel void moe_fwht_post_sorted_f32(device const uint *sorted_pair [[buffer(0)]
     device float *drow = (device float *)((device uchar *)y + ulong(t) * ma.y_tok_s + ulong(s) * ma.y_slot_s);
     uint blk_off = bx * 128u;
     uint index = blk_off + lane;
-    if ((sl.flags & 2u) != 0u) {
+    if ((sl.flags & 2u) != 0u && (ma.flags & 16u) == 0u) {
         if (blk_off >= sl.pr) return;
         float4 v(srow[index], srow[index + 32u], srow[index + 64u], srow[index + 96u]);
         float4 sign = load_fwht128_signs(signs_base + sl.signs_out_off_bytes, blk_off, lane);
@@ -1541,7 +1572,7 @@ kernel void moe_fwht_post_pairs_f32(device const int32_t *ids [[buffer(0)]],
 
     MetalMoeSlot sl = slots[slot];
     device const float *srow = y_rot + ulong(p) * ma.pr_max;
-    if ((sl.flags & 2u) != 0u) {
+    if ((sl.flags & 2u) != 0u && (ma.flags & 16u) == 0u) {
         if (blk_off >= sl.pr) return;
         float4 v(srow[index], srow[index + 32u], srow[index + 64u], srow[index + 96u]);
         device const uchar *sout = signs_base + sl.signs_out_off_bytes;

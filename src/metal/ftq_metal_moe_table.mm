@@ -110,6 +110,12 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         bool uniform_rate = true;
         bool all_fp16_mma_safe = true;
         bool all_w8a8_eligible = true;
+        bool shared_rot_in = (n_slots > 0u);
+        bool shared_rot_out = (n_slots > 0u);
+        uint64_t shared_sin_off = 0ull;
+        uint64_t shared_sout_off = 0ull;
+        uint64_t shared_sin_bytes = 0ull;
+        uint64_t shared_sout_bytes = 0ull;
         uint16_t u_nc = 0u, u_fb = 0u;
         uint32_t u_lut_entries = 0u;
 
@@ -149,6 +155,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             ftq_tensor tv{};
             st = ftq_tensor_from_sections(&lay.fmt, &sp, &tv);
             if (st != FTQ_OK) return st;
+            if ((tv.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
 
             if (e == 0u) {
                 tbl->rows = tv.fmt.rows;
@@ -163,6 +170,28 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
             tbl->pc_max = std::max(tbl->pc_max, pc);
             if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) tbl->has_rot_in = true;
             if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) tbl->has_rot_out = true;
+            if (lay.signs_in_bytes == 0ull || (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) == 0u) {
+                shared_rot_in = false;
+            } else if (e == 0u) {
+                shared_sin_off = uint64_t(blob_off + size_t(lay.signs_in_offset));
+                shared_sin_bytes = lay.signs_in_bytes;
+            } else if (shared_rot_in) {
+                if (lay.signs_in_bytes != shared_sin_bytes ||
+                    std::memcmp(bp + lay.signs_in_offset, base_ptr + shared_sin_off, size_t(shared_sin_bytes)) != 0) {
+                    shared_rot_in = false;
+                }
+            }
+            if (lay.signs_out_bytes == 0ull || (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) == 0u) {
+                shared_rot_out = false;
+            } else if (e == 0u) {
+                shared_sout_off = uint64_t(blob_off + size_t(lay.signs_out_offset));
+                shared_sout_bytes = lay.signs_out_bytes;
+            } else if (shared_rot_out) {
+                if (lay.signs_out_bytes != shared_sout_bytes ||
+                    std::memcmp(bp + lay.signs_out_offset, base_ptr + shared_sout_off, size_t(shared_sout_bytes)) != 0) {
+                    shared_rot_out = false;
+                }
+            }
 
             const size_t scales_off_elems = h_scales.size();
             h_scales.resize(scales_off_elems + size_t(pr));
@@ -300,6 +329,10 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 
         tbl->uniform_rate = uniform_rate;
         tbl->all_fp16_mma_safe = all_fp16_mma_safe;
+        tbl->shared_rot_in = shared_rot_in;
+        tbl->shared_rot_out = shared_rot_out;
+        tbl->shared_signs_in_off = shared_rot_in ? shared_sin_off : 0ull;
+        tbl->shared_signs_out_off = shared_rot_out ? shared_sout_off : 0ull;
         if (uniform_rate) {
             const bool use_clut = (u_nc < 32u) && (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
             Pipeline gemv_u = nil, gemv_u_norot = nil, mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;
@@ -375,4 +408,34 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
 void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl) { delete tbl; }
 int ftq_metal_moe_table_is_w8a8_eligible(const ftq_metal_moe_table *tbl) {
     return (tbl && tbl->all_w8a8_eligible) ? 1 : 0;
+}
+
+int ftq_metal_moe_table_has_shared_rot_in(const ftq_metal_moe_table *tbl) {
+    return (tbl && tbl->shared_rot_in) ? 1 : 0;
+}
+
+int ftq_metal_moe_table_has_shared_rot_out(const ftq_metal_moe_table *tbl) {
+    return (tbl && tbl->shared_rot_out) ? 1 : 0;
+}
+
+ftq_status ftq_metal_moe_table_shared_signs_in(const ftq_metal_moe_table *tbl,
+                                               void **out_mtl_buf, size_t *out_byte_offset) {
+    if (!tbl || !out_mtl_buf || !out_byte_offset) return FTQ_ERROR_INVALID_ARG;
+    *out_mtl_buf = nullptr;
+    *out_byte_offset = 0u;
+    if (!tbl->shared_rot_in || !tbl->blob_buf) return FTQ_ERROR_UNSUPPORTED;
+    *out_mtl_buf = (__bridge void *)tbl->blob_buf;
+    *out_byte_offset = size_t(tbl->shared_signs_in_off);
+    return FTQ_OK;
+}
+
+ftq_status ftq_metal_moe_table_shared_signs_out(const ftq_metal_moe_table *tbl,
+                                                void **out_mtl_buf, size_t *out_byte_offset) {
+    if (!tbl || !out_mtl_buf || !out_byte_offset) return FTQ_ERROR_INVALID_ARG;
+    *out_mtl_buf = nullptr;
+    *out_byte_offset = 0u;
+    if (!tbl->shared_rot_out || !tbl->blob_buf) return FTQ_ERROR_UNSUPPORTED;
+    *out_mtl_buf = (__bridge void *)tbl->blob_buf;
+    *out_byte_offset = size_t(tbl->shared_signs_out_off);
+    return FTQ_OK;
 }

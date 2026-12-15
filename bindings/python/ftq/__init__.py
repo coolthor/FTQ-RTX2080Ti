@@ -29,6 +29,7 @@ import numpy as np
 FTQ_ABI_VERSION = 1
 FTQ_FORMAT_VERSION = 1
 FTQ_TILE_DIM = 16
+FTQ_ROW_TILE_COLS = 128
 FTQ_LUT_MAX_ENTRIES = 1024
 FTQ_LUT_FIB1024 = 1024
 FTQ_LUT_FIB512 = 512
@@ -40,6 +41,7 @@ FTQ_FLAG_ROT_OUT_128 = 1 << 1
 FTQ_FLAG_ROT_BOTH_128 = FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128
 FTQ_FLAG_VAR_RATE = 1 << 2
 FTQ_FLAG_CUSTOM_LUT = 1 << 3
+FTQ_FLAG_ROW_TILE = 1 << 4
 
 FTQ_LUT_INT8_1024 = 0
 FTQ_LUT_INT8_512 = 1
@@ -84,6 +86,8 @@ FTQ_OP_GEMV = 2
 FTQ_DECODE_DEFAULT = 0
 FTQ_DECODE_KEEP_ROTATED = 1 << 0
 FTQ_DECODE_PADDED = 1 << 1
+
+FTQ_MOE_KEEP_ROT_OUT = 1 << 4
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +349,18 @@ def _lib() -> ctypes.CDLL:
         ]
         lib.ftq_decode_f32.restype = ctypes.c_int32
 
+        lib.ftq_get_rows_f32.argtypes = [
+            ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(FtqExec),
+        ]
+        lib.ftq_get_rows_f32.restype = ctypes.c_int32
+
+        lib.ftq_get_rows_f16.argtypes = [
+            ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(FtqExec),
+        ]
+        lib.ftq_get_rows_f16.restype = ctypes.c_int32
+
         lib.ftq_gemv_f32.argtypes = [
             ctypes.POINTER(FtqTensorC), ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(FtqExec),
         ]
@@ -409,7 +425,17 @@ def _rate_q3(bpw=None, rate_q3=None) -> int:
     return rate
 
 
+def _row_col_alignments(fmt: FtqFormat) -> Tuple[int, int]:
+    if fmt.flags & FTQ_FLAG_ROW_TILE:
+        return (1, 128)
+    rmult = 128 if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
+    cmult = 128 if (fmt.flags & FTQ_FLAG_ROT_IN_128) else 16
+    return (rmult, cmult)
+
+
 def _tile_rows(fmt: FtqFormat) -> int:
+    if fmt.flags & FTQ_FLAG_ROW_TILE:
+        return int(fmt.rows)
     alignment = 128 if fmt.flags & FTQ_FLAG_ROT_OUT_128 else 16
     return ((fmt.rows + alignment - 1) // alignment) * (alignment // 16)
 
@@ -570,7 +596,7 @@ class Tensor:
         _check(_lib().ftq_encode_sizes(ctypes.byref(fmt),
                                        rates.ctypes.data if rates is not None else None,
                                        ctypes.byref(sz)))
-        require("payload", payload, sz.payload_bytes, 4)
+        require("payload", payload, sz.payload_bytes, 2 if (fmt.flags & FTQ_FLAG_ROW_TILE) else 4)
         require("scales", scales, sz.scales_bytes, 4 if fmt.scale_kind == FTQ_SCALE_FP32 else 2)
         lut_align = 1 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512) else 2
         require("lut", lut, sz.lut_bytes, lut_align)
@@ -616,7 +642,7 @@ class Tensor:
 
     def with_scales(self, new_scales: np.ndarray) -> "Tensor":
         """Return a new `Tensor` sharing payload/signs/LUT with updated per-row scales."""
-        rmult = 128 if (self.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
+        rmult, _ = _row_col_alignments(self.fmt)
         padded_rows = ((int(self.fmt.rows) + rmult - 1) // rmult) * rmult
         sc = np.asarray(new_scales, dtype=np.float32)
         if sc.ndim != 1 or sc.shape[0] != padded_rows:
@@ -661,8 +687,7 @@ class Tensor:
         if padded and not keep_rotated:
             raise ValueError("padded=True requires keep_rotated=True")
         if padded:
-            rmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
-            cmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) else 16
+            rmult, cmult = _row_col_alignments(tv.fmt)
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
         else:
@@ -686,6 +711,56 @@ class Tensor:
             )
         return out
 
+    def get_rows(
+        self,
+        row_ids: Union[Sequence[int], np.ndarray],
+        *,
+        dtype: str = "f32",
+        out: Optional[np.ndarray] = None,
+        pool: Optional[ThreadPool] = None,
+    ) -> np.ndarray:
+        """Gather-decode requested logical `row_ids` into dense FP32 or FP16 rows."""
+        tv, pinned = self._snapshot_and_validate()
+        ids_in = np.asarray(row_ids)
+        if ids_in.ndim != 1:
+            raise ValueError(f"row_ids must be 1D, got shape {ids_in.shape}")
+        if ids_in.size > 0 and not np.issubdtype(ids_in.dtype, np.integer):
+            raise ValueError(f"row_ids must have an integer dtype, got {ids_in.dtype}")
+        ids = np.ascontiguousarray(ids_in, dtype=np.int32)
+        n_rows = int(ids.shape[0])
+        cols = int(tv.fmt.cols)
+
+        dt_key = str(dtype).lower()
+        if dt_key in ("f32", "float32"):
+            np_dtype = np.float32
+            fn = _lib().ftq_get_rows_f32
+        elif dt_key in ("f16", "float16"):
+            np_dtype = np.float16
+            fn = _lib().ftq_get_rows_f16
+        else:
+            raise ValueError(f"unsupported dtype {dtype!r}; expected 'f32' or 'f16'")
+
+        if out is None:
+            out = np.empty((n_rows, cols), dtype=np_dtype)
+        if not out.flags.writeable:
+            raise ValueError("out must be writeable")
+        if out.dtype != np_dtype or not out.flags["C_CONTIGUOUS"] or out.shape != (n_rows, cols):
+            raise ValueError(f"out must be C-contiguous {np_dtype.__name__} of shape {(n_rows, cols)}")
+        self._reject_overlap(out, pinned)
+        self._reject_overlap(out, (ids,))
+        with pool._use() if pool is not None else nullcontext() as ex:
+            _check(
+                fn(
+                    ctypes.byref(tv),
+                    ids.ctypes.data if n_rows > 0 else None,
+                    n_rows,
+                    out.ctypes.data if n_rows > 0 else None,
+                    out.strides[0],
+                    ctypes.byref(ex) if ex is not None else None,
+                )
+            )
+        return out
+
     def dequant_i8(
         self,
         pool: Optional[ThreadPool] = None,
@@ -703,8 +778,7 @@ class Tensor:
         """
         tv, pinned = self._snapshot_and_validate()
         if padded:
-            rmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_OUT_128) else 16
-            cmult = 128 if (tv.fmt.flags & FTQ_FLAG_ROT_IN_128) else 16
+            rmult, cmult = _row_col_alignments(tv.fmt)
             rows = ((int(tv.fmt.rows) + rmult - 1) // rmult) * rmult
             cols = ((int(tv.fmt.cols) + cmult - 1) // cmult) * cmult
             dq_flags = FTQ_DECODE_PADDED
@@ -829,6 +903,7 @@ def blob_size_for_format(
     hadamard: bool = False,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
+    row_tile: bool = False,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     custom_lut: Union[bool, np.ndarray, memoryview] = False,
@@ -856,13 +931,19 @@ def blob_size_for_format(
         fmt.lut_kind = int(lut_kind)
     fmt.scale_kind = int(scale_kind)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
-    use_rot_out = hadamard if rot_out is None else bool(rot_out)
+    use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
+    if row_tile and use_rot_out:
+        raise ValueError("row_tile=True is incompatible with rot_out=True")
     if use_rot_in:
         fmt.flags |= FTQ_FLAG_ROT_IN_128
     if use_rot_out:
         fmt.flags |= FTQ_FLAG_ROT_OUT_128
+    if row_tile:
+        fmt.flags |= FTQ_FLAG_ROW_TILE
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
     if row_rates is not None:
+        if row_tile:
+            raise ValueError("row_tile=True is incompatible with var-rate row_bpws/row_rates_q3")
         fmt.flags |= FTQ_FLAG_VAR_RATE
     if has_custom_lut:
         fmt.flags |= FTQ_FLAG_CUSTOM_LUT
@@ -939,6 +1020,9 @@ def encode(
     rate_q3: Optional[int] = None,
     row_rates_q3: Optional[Sequence[int]] = None,
     hadamard: bool = False,
+    rot_in: Optional[bool] = None,
+    rot_out: Optional[bool] = None,
+    row_tile: bool = False,
     quality: int = FTQ_QUALITY_EXACT,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
@@ -961,16 +1045,27 @@ def encode(
     else:
         resolved_lut = int(lut_kind)
 
+    use_rot_in = hadamard if rot_in is None else bool(rot_in)
+    use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
+    if row_tile and use_rot_out:
+        raise ValueError("row_tile=True is incompatible with rot_out=True")
+
     fmt = FtqFormat()
     _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rate_q3)
     fmt.lut_kind = resolved_lut
     fmt.scale_kind = int(scale_kind)
-    if hadamard:
-        fmt.flags |= FTQ_FLAG_ROT_BOTH_128
+    if use_rot_in:
+        fmt.flags |= FTQ_FLAG_ROT_IN_128
+    if use_rot_out:
+        fmt.flags |= FTQ_FLAG_ROT_OUT_128
+    if row_tile:
+        fmt.flags |= FTQ_FLAG_ROW_TILE
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
     row_rates = row_bpws if row_bpws is not None else row_rates_q3
     if row_rates is not None:
+        if row_tile:
+            raise ValueError("row_tile=True is incompatible with var-rate row_bpws/row_rates_q3")
         fmt.flags |= FTQ_FLAG_VAR_RATE
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     if use_custom_lut:
@@ -1061,6 +1156,7 @@ __all__ = [
     "FTQ_ABI_VERSION",
     "FTQ_FORMAT_VERSION",
     "FTQ_TILE_DIM",
+    "FTQ_ROW_TILE_COLS",
     "FTQ_LUT_MAX_ENTRIES",
     "FTQ_LUT_FIB1024",
     "FTQ_LUT_FIB512",
@@ -1083,6 +1179,8 @@ __all__ = [
     "FTQ_FLAG_ROT_BOTH_128",
     "FTQ_FLAG_CUSTOM_LUT",
     "FTQ_FLAG_VAR_RATE",
+    "FTQ_FLAG_ROW_TILE",
+    "FTQ_MOE_KEEP_ROT_OUT",
     "FTQ_QUALITY_FAST",
     "FTQ_QUALITY_BALANCED",
     "FTQ_QUALITY_EXACT",

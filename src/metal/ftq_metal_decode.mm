@@ -194,6 +194,7 @@ ftq_status ftq_metal_encode_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        uint32_t decode_flags) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_q8 || !mtl_buf_scales)
         return FTQ_ERROR_INVALID_ARG;
+    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
     const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
@@ -270,6 +271,32 @@ ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *c, const ftq_metal_tensor 
         if ((off_f16 & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
         if (!check_mtl_span(bf, c->device, off_f16, f16_span, 2u))
             return FTQ_ERROR_BUFFER_TOO_SMALL;
+        if (w->is_row_tile) {
+            bool enc_owned = true, enc_conc = false;
+            Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+            if (!e) return FTQ_ERROR_BACKEND;
+            RowTileCfg rcfg{};
+            rcfg.rows = out_rows;
+            rcfg.cols = out_cols;
+            rcfg.pc = w->pc;
+            rcfg.nc = w->row_tile_nc;
+            rcfg.fb = w->row_tile_fb;
+            rcfg.tile_bytes = w->row_tile_bytes;
+            rcfg.fine_delta = w->row_tile_delta;
+            rcfg.lut_shift = (w->lutEntries == FTQ_LUT_FIB1024) ? 21u : 22u;
+            rcfg.lut_mask = w->lutEntries - 1u;
+            rcfg.rot_in = (!keep_rot && w->inSigns) ? 1u : 0u;
+            rcfg.dst_stride_elems = stride_elems;
+            [e setComputePipelineState:c->decodeRow128F16];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->lut32 offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:2];
+            [e setBuffer:(w->inSigns ? w->inSigns : w->scales) offset:(w->inSigns ? w->inSignsOffset : 0u) atIndex:3];
+            [e setBuffer:bf offset:off_f16 atIndex:4];
+            [e setBytes:&rcfg length:sizeof(rcfg) atIndex:5];
+            dispatch_end(e, enc_owned, w->pc / FTQ_ROW_TILE_COLS, (out_rows + 7u) / 8u, 256u);
+            return FTQ_OK;
+        }
         if (keep_rot || (!w->inSigns && !w->outSigns)) {
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
@@ -437,6 +464,38 @@ ftq_status ftq_metal_decode_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, flo
         if (!a)
             return FTQ_ERROR_OUT_OF_MEMORY;
         Command cmd = [c->queue commandBuffer];
+        if (w->is_row_tile) {
+            Encoder e = [cmd computeCommandEncoder];
+            if (!e) return FTQ_ERROR_BACKEND;
+            RowTileCfg rcfg{};
+            rcfg.rows = w->fmt.rows;
+            rcfg.cols = w->pc;
+            rcfg.pc = w->pc;
+            rcfg.nc = w->row_tile_nc;
+            rcfg.fb = w->row_tile_fb;
+            rcfg.tile_bytes = w->row_tile_bytes;
+            rcfg.fine_delta = w->row_tile_delta;
+            rcfg.lut_shift = (w->lutEntries == FTQ_LUT_FIB1024) ? 21u : 22u;
+            rcfg.lut_mask = w->lutEntries - 1u;
+            rcfg.rot_in = (!keep_rot && w->inSigns) ? 1u : 0u;
+            rcfg.dst_stride_elems = w->pc;
+            [e setComputePipelineState:c->decodeRow128F32];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->lut32 offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:2];
+            [e setBuffer:(w->inSigns ? w->inSigns : w->scales) offset:(w->inSigns ? w->inSignsOffset : 0u) atIndex:3];
+            [e setBuffer:a offset:0 atIndex:4];
+            [e setBytes:&rcfg length:sizeof(rcfg) atIndex:5];
+            dispatch(e, w->pc / FTQ_ROW_TILE_COLS, (w->fmt.rows + 7u) / 8u, 256u);
+            ftq_status st = finish(cmd);
+            if (st != FTQ_OK) return st;
+            auto *src = static_cast<const float *>(a.contents);
+            const uint32_t out_rows = w->fmt.rows;
+            const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+            for (uint32_t r = 0; r < out_rows; ++r)
+                memcpy(dst + size_t(r) * out_cols, src + size_t(r) * w->pc, size_t(out_cols) * 4u);
+            return FTQ_OK;
+        }
         bool ok = (!keep_rot && w->inSigns) ? encode_rot_in_matrix_decode_f32(cmd, w, a)
                                             : encode_stored_matrix_decode_f32(cmd, w, a);
         if (!ok)
@@ -483,5 +542,85 @@ ftq_status ftq_metal_dequant_i8(ftq_metal_ctx *c, const ftq_metal_tensor *w, int
             memcpy(scales, sc.contents, size_t(out_rows) * sizeof(float));
         }
         return st;
+    }
+}
+
+ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w,
+                                         void *mtl_cmd_buf,
+                                         void *mtl_buf_row_ids, size_t off_row_ids,
+                                         uint32_t n_rows,
+                                         void *mtl_buf_dst, size_t off_dst,
+                                         ptrdiff_t dst_row_stride_bytes) {
+    if (!c || !w || w->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
+    if (!w->is_row_tile && w->outSigns) return FTQ_ERROR_UNSUPPORTED;
+    if (n_rows == 0u) return FTQ_OK;
+    if (!mtl_buf_row_ids || !mtl_buf_dst) return FTQ_ERROR_INVALID_ARG;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), w->fmt.cols, n_rows);
+    if (st != FTQ_OK) return st;
+    const uint64_t stride_elems_64 = uint64_t(eff_stride / ptrdiff_t(sizeof(float)));
+    if (stride_elems_64 > UINT32_MAX) return FTQ_ERROR_BAD_SHAPE;
+    size_t ids_span = 0u, dst_span = 0u;
+    if (!ftq_internal::safe_mul_size(size_t(n_rows), sizeof(int32_t), &ids_span) ||
+        !compute_2d_span(n_rows, w->fmt.cols, sizeof(float), eff_stride, &dst_span))
+        return FTQ_ERROR_BAD_SHAPE;
+    @autoreleasepool {
+        Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
+        id<MTLBuffer> bi = (__bridge id<MTLBuffer>)mtl_buf_row_ids;
+        id<MTLBuffer> bd = (__bridge id<MTLBuffer>)mtl_buf_dst;
+        if (cmd.device != c->device || bi.device != c->device || bd.device != c->device)
+            return FTQ_ERROR_INVALID_ARG;
+        if ((off_row_ids & 3u) != 0u || (off_dst & 3u) != 0u)
+            return FTQ_ERROR_BAD_ALIGNMENT;
+        if (!check_mtl_span(bi, c->device, off_row_ids, ids_span, 4u) ||
+            !check_mtl_span(bd, c->device, off_dst, dst_span, 4u))
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        if (bi == bd && ftq_internal::byte_ranges_overlap((uint64_t)off_row_ids, (uint64_t)ids_span,
+                                                          (uint64_t)off_dst, (uint64_t)dst_span))
+            return FTQ_ERROR_INVALID_ARG;
+
+        bool enc_owned = true, enc_conc = false;
+        Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
+        if (!e) return FTQ_ERROR_BACKEND;
+
+        RowTileCfg rcfg{};
+        rcfg.rows = w->fmt.rows;
+        rcfg.cols = w->fmt.cols;
+        rcfg.pc = w->pc;
+        rcfg.nc = w->row_tile_nc;
+        rcfg.fb = w->row_tile_fb;
+        rcfg.tile_bytes = w->row_tile_bytes;
+        rcfg.fine_delta = w->row_tile_delta;
+        rcfg.lut_shift = (w->lutEntries == FTQ_LUT_FIB1024) ? 21u : 22u;
+        rcfg.lut_mask = w->lutEntries - 1u;
+        rcfg.rot_in = w->inSigns ? 1u : 0u;
+        rcfg.dst_stride_elems = uint32_t(stride_elems_64);
+        rcfg.n_rows_gather = n_rows;
+
+        if (w->is_row_tile) {
+            [e setComputePipelineState:c->getRowsRow128F32];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->lut32 offset:0 atIndex:1];
+            [e setBuffer:w->scales offset:0 atIndex:2];
+            [e setBuffer:(w->inSigns ? w->inSigns : w->scales) offset:(w->inSigns ? w->inSignsOffset : 0u) atIndex:3];
+            [e setBuffer:bi offset:off_row_ids atIndex:4];
+            [e setBuffer:bd offset:off_dst atIndex:5];
+            [e setBytes:&rcfg length:sizeof(rcfg) atIndex:6];
+            dispatch_end(e, enc_owned, w->pc / FTQ_ROW_TILE_COLS, (n_rows + 7u) / 8u, 256u);
+        } else {
+            [e setComputePipelineState:c->getRowsTile16F32];
+            [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
+            [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
+            [e setBuffer:w->lut32 offset:0 atIndex:2];
+            [e setBuffer:w->scales offset:0 atIndex:3];
+            [e setBuffer:(w->inSigns ? w->inSigns : w->scales) offset:(w->inSigns ? w->inSignsOffset : 0u) atIndex:4];
+            [e setBuffer:bi offset:off_row_ids atIndex:5];
+            [e setBuffer:bd offset:off_dst atIndex:6];
+            [e setBytes:&rcfg length:sizeof(rcfg) atIndex:7];
+            dispatch_end(e, enc_owned, (w->pc + 127u) / 128u, (n_rows + 7u) / 8u, 256u);
+        }
+        return FTQ_OK;
     }
 }

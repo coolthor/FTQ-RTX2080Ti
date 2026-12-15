@@ -1079,6 +1079,275 @@ ftq_status launch_gemv_impl(Weights v, unsigned pr, const X *x, unsigned nx,
     return dispatch_gemv_rate<false>(v, dim3(pr / 16u), x, nx, y, ny, stream);
 }
 
+static __device__ __forceinline__ uint16_t row128_u16(const uint8_t *p) {
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+
+static __device__ __forceinline__ uint32_t row128_u32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+static __device__ __forceinline__ unsigned row128_unpack_fine(const uint8_t *fine_base, unsigned g, unsigned c16, unsigned fb) {
+    if (fb == 1u) return (row128_u16(fine_base + 2u * g) >> c16) & 1u;
+    if (fb == 2u) return (row128_u32(fine_base + 4u * g) >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        unsigned lo2 = (row128_u32(fine_base + 4u * g) >> (2u * c16)) & 3u;
+        unsigned b1 = (row128_u16(fine_base + 32u + 2u * g) >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    unsigned f4 = (row128_u32(fine_base + (c16 < 8u ? 0u : 32u) + 4u * g) >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) return f4 | (((row128_u16(fine_base + 64u + 2u * g) >> c16) & 1u) << 4u);
+    return f4 | (((row128_u32(fine_base + 64u + 4u * g) >> (2u * c16)) & 3u) << 4u);
+}
+
+static __device__ __forceinline__ unsigned tile16_unpack_fine_elem(const uint32_t *plane, unsigned r_in, unsigned c16, unsigned fb) {
+    if (fb == 1u) return (reinterpret_cast<const uint16_t *>(plane)[r_in] >> c16) & 1u;
+    if (fb == 2u) return (plane[r_in] >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        unsigned lo2 = (plane[r_in] >> (2u * c16)) & 3u;
+        unsigned b1 = (reinterpret_cast<const uint16_t *>(plane + 16u)[r_in] >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    unsigned f4 = (plane[(c16 < 8u ? 0u : 16u) + r_in] >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) return f4 | (((reinterpret_cast<const uint16_t *>(plane + 32u)[r_in] >> c16) & 1u) << 4u);
+    return f4 | (((plane[32u + r_in] >> (2u * c16)) & 3u) << 4u);
+}
+
+static __device__ __forceinline__ void row128_decode_block_f32(
+    const uint8_t *tile_ptr, float rscale, const float2 *lut, const uint8_t *signs_in,
+    unsigned nc, unsigned fb, float fine_delta, unsigned lut_shift, unsigned lut_mask,
+    unsigned tc, unsigned lane, bool fused, float v[4]) {
+    unsigned side = lane & 1u;
+    unsigned grp_in_half = lane >> 4u;
+    unsigned pair_in_grp = (lane >> 1u) & 7u;
+    unsigned col_in_grp = lane & 15u;
+    float fcenter = fb ? (0.5f * float((1u << fb) - 1u)) : 0.0f;
+    const uint8_t *fine_base = tile_ptr + nc;
+    unsigned total_bits = 8u * nc;
+    #pragma unroll
+    for (unsigned k = 0u; k < 4u; ++k) {
+        unsigned g = 2u * k + grp_in_half;
+        unsigned j = g * 8u + pair_in_grp;
+        unsigned end_b = ((j + 1u) * nc) >> 3u;
+        unsigned start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+        unsigned i0 = start >> 3u;
+        unsigned bi = start & 7u;
+        unsigned i1 = (i0 + 1u == nc) ? 0u : (i0 + 1u);
+        unsigned i2 = (i1 + 1u == nc) ? 0u : (i1 + 1u);
+        unsigned w24 = (uint32_t(tile_ptr[i0]) << 16) | (uint32_t(tile_ptr[i1]) << 8) | uint32_t(tile_ptr[i2]);
+        unsigned state = (w24 >> (8u - bi)) & 0xFFFFu;
+        unsigned h = state * 0x61C88647u;
+        float2 lp = lut[(h >> lut_shift) & lut_mask];
+        float w = (side == 0u) ? lp.x : lp.y;
+        if ((h & ((side == 0u) ? 0x00008000u : 0x80000000u)) != 0u) w = -w;
+        if (fb) {
+            unsigned u = row128_unpack_fine(fine_base, g, col_in_grp, fb);
+            w = apply_fine_delta(w, fine_delta, float(u) - fcenter, fused);
+        }
+        v[k] = mul_ieee(w, rscale);
+    }
+    if (signs_in) {
+        #pragma unroll
+        for (int d = 1; d <= 16; d *= 2) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float s = __shfl_xor_sync(full, v[k], d);
+                v[k] = (lane & unsigned(d)) ? (s - v[k]) : (v[k] + s);
+            }
+        }
+        butterfly(v[0], v[1]);
+        butterfly(v[2], v[3]);
+        butterfly(v[0], v[2]);
+        butterfly(v[1], v[3]);
+        const size_t sb = size_t(tc) * 16u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            unsigned i = lane + 32u * unsigned(k);
+            bool neg = ((signs_in[sb + (i >> 3)] >> (i & 7u)) & 1u) != 0u;
+            v[k] = v[k] * (neg ? -0.08838834764831844f : 0.08838834764831844f);
+        }
+    }
+}
+
+__global__ void decode_row128_f32_kernel(
+    Weights w, unsigned rows, unsigned cols, size_t row_pitch_bytes,
+    const uint8_t *signs_in, float *dst, ptrdiff_t dst_stride, bool fused) {
+    unsigned warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31u;
+    unsigned tc = blockIdx.x;
+    unsigned tpr = w.pc >> 7u;
+    if (tc >= tpr) return;
+    unsigned col0 = tc * 128u;
+    for (unsigned row = blockIdx.y * 4u + warp; row < rows; row += gridDim.y * 4u) {
+        const uint8_t *tile_ptr = w.payload + size_t(row) * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
+        float v[4];
+        row128_decode_block_f32(tile_ptr, w.scales[row], w.precise, signs_in,
+                                w.fixed.nc, w.fixed.fine_bits, w.fixed.fine_delta,
+                                w.lut_shift, w.lut_mask, tc, lane, fused, v);
+        float *drow = dst + ptrdiff_t(row) * dst_stride;
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned col = col0 + lane + 32u * k;
+            if (col < cols) drow[col] = v[k];
+        }
+    }
+}
+
+__global__ void decode_row128_f16_kernel(
+    Weights w, unsigned rows, unsigned cols, size_t row_pitch_bytes,
+    const uint8_t *signs_in, uint16_t *dst, ptrdiff_t dst_stride, bool fused) {
+    unsigned warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31u;
+    unsigned tc = blockIdx.x;
+    unsigned tpr = w.pc >> 7u;
+    if (tc >= tpr) return;
+    unsigned col0 = tc * 128u;
+    for (unsigned row = blockIdx.y * 4u + warp; row < rows; row += gridDim.y * 4u) {
+        const uint8_t *tile_ptr = w.payload + size_t(row) * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
+        float v[4];
+        row128_decode_block_f32(tile_ptr, w.scales[row], w.precise, signs_in,
+                                w.fixed.nc, w.fixed.fine_bits, w.fixed.fine_delta,
+                                w.lut_shift, w.lut_mask, tc, lane, fused, v);
+        uint16_t *drow = dst + ptrdiff_t(row) * dst_stride;
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned col = col0 + lane + 32u * k;
+            if (col < cols) write_value(drow + col, v[k]);
+        }
+    }
+}
+
+__global__ void get_rows_row128_f32_kernel(
+    Weights w, unsigned rows, unsigned cols, size_t row_pitch_bytes,
+    const uint8_t *signs_in, const int32_t *row_ids, uint32_t n_rows,
+    float *dst, ptrdiff_t dst_stride, bool fused) {
+    unsigned warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31u;
+    unsigned tc = blockIdx.x;
+    unsigned tpr = w.pc >> 7u;
+    if (tc >= tpr) return;
+    unsigned col0 = tc * 128u;
+    for (size_t out_idx = size_t(blockIdx.y) * 4u + warp; out_idx < size_t(n_rows);
+         out_idx += size_t(gridDim.y) * 4u) {
+        int32_t rid = row_ids[out_idx];
+        float *drow = dst + ptrdiff_t(out_idx) * dst_stride;
+        if (rid < 0 || unsigned(rid) >= rows) {
+            #pragma unroll
+            for (unsigned k = 0u; k < 4u; ++k) {
+                unsigned col = col0 + lane + 32u * k;
+                if (col < cols) drow[col] = 0.0f;
+            }
+            continue;
+        }
+        unsigned row = unsigned(rid);
+        const uint8_t *tile_ptr = w.payload + size_t(row) * row_pitch_bytes + size_t(tc) * w.fixed.tile_bytes;
+        float v[4];
+        row128_decode_block_f32(tile_ptr, w.scales[row], w.precise, signs_in,
+                                w.fixed.nc, w.fixed.fine_bits, w.fixed.fine_delta,
+                                w.lut_shift, w.lut_mask, tc, lane, fused, v);
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned col = col0 + lane + 32u * k;
+            if (col < cols) drow[col] = v[k];
+        }
+    }
+}
+
+__global__ void get_rows_tile16_f32_kernel(
+    Weights w, unsigned rows, unsigned cols,
+    const uint8_t *signs_in, const int32_t *row_ids, uint32_t n_rows,
+    float *dst, ptrdiff_t dst_stride, bool fused) {
+    unsigned warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31u;
+    unsigned blk = blockIdx.x;
+    unsigned col_base = blk * 128u;
+    unsigned n_tiles_row = w.pc >> 4u;
+    if (blk * 8u >= n_tiles_row) return;
+    for (size_t out_idx = size_t(blockIdx.y) * 4u + warp; out_idx < size_t(n_rows);
+         out_idx += size_t(gridDim.y) * 4u) {
+        int32_t rid = row_ids[out_idx];
+        float *drow = dst + ptrdiff_t(out_idx) * dst_stride;
+        if (rid < 0 || unsigned(rid) >= rows) {
+            #pragma unroll
+            for (unsigned k = 0u; k < 4u; ++k) {
+                unsigned col = col_base + lane + 32u * k;
+                if (col < cols) drow[col] = 0.0f;
+            }
+            continue;
+        }
+        unsigned row = unsigned(rid);
+        unsigned tr = row >> 4u;
+        unsigned r_in = row & 15u;
+        TileRowRate rate = tile_row_rate(w, tr);
+        unsigned nc = rate.nc;
+        unsigned fb = rate.fine_bits;
+        unsigned nwords = nc >> 1u;
+        unsigned total_bits = 16u * nc;
+        float rscale = w.scales[row];
+        float fcenter = fb ? (0.5f * float((1u << fb) - 1u)) : 0.0f;
+        unsigned c16 = lane & 15u;
+        unsigned side = lane & 1u;
+        unsigned j = r_in * 8u + (c16 >> 1u);
+        unsigned end_b = ((j + 1u) * nc) >> 3u;
+        unsigned start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+        unsigned wi = start >> 5u;
+        unsigned bi = start & 31u;
+        unsigned wi_next = (wi + 1u == nwords) ? 0u : (wi + 1u);
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned c128 = lane + 32u * k;
+            unsigned tc = blk * 8u + (c128 >> 4u);
+            unsigned col = col_base + c128;
+            if (tc < n_tiles_row && (signs_in != nullptr || col < cols)) {
+                const uint32_t *tile = reinterpret_cast<const uint32_t *>(
+                    w.payload + rate.byte_offset + size_t(tc) * rate.tile_bytes);
+                uint32_t w0 = tile[wi];
+                uint32_t state = (bi <= 16u)
+                    ? ((w0 >> (16u - bi)) & 0xFFFFu)
+                    : (((w0 << (bi - 16u)) | (tile[wi_next] >> (48u - bi))) & 0xFFFFu);
+                unsigned h = state * 0x61C88647u;
+                float2 lp = w.precise[(h >> w.lut_shift) & w.lut_mask];
+                float val = (side == 0u) ? lp.x : lp.y;
+                if ((h & ((side == 0u) ? 0x00008000u : 0x80000000u)) != 0u) val = -val;
+                if (fb) {
+                    unsigned u = tile16_unpack_fine_elem(tile + nwords, r_in, c16, fb);
+                    val = apply_fine_delta(val, rate.fine_delta, float(u) - fcenter, fused);
+                }
+                v[k] = mul_ieee(val, rscale);
+            }
+        }
+        if (signs_in) {
+            #pragma unroll
+            for (int d = 1; d <= 16; d *= 2) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float s = __shfl_xor_sync(full, v[k], d);
+                    v[k] = (lane & unsigned(d)) ? (s - v[k]) : (v[k] + s);
+                }
+            }
+            butterfly(v[0], v[1]);
+            butterfly(v[2], v[3]);
+            butterfly(v[0], v[2]);
+            butterfly(v[1], v[3]);
+            const size_t sb = size_t(blk) * 16u;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned i = lane + 32u * unsigned(k);
+                bool neg = ((signs_in[sb + (i >> 3)] >> (i & 7u)) & 1u) != 0u;
+                v[k] = v[k] * (neg ? -0.08838834764831844f : 0.08838834764831844f);
+            }
+        }
+        #pragma unroll
+        for (unsigned k = 0u; k < 4u; ++k) {
+            unsigned col = col_base + lane + 32u * k;
+            if (col < cols) drow[col] = v[k];
+        }
+    }
+}
+
 } // namespace
 
 namespace ftq_cuda_internal {
@@ -1160,6 +1429,22 @@ ftq_status ftq_cuda_decode_f32(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) {
+        const unsigned out_rows = w->fmt.rows;
+        const unsigned out_cols = padded ? w->pc : w->fmt.cols;
+        Buffer<float> m;
+        FTQ_RETURN_IF_ERROR(m.alloc(size_t(out_rows) * w->pc));
+        const unsigned tpr = w->pc / FTQ_ROW_TILE_COLS;
+        const unsigned gy = std::max(1u, std::min<unsigned>(65535u, (out_rows + 3u) / 4u));
+        decode_row128_f32_kernel<<<dim3(tpr, gy), 128u>>>(
+            w->view(), out_rows, w->pc, w->tile_row_pitch_bytes,
+            keep_rot ? nullptr : w->signs_in_ptr, m.p, ptrdiff_t(w->pc), probe_cpu_decode_uses_fma());
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+        size_t width = size_t(out_cols) * sizeof(float);
+        FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy2D(dst, width, m.p, size_t(w->pc) * sizeof(float),
+                                              width, out_rows, cudaMemcpyDeviceToHost));
+        return m.release();
+    }
     Buffer<float> m;
     FTQ_RETURN_IF_ERROR(decode_stored_matrix_f32(*w, m));
     size_t blocks = size_t(w->pr) * w->pc / 128;
@@ -1184,6 +1469,7 @@ ftq_status ftq_cuda_dequant_i8_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
     const unsigned rows = padded ? w->pr : w->fmt.rows;
     const unsigned cols = padded ? w->pc : w->fmt.cols;
@@ -1265,6 +1551,14 @@ ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *
     FTQ_RETURN_IF_ERROR(ftq_internal::validate_row_stride_bytes(dst_row_stride_bytes, sizeof(uint16_t), cols, rows));
     const ptrdiff_t stride_elems = dst_row_stride_bytes / (ptrdiff_t)sizeof(uint16_t);
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) {
+        const unsigned tpr = w->pc / FTQ_ROW_TILE_COLS;
+        const unsigned gy = std::max(1u, std::min<unsigned>(65535u, (rows + 3u) / 4u));
+        decode_row128_f16_kernel<<<dim3(tpr, gy), 128u, 0, stream>>>(
+            w->view(), rows, cols, w->tile_row_pitch_bytes,
+            keep_rot ? nullptr : w->signs_in_ptr, d_f16, stride_elems, probe_cpu_decode_uses_fma());
+        return status(cudaGetLastError());
+    }
     const unsigned total_tr = w->pr / 16u;
     const unsigned tpr = w->pc / 16u;
     const bool fused = probe_cpu_decode_uses_fma();
@@ -1319,6 +1613,52 @@ ftq_status ftq_cuda_dequant_i8(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(scales, ds.p, size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost));
     FTQ_RETURN_IF_ERROR(ds.release());
     return dq.release();
+}
+
+ftq_status ftq_cuda_get_rows_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                        const int32_t *d_row_ids, uint32_t n_rows,
+                                        float *d_dst, ptrdiff_t dst_row_stride_bytes,
+                                        void *cuda_stream) {
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    const bool row_tile = (w->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    if (!row_tile && w->signs_out_ptr) return FTQ_ERROR_UNSUPPORTED;
+    if (n_rows == 0u) return FTQ_OK;
+    if (!d_row_ids || !d_dst) return FTQ_ERROR_INVALID_ARG;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    FTQ_RETURN_IF_ERROR(ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), w->fmt.cols, n_rows));
+    if ((reinterpret_cast<uintptr_t>(d_row_ids) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(d_dst) & 3u) != 0u) {
+        return FTQ_ERROR_BAD_ALIGNMENT;
+    }
+    const size_t ids_bytes = size_t(n_rows) * sizeof(int32_t);
+    size_t span_dst_elems = 0u, dst_bytes = 0u;
+    const ptrdiff_t stride_elems = eff_stride / ptrdiff_t(sizeof(float));
+    if (!ftq_internal::safe_mul_size(size_t(n_rows - 1u), size_t(stride_elems), &span_dst_elems) ||
+        span_dst_elems > SIZE_MAX - size_t(w->fmt.cols) ||
+        !ftq_internal::safe_mul_size(span_dst_elems + size_t(w->fmt.cols), sizeof(float), &dst_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    if (ftq_internal::ranges_overlap(d_row_ids, ids_bytes, d_dst, dst_bytes)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    const bool fused = probe_cpu_decode_uses_fma();
+    const unsigned gy = std::max(1u, std::min<unsigned>(65535u, (n_rows + 3u) / 4u));
+    if (row_tile) {
+        const unsigned tpr = w->pc / FTQ_ROW_TILE_COLS;
+        get_rows_row128_f32_kernel<<<dim3(tpr, gy), 128u, 0, stream>>>(
+            w->view(), w->fmt.rows, w->fmt.cols, w->tile_row_pitch_bytes,
+            w->signs_in_ptr, d_row_ids, n_rows, d_dst, stride_elems, fused);
+    } else {
+        const unsigned nblk = (w->pc + 127u) / 128u;
+        get_rows_tile16_f32_kernel<<<dim3(nblk, gy), 128u, 0, stream>>>(
+            w->view(), w->fmt.rows, w->fmt.cols,
+            w->signs_in_ptr, d_row_ids, n_rows, d_dst, stride_elems, fused);
+    }
+    return status(cudaGetLastError());
 }
 
 } // extern "C"

@@ -121,6 +121,13 @@ FTQ_CUDA_API ftq_status ftq_cuda_decode_f16_device(ftq_cuda_ctx *ctx, const ftq_
                                                    uint16_t *d_f16, ptrdiff_t dst_row_stride_bytes,
                                                    uint32_t decode_flags, void *cuda_stream);
 
+/* Device-side row gather: decodes logical rows d_row_ids[0..n_rows-1] into d_dst[n_rows, cols] (F32).
+ * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors. */
+FTQ_CUDA_API ftq_status ftq_cuda_get_rows_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
+                                                     const int32_t *d_row_ids, uint32_t n_rows,
+                                                     float *d_dst, ptrdiff_t dst_row_stride_bytes,
+                                                     void *cuda_stream);
+
 /* Dequantize on GPU to host INT8 [rows, cols] + FP32 row scales [rows] (stored domain).
  * Eligible INT8-grid rows keep stored_row_scale / 64: with default FTQ_VERIFY_I8_OVERFLOW=OFF,
  * codes are clamped to [-127, 127] without scanning; with FTQ_VERIFY_I8_OVERFLOW=ON, payloads
@@ -238,6 +245,12 @@ FTQ_CUDA_API void ftq_cuda_moe_table_destroy(ftq_cuda_moe_table *tbl);
 /* Returns 1 if every valid slot in tbl is eligible for fused W8A8 packed-GLU prefill
  * (Ampere+ sm >= 80, !has_rot_out, k_pad32 <= 133120, rows >= 32 and rows % 32 == 0, all_w8a8_eligible); else 0. */
 FTQ_CUDA_API int ftq_cuda_moe_table_is_packed_glu_prefill_eligible(const ftq_cuda_moe_table *tbl);
+
+/* Intra-layer shared hidden-side rotation introspection (returns 1 iff all n_slots share identical packed signs). */
+FTQ_CUDA_API int            ftq_cuda_moe_table_has_shared_rot_in(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API int            ftq_cuda_moe_table_has_shared_rot_out(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API const uint8_t *ftq_cuda_moe_table_shared_signs_in(const ftq_cuda_moe_table *tbl);
+FTQ_CUDA_API const uint8_t *ftq_cuda_moe_table_shared_signs_out(const ftq_cuda_moe_table *tbl);
 
 /* Routing-driven MoE GEMM with zero host sync after table construction (when CUDA stream-ordered
  * memory pools are supported) and direct F32 I/O.

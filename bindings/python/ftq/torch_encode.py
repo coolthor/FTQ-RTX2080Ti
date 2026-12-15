@@ -31,6 +31,7 @@ from . import (
     FTQ_FLAG_ROT_BOTH_128,
     FTQ_FLAG_ROT_IN_128,
     FTQ_FLAG_ROT_OUT_128,
+    FTQ_FLAG_ROW_TILE,
     FTQ_FLAG_VAR_RATE,
     FTQ_LUT_FIB512,
     FTQ_LUT_FIB1024,
@@ -300,12 +301,14 @@ def _fit_custom_lut_torch(
         return a, b, qa, qb, raw_h.view(np.uint8).reshape(-1).copy()
 
 
-def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Reverse-index Cholesky H = U D U^T in FP64 with descending 16-column tile-column trace order."""
+def _factor_ldlq_torch(
+    H: torch.Tensor, tile_cols: int = 16
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reverse-index Cholesky H = U D U^T in FP64 with descending tile-column trace order."""
     orig_dev = H.device
     calc_dev = torch.device("cpu") if orig_dev.type == "mps" else orig_dev
     pc = H.shape[0]
-    tiles_per_row = pc // 16
+    tiles_per_row = pc // tile_cols
     # Two-step cast: MPS rejects direct .to(device="cpu", dtype=torch.float64) with "Undefined type Double".
     Hd = H.to(device=calc_dev).to(dtype=torch.float64)
     Hd = 0.5 * (Hd + Hd.T)
@@ -314,12 +317,12 @@ def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, tor
     if not math.isfinite(diag_mean) or diag_mean <= 0.0:
         diag_mean = 1.0
     damp = 1e-2 * diag_mean
-    # Order 16-column tile columns by descending Hessian diagonal trace before reverse Cholesky
-    tile_col_trace = diag.reshape(tiles_per_row, 16).sum(dim=1)
+    # Order tile columns by descending Hessian diagonal trace before reverse Cholesky
+    tile_col_trace = diag.reshape(tiles_per_row, tile_cols).sum(dim=1)
     tile_col_order_cpu = torch.argsort(tile_col_trace.to("cpu"), descending=True, stable=True)
     tile_col_order_calc = tile_col_order_cpu.to(device=calc_dev, dtype=torch.long)
     col_perm_calc = (
-        tile_col_order_calc[:, None] * 16 + torch.arange(16, device=calc_dev, dtype=torch.long)[None, :]
+        tile_col_order_calc[:, None] * tile_cols + torch.arange(tile_cols, device=calc_dev, dtype=torch.long)[None, :]
     ).reshape(pc)
     Hd = Hd.index_select(0, col_perm_calc).index_select(1, col_perm_calc)
     Hd = Hd + torch.eye(pc, dtype=torch.float64, device=calc_dev) * damp
@@ -342,13 +345,65 @@ def _factor_ldlq_torch(H: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, tor
 # Bit-Exact Tile Bitstream Packing (Coarse MSB-First + Plane-Major Fine)
 # ---------------------------------------------------------------------------
 
+def _pack_fine_planes_numpy(
+    out: np.ndarray,
+    off: int,
+    u_np: np.ndarray,  # uint8 [B, G, 16]
+    fb: int,
+) -> None:
+    """Pack plane-major fine sub-planes into `out[:, off:]` (works for G=16 or G=8 groups)."""
+    B, n_groups, _ = u_np.shape
+    u = u_np.astype(np.uint32)
+    n2 = n_groups * 2
+    n4 = n_groups * 4
+    if fb == 1:
+        shifts = np.arange(16, dtype=np.uint32)
+        b1 = np.bitwise_or.reduce((u & 1) << shifts[None, None, :], axis=-1).astype("<u2")
+        out[:, off : off + n2] = b1.view(np.uint8).reshape(B, n2)
+    elif fb == 2:
+        shifts = 2 * np.arange(16, dtype=np.uint32)
+        b2 = np.bitwise_or.reduce((u & 3) << shifts[None, None, :], axis=-1).astype("<u4")
+        out[:, off : off + n4] = b2.view(np.uint8).reshape(B, n4)
+    elif fb == 3:
+        s2 = 2 * np.arange(16, dtype=np.uint32)
+        s1 = np.arange(16, dtype=np.uint32)
+        b2 = np.bitwise_or.reduce((u & 3) << s2[None, None, :], axis=-1).astype("<u4")
+        b1 = np.bitwise_or.reduce(((u >> 2) & 1) << s1[None, None, :], axis=-1).astype("<u2")
+        out[:, off : off + n4] = b2.view(np.uint8).reshape(B, n4)
+        out[:, off + n4 : off + n4 + n2] = b1.view(np.uint8).reshape(B, n2)
+    elif fb == 4:
+        s4 = 4 * np.arange(8, dtype=np.uint32)
+        lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        out[:, off : off + n4] = lo.view(np.uint8).reshape(B, n4)
+        out[:, off + n4 : off + 2 * n4] = hi.view(np.uint8).reshape(B, n4)
+    elif fb == 5:
+        s4 = 4 * np.arange(8, dtype=np.uint32)
+        s1 = np.arange(16, dtype=np.uint32)
+        lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        b1 = np.bitwise_or.reduce(((u >> 4) & 1) << s1[None, None, :], axis=-1).astype("<u2")
+        out[:, off : off + n4] = lo.view(np.uint8).reshape(B, n4)
+        out[:, off + n4 : off + 2 * n4] = hi.view(np.uint8).reshape(B, n4)
+        out[:, off + 2 * n4 : off + 2 * n4 + n2] = b1.view(np.uint8).reshape(B, n2)
+    else:  # fb == 6
+        s4 = 4 * np.arange(8, dtype=np.uint32)
+        s2 = 2 * np.arange(16, dtype=np.uint32)
+        lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
+        b2 = np.bitwise_or.reduce(((u >> 4) & 3) << s2[None, None, :], axis=-1).astype("<u4")
+        out[:, off : off + n4] = lo.view(np.uint8).reshape(B, n4)
+        out[:, off + n4 : off + 2 * n4] = hi.view(np.uint8).reshape(B, n4)
+        out[:, off + 2 * n4 : off + 3 * n4] = b2.view(np.uint8).reshape(B, n4)
+
+
 def _pack_tiles_numpy(
     states_np: np.ndarray,  # int32 [B, 128]
     u_np: Optional[np.ndarray],  # uint8 [B, 16, 16] or None
     nc: int,
     fb: int,
 ) -> np.ndarray:
-    """Pack B tiles into exact FTQ1 wire layout [B, tile_bytes] uint8."""
+    """Pack B 16x16 tiles into exact FTQ1 wire layout [B, tile_bytes] uint8."""
     B = states_np.shape[0]
     coarse_words = nc // 2
     tile_bytes = 4 * (coarse_words + 8 * fb)
@@ -371,47 +426,37 @@ def _pack_tiles_numpy(
 
     # 2. Pack plane-major fine sub-planes (matches ftq_pack_fine_row16 bit-for-bit)
     if fb > 0 and u_np is not None:
-        u = u_np.astype(np.uint32)  # [B, 16, 16]
-        off = 4 * coarse_words
-        if fb == 1:
-            shifts = np.arange(16, dtype=np.uint32)
-            b1 = np.bitwise_or.reduce((u & 1) << shifts[None, None, :], axis=-1).astype("<u2")
-            out[:, off : off + 32] = b1.view(np.uint8).reshape(B, 32)
-        elif fb == 2:
-            shifts = (2 * np.arange(16, dtype=np.uint32))
-            b2 = np.bitwise_or.reduce((u & 3) << shifts[None, None, :], axis=-1).astype("<u4")
-            out[:, off : off + 64] = b2.view(np.uint8).reshape(B, 64)
-        elif fb == 3:
-            s2 = 2 * np.arange(16, dtype=np.uint32)
-            s1 = np.arange(16, dtype=np.uint32)
-            b2 = np.bitwise_or.reduce((u & 3) << s2[None, None, :], axis=-1).astype("<u4")
-            b1 = np.bitwise_or.reduce(((u >> 2) & 1) << s1[None, None, :], axis=-1).astype("<u2")
-            out[:, off : off + 64] = b2.view(np.uint8).reshape(B, 64)
-            out[:, off + 64 : off + 96] = b1.view(np.uint8).reshape(B, 32)
-        elif fb == 4:
-            s4 = 4 * np.arange(8, dtype=np.uint32)
-            lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            out[:, off : off + 64] = lo.view(np.uint8).reshape(B, 64)
-            out[:, off + 64 : off + 128] = hi.view(np.uint8).reshape(B, 64)
-        elif fb == 5:
-            s4 = 4 * np.arange(8, dtype=np.uint32)
-            s1 = np.arange(16, dtype=np.uint32)
-            lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            b1 = np.bitwise_or.reduce(((u >> 4) & 1) << s1[None, None, :], axis=-1).astype("<u2")
-            out[:, off : off + 64] = lo.view(np.uint8).reshape(B, 64)
-            out[:, off + 64 : off + 128] = hi.view(np.uint8).reshape(B, 64)
-            out[:, off + 128 : off + 160] = b1.view(np.uint8).reshape(B, 32)
-        else:  # fb == 6
-            s4 = 4 * np.arange(8, dtype=np.uint32)
-            s2 = 2 * np.arange(16, dtype=np.uint32)
-            lo = np.bitwise_or.reduce((u[:, :, :8] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            hi = np.bitwise_or.reduce((u[:, :, 8:] & 15) << s4[None, None, :], axis=-1).astype("<u4")
-            b2 = np.bitwise_or.reduce(((u >> 4) & 3) << s2[None, None, :], axis=-1).astype("<u4")
-            out[:, off : off + 64] = lo.view(np.uint8).reshape(B, 64)
-            out[:, off + 64 : off + 128] = hi.view(np.uint8).reshape(B, 64)
-            out[:, off + 128 : off + 192] = b2.view(np.uint8).reshape(B, 64)
+        _pack_fine_planes_numpy(out, 4 * coarse_words, u_np, fb)
+    return out
+
+
+def _pack_row_tiles_numpy(
+    states_np: np.ndarray,  # int32 [B, 64]
+    u_np: Optional[np.ndarray],  # uint8 [B, 8, 16] or None
+    nc: int,
+    fb: int,
+) -> np.ndarray:
+    """Pack B 1x128 row-trellis tiles into exact FTQ1 wire layout [B, nc + 16*fb] uint8."""
+    B = states_np.shape[0]
+    tile_bytes = nc + 16 * fb
+    out = np.zeros((B, tile_bytes), dtype=np.uint8)
+
+    # 1. Pack coarse MSB-first bitstream across 64 steps into nc bytes
+    ends = pair_end_bits(nc, n_pairs=64)
+    prev_end = 0
+    bit_pos = 0
+    for j in range(64):
+        f = ends[j] - prev_end
+        prev_end = ends[j]
+        fresh = (states_np[:, j].astype(np.uint32)) & np.uint32((1 << f) - 1)
+        for b in range(f - 1, -1, -1):
+            bit = ((fresh >> np.uint32(b)) & np.uint32(1)).astype(np.uint8)
+            out[:, bit_pos >> 3] |= bit << np.uint8(7 - (bit_pos & 7))
+            bit_pos += 1
+
+    # 2. Pack plane-major fine sub-planes across 8 groups of 16 columns
+    if fb > 0 and u_np is not None:
+        _pack_fine_planes_numpy(out, nc, u_np, fb)
     return out
 
 
@@ -428,6 +473,7 @@ def encode_torch(
     hadamard: bool = False,
     rot_in: Optional[bool] = None,
     rot_out: Optional[bool] = None,
+    row_tile: bool = False,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
@@ -491,7 +537,9 @@ def encode_torch(
         raise ValueError("fit_custom_lut=True and custom_lut=... are mutually exclusive")
     use_custom_lut = fit_custom_lut or (custom_lut is not None)
     use_rot_in = hadamard if rot_in is None else bool(rot_in)
-    use_rot_out = hadamard if rot_out is None else bool(rot_out)
+    use_rot_out = (False if row_tile else hadamard) if rot_out is None else bool(rot_out)
+    if row_tile and use_rot_out:
+        raise ValueError("row_tile=True is incompatible with rot_out=True")
     flags = 0
     if use_rot_in:
         flags |= FTQ_FLAG_ROT_IN_128
@@ -499,13 +547,18 @@ def encode_torch(
         flags |= FTQ_FLAG_ROT_OUT_128
     if use_custom_lut:
         flags |= FTQ_FLAG_CUSTOM_LUT
+    if row_tile:
+        flags |= FTQ_FLAG_ROW_TILE
 
-    rmult = 128 if use_rot_out else 16
-    cmult = 128 if use_rot_in else 16
+    rmult = 1 if row_tile else (128 if use_rot_out else 16)
+    cmult = 128 if (row_tile or use_rot_in) else 16
     pr = ((rows + rmult - 1) // rmult) * rmult
     pc = ((cols + cmult - 1) // cmult) * cmult
-    tile_rows = pr // 16
-    tiles_per_row = pc // 16
+    tile_rows = pr if row_tile else (pr // 16)
+    tile_col_dim = 128 if row_tile else 16
+    tiles_per_row = pc // tile_col_dim
+    n_pairs = 64 if row_tile else 128
+    tile_elems = 2 * n_pairs
 
     stored_weights = torch.zeros((pr, pc), dtype=torch.float32, device=dev)
     stored_weights[:rows, :cols] = W_in
@@ -545,7 +598,7 @@ def encode_torch(
             if use_rot_in:
                 H_use = _fwht128_rows(H_use, signs_in_t)
                 H_use = _fwht128_cols(H_use, signs_in_t)
-            col_imp, U_ldlq, ldlq_tile_col_order, ldlq_col_perm = _factor_ldlq_torch(H_use)
+            col_imp, U_ldlq, ldlq_tile_col_order, ldlq_col_perm = _factor_ldlq_torch(H_use, tile_cols=tile_col_dim)
             if not use_rot_in and pc > cols:
                 col_imp[cols:] = 0.0
         else:
@@ -629,20 +682,20 @@ def encode_torch(
 
     def encode_tiles_chunked(y_tiles: torch.Tensor, w_tiles: torch.Tensor, cur_delta: float):
         B_tot = y_tiles.shape[0]
-        all_states = torch.empty((B_tot, 128), dtype=torch.int32, device=dev)
+        all_states = torch.empty((B_tot, n_pairs), dtype=torch.int32, device=dev)
         for s0 in range(0, B_tot, tile_batch_size):
             s1 = min(B_tot, s0 + tile_batch_size)
             all_states[s0:s1] = viterbi_exact_batch(
                 y_tiles[s0:s1], w_tiles[s0:s1],
                 lut_a, lut_b, lut_a_i8, lut_b_i8,
-                nc, fb, cur_delta, use_i8_lut, use_triton=use_triton,
+                nc, fb, cur_delta, use_i8_lut, use_triton=use_triton, n_pairs=n_pairs,
             )
         st_l = all_states.to(torch.int64)
         c0 = v0_all[st_l]
         c1 = v1_all[st_l]
-        coarse = torch.stack((c0, c1), dim=-1).reshape(B_tot, 256)
+        coarse = torch.stack((c0, c1), dim=-1).reshape(B_tot, tile_elems)
         if fb > 0:
-            qc = torch.stack((q0_all[st_l], q1_all[st_l]), dim=-1).reshape(B_tot, 256)
+            qc = torch.stack((q0_all[st_l], q1_all[st_l]), dim=-1).reshape(B_tot, tile_elems)
             recon, u_codes = _quant_fine_torch(coarse, y_tiles, fb, cur_delta, use_i8_lut, qc)
         else:
             recon, u_codes = coarse, None
@@ -659,44 +712,54 @@ def encode_torch(
         if U_ldlq is None:
             # All tile columns independent -> batch ALL tiles across the whole matrix!
             y_full = stored_weights * inv_sc[:, None]
-            y_tiles = y_full.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
-            w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
-            st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
-            W_recon = recon_all.reshape(tile_rows, tiles_per_row, 16, 16).permute(0, 2, 1, 3).reshape(pr, pc)
+            if row_tile:
+                y_tiles = y_full.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
+                w_tiles = w_mat.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
+                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
+                W_recon = recon_all.reshape(pr, tiles_per_row, 128).reshape(pr, pc)
+            else:
+                y_tiles = y_full.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+                w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+                st_all, coarse_all, recon_all, u_all = encode_tiles_chunked(y_tiles, w_tiles, delta)
+                W_recon = recon_all.reshape(tile_rows, tiles_per_row, 16, 16).permute(0, 2, 1, 3).reshape(pr, pc)
             W_target_ref = stored_weights
             final_states = st_all
             final_u = u_all
         else:
-            # Tile-column reverse-Cholesky LDLQ (descending 16-col trace order) with GPU addmm_ error feedback
+            # Tile-column reverse-Cholesky LDLQ (descending tile-col trace order) with GPU addmm_ error feedback
             assert ldlq_tile_col_order is not None and ldlq_col_perm is not None
             inv_col_perm = torch.argsort(ldlq_col_perm)
             stored_weights_ordered = stored_weights.index_select(1, ldlq_col_perm)
             W_work_ord = stored_weights_ordered.clone()
-            st_grid = torch.empty((tile_rows, tiles_per_row, 128), dtype=torch.int32, device=dev)
-            u_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.int32, device=dev) if fb > 0 else None
-            coarse_grid = torch.empty((tile_rows, tiles_per_row, 256), dtype=torch.float32, device=dev)
+            st_grid = torch.empty((tile_rows, tiles_per_row, n_pairs), dtype=torch.int32, device=dev)
+            u_grid = torch.empty((tile_rows, tiles_per_row, tile_elems), dtype=torch.int32, device=dev) if fb > 0 else None
+            coarse_grid = torch.empty((tile_rows, tiles_per_row, tile_elems), dtype=torch.float32, device=dev)
             W_recon = torch.empty((pr, pc), dtype=torch.float32, device=dev)
             for pos, tc in enumerate(ldlq_tile_col_order.tolist()):
-                p0, p1 = pos * 16, (pos + 1) * 16
-                c0, c1 = tc * 16, (tc + 1) * 16
-                y_strip = (W_work_ord[:, p0:p1] * inv_sc[:, None]).reshape(tile_rows, 256)
-                w_strip = w_mat[:, c0:c1].reshape(tile_rows, 256)
+                p0, p1 = pos * tile_col_dim, (pos + 1) * tile_col_dim
+                c0, c1 = tc * tile_col_dim, (tc + 1) * tile_col_dim
+                y_strip = (W_work_ord[:, p0:p1] * inv_sc[:, None]).reshape(tile_rows, tile_elems)
+                w_strip = w_mat[:, c0:c1].reshape(tile_rows, tile_elems)
                 st_s, c_s, rec_s, u_s = encode_tiles_chunked(y_strip, w_strip, delta)
                 st_grid[:, tc, :] = st_s
                 if u_grid is not None:
                     u_grid[:, tc, :] = u_s
                 coarse_grid[:, tc, :] = c_s
-                rec_2d = rec_s.reshape(pr, 16)
+                rec_2d = rec_s.reshape(pr, tile_col_dim)
                 W_recon[:, c0:c1] = rec_2d
                 if p1 < pc:
                     err = stored_weights_ordered[:, p0:p1] - rec_2d * row_scales[:, None]
                     W_work_ord[:, p1:].addmm_(err, U_ldlq[p0:p1, p1:])
             W_target_ref = W_work_ord.index_select(1, inv_col_perm)
-            final_states = st_grid.reshape(-1, 128)
-            final_u = u_grid.reshape(-1, 256) if u_grid is not None else None
-            coarse_all = coarse_grid.reshape(-1, 256)
-            y_tiles = (W_target_ref * inv_sc[:, None]).reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
-            w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+            final_states = st_grid.reshape(-1, n_pairs)
+            final_u = u_grid.reshape(-1, tile_elems) if u_grid is not None else None
+            coarse_all = coarse_grid.reshape(-1, tile_elems)
+            if row_tile:
+                y_tiles = (W_target_ref * inv_sc[:, None]).reshape(pr, tiles_per_row, 128).reshape(-1, 128)
+                w_tiles = w_mat.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
+            else:
+                y_tiles = (W_target_ref * inv_sc[:, None]).reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+                w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
 
         if it + 1 < iters:
             # Closed-form optimal row scale refit (FP32 on MPS which lacks FP64, FP64 on CUDA/CPU)
@@ -723,8 +786,12 @@ def encode_torch(
 
     # Pack tiles into exact FTQ1 wire layout
     states_np = final_states.cpu().numpy()
-    u_np = final_u.reshape(-1, 16, 16).to(torch.uint8).cpu().numpy() if (fb > 0 and final_u is not None) else None
-    payload = _pack_tiles_numpy(states_np, u_np, nc, fb).reshape(-1)
+    if row_tile:
+        u_np = final_u.reshape(-1, 8, 16).to(torch.uint8).cpu().numpy() if (fb > 0 and final_u is not None) else None
+        payload = _pack_row_tiles_numpy(states_np, u_np, nc, fb).reshape(-1)
+    else:
+        u_np = final_u.reshape(-1, 16, 16).to(torch.uint8).cpu().numpy() if (fb > 0 and final_u is not None) else None
+        payload = _pack_tiles_numpy(states_np, u_np, nc, fb).reshape(-1)
 
     sc_cpu = row_scales.cpu().numpy().astype(np.float32)
     if scale_kind == FTQ_SCALE_FP32:

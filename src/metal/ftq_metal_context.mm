@@ -260,12 +260,11 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
 
 ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const ftq_tensor &tv) {
     const uint32_t pr = w->pr, pc = w->pc;
-    w->tile_row_rates = allocate(c, size_t(pr / 16u) * sizeof(TileRowRate));
-    w->tile_row_i8_grid_eligible = allocate(c, size_t(pr / 16u));
+    w->is_row_tile = (tv.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
     w->scales = allocate(c, size_t(pr) * 4u);
     w->i8_params[0] = std::make_shared<I8RowParamsCache>();
     w->i8_params[1] = std::make_shared<I8RowParamsCache>();
-    if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible || !w->scales || !w->i8_params[0] || !w->i8_params[1])
+    if (!w->scales || !w->i8_params[0] || !w->i8_params[1])
         return FTQ_ERROR_OUT_OF_MEMORY;
     const bool var = (tv.fmt.flags & FTQ_FLAG_VAR_RATE) != 0u;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
@@ -274,31 +273,47 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
 #endif
     w->may_have_i8_grid_overflow = false;
     w->has_actual_i8_overflow = false;
-    const uint32_t nr = pr / 16u;
-    uint32_t num_eligible_tile_rows = 0u;
-    auto *tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
-    auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
     ftq_rate_spec spec{};
-    for (uint32_t i = 0u; i < nr; ++i) {
-        ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
-        const float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
-        const float eff_delta = delta > 0.0f ? delta : spec.default_delta;
+    uint32_t nr = 0u;
+    TileRowRate *tile_row_rates = nullptr;
+    if (w->is_row_tile) {
+        ftq_rate_info(tv.fmt.rate_q3, &spec);
+        w->row_tile_nc = spec.nc;
+        w->row_tile_fb = spec.fine_bits;
+        w->row_tile_bytes = 2u * uint32_t(tv.fmt.rate_q3);
+        w->row_tile_delta = (tv.fmt.fine_delta > 0.0f) ? tv.fmt.fine_delta : spec.default_delta;
+        w->packed_payload_bytes = size_t(pr) * size_t(pc / FTQ_ROW_TILE_COLS) * size_t(w->row_tile_bytes);
+        w->i8_grid_mode = i8_grid_none_eligible;
+    } else {
+        w->tile_row_rates = allocate(c, size_t(pr / 16u) * sizeof(TileRowRate));
+        w->tile_row_i8_grid_eligible = allocate(c, size_t(pr / 16u));
+        if (!w->tile_row_rates || !w->tile_row_i8_grid_eligible)
+            return FTQ_ERROR_OUT_OF_MEMORY;
+        nr = pr / 16u;
+        uint32_t num_eligible_tile_rows = 0u;
+        tile_row_rates = static_cast<TileRowRate *>(w->tile_row_rates.contents);
+        auto *host_tile_row_i8_grid_eligible = static_cast<uint8_t *>(w->tile_row_i8_grid_eligible.contents);
+        for (uint32_t i = 0u; i < nr; ++i) {
+            ftq_rate_info(var ? tv.row_meta[i].rate_q3 : tv.fmt.rate_q3, &spec);
+            const float delta = var ? tv.row_meta[i].fine_delta : tv.fmt.fine_delta;
+            const float eff_delta = delta > 0.0f ? delta : spec.default_delta;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
-        auto cls = ftq_internal::classify_tile_row_i8_grid(
-            tv.fmt.lut_kind, spec.fine_bits, eff_delta, max_lut_abs_i8);
-        host_tile_row_i8_grid_eligible[i] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
-        if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
+            auto cls = ftq_internal::classify_tile_row_i8_grid(
+                tv.fmt.lut_kind, spec.fine_bits, eff_delta, max_lut_abs_i8);
+            host_tile_row_i8_grid_eligible[i] = (cls != ftq_internal::I8GridClass::off_grid) ? 1u : 0u;
+            if (cls == ftq_internal::I8GridClass::grid_may_overflow) w->may_have_i8_grid_overflow = true;
 #else
-        host_tile_row_i8_grid_eligible[i] = ftq_internal::is_tile_row_i8_grid_eligible(
-            tv.fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
+            host_tile_row_i8_grid_eligible[i] = ftq_internal::is_tile_row_i8_grid_eligible(
+                tv.fmt.lut_kind, spec.fine_bits, eff_delta) ? 1u : 0u;
 #endif
-        num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
-        tile_row_rates[i] = {w->packed_payload_bytes / 4u, eff_delta, spec.nc, spec.fine_bits};
-        w->packed_payload_bytes += size_t(pc / 16u) * spec.tile_bytes;
+            num_eligible_tile_rows += host_tile_row_i8_grid_eligible[i];
+            tile_row_rates[i] = {w->packed_payload_bytes / 4u, eff_delta, spec.nc, spec.fine_bits};
+            w->packed_payload_bytes += size_t(pc / 16u) * spec.tile_bytes;
+        }
+        w->i8_grid_mode = (num_eligible_tile_rows == nr)
+                              ? i8_grid_all_eligible
+                              : (num_eligible_tile_rows == 0u ? i8_grid_none_eligible : i8_grid_mixed);
     }
-    w->i8_grid_mode = (num_eligible_tile_rows == nr)
-                          ? i8_grid_all_eligible
-                          : (num_eligible_tile_rows == 0u ? i8_grid_none_eligible : i8_grid_mixed);
     for (uint32_t i = 0u; i < pr; ++i)
         static_cast<float *>(w->scales.contents)[i] = ftq_internal::load_row_scale(&tv, i);
     uint32_t lut_h2[FTQ_LUT_MAX_ENTRIES];
@@ -313,6 +328,11 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
     for (uint32_t i = 0u; i < lut.entries; ++i) {
         pairs[2u * i] = lut.a[i];
         pairs[2u * i + 1u] = lut.b[i];
+    }
+    if (w->is_row_tile) {
+        w->fp16_mma_safe = false;
+        w->w8a8_eligible = false;
+        return FTQ_OK;
     }
     if (ftq_internal::is_lut_int8(tv.fmt.lut_kind)) {
         uint16_t lut_i8[FTQ_LUT_MAX_ENTRIES];
@@ -332,7 +352,7 @@ ftq_status populate_tensor_metadata(ftq_metal_ctx *c, ftq_metal_tensor *w, const
 ftq_status finalize_w8a8_eligibility(ftq_metal_ctx *c, ftq_metal_tensor *w) {
     w->w8a8_eligible = false;
     w->has_actual_i8_overflow = false;
-    if (w->i8_grid_mode != i8_grid_all_eligible || w->lutI8 == nil)
+    if (w->is_row_tile || w->i8_grid_mode != i8_grid_all_eligible || w->lutI8 == nil)
         return FTQ_OK;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
     if (!w->may_have_i8_grid_overflow) {
@@ -467,6 +487,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->fwht128BatchF32CropStrided = pipeline(c.get(), c->librarySafe, @"fwht128_batch_f32_crop_strided");
         c->f32Copy2d = pipeline(c.get(), c->librarySafe, @"f32_copy_2d");
         c->moeFwhtPrePairsF32 = pipeline(c.get(), c->librarySafe, @"moe_fwht_pre_pairs_f32");
+        c->moeFwhtPreUniqueF32 = pipeline(c.get(), c->librarySafe, @"moe_fwht_pre_unique_f32");
         c->moeGemmF32Pairs = pipeline(c.get(), c->librarySafe, @"moe_gemm_f32_pairs");
         c->moeGemmF32PairsNorot = pipeline(c.get(), c->librarySafe, @"moe_gemm_f32_pairs_norot");
         c->moeFwhtPostPairsF32 = pipeline(c.get(), c->librarySafe, @"moe_fwht_post_pairs_f32");
@@ -490,6 +511,10 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
         c->f32StridedPadScaleI8Batch = pipeline(c.get(), c->librarySafe, @"f32_strided_pad_scale_i8_batch");
         c->moePrepSortedI8 = pipeline(c.get(), c->librarySafe, @"moe_prep_sorted_i8");
         c->moePrepSortedI8Norot = pipeline(c.get(), c->librarySafe, @"moe_prep_sorted_i8_norot");
+        c->decodeRow128F32 = pipeline(c.get(), c->librarySafe, @"decode_row128_f32");
+        c->decodeRow128F16 = pipeline(c.get(), c->librarySafe, @"decode_row128_f16");
+        c->getRowsRow128F32 = pipeline(c.get(), c->librarySafe, @"get_rows_row128_f32");
+        c->getRowsTile16F32 = pipeline(c.get(), c->librarySafe, @"get_rows_tile16_f32");
         if (c->f32StridedPadScaleF16Batch && (c->f32StridedPadScaleF16Batch.threadExecutionWidth != 32 ||
                                               c->f32StridedPadScaleF16Batch.maxTotalThreadsPerThreadgroup < 128))
             c->f32StridedPadScaleF16Batch = nil;
@@ -512,10 +537,11 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             !c->fwhtColsFromTToF16 || !c->f16ToF32Pad || !c->f16ToF32PadFwht || !c->fwht128F32ToF16 ||
             !c->f32Pad || !c->f32PadFwht || !c->fwht128F32Crop ||
             !c->f32StridedPadFwhtBatch || !c->f32StridedPadFwhtScaleF16Batch || !c->fwht128BatchF32CropStrided ||
-            !c->f32Copy2d || !c->moeFwhtPrePairsF32 || !c->moeGemmF32Pairs || !c->moeGemmF32PairsNorot ||
+            !c->f32Copy2d || !c->moeFwhtPrePairsF32 || !c->moeFwhtPreUniqueF32 || !c->moeGemmF32Pairs || !c->moeGemmF32PairsNorot ||
             !c->moeFwhtPostPairsF32 ||
             !c->moeZeroU32 || !c->moeHistPairs || !c->moeScanEmitTiles || !c->moeScatterPairs || !c->moeRouteMapTiles ||
-            !c->moePrepSortedF16 || !c->moeZeroMissingF32 || !c->moeGroupedF16Mma || !c->moeFwhtPostSortedF32
+            !c->moePrepSortedF16 || !c->moeZeroMissingF32 || !c->moeGroupedF16Mma || !c->moeFwhtPostSortedF32 ||
+            !c->decodeRow128F32 || !c->decodeRow128F16 || !c->getRowsRow128F32 || !c->getRowsTile16F32
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
             || !c->checkI8ActualOverflow
 #endif
@@ -534,6 +560,7 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             c->fwht128BatchF32CropStrided.threadExecutionWidth != 32 || c->fwht128BatchF32CropStrided.maxTotalThreadsPerThreadgroup < 256 ||
             c->f32Copy2d.maxTotalThreadsPerThreadgroup < 256 ||
             c->moeFwhtPrePairsF32.threadExecutionWidth != 32 || c->moeFwhtPrePairsF32.maxTotalThreadsPerThreadgroup < 256 ||
+            c->moeFwhtPreUniqueF32.threadExecutionWidth != 32 || c->moeFwhtPreUniqueF32.maxTotalThreadsPerThreadgroup < 256 ||
             c->moeGemmF32Pairs.threadExecutionWidth != 32 || c->moeGemmF32Pairs.maxTotalThreadsPerThreadgroup < 128 ||
             c->moeGemmF32PairsNorot.threadExecutionWidth != 32 || c->moeGemmF32PairsNorot.maxTotalThreadsPerThreadgroup < 128 ||
             c->moeFwhtPostPairsF32.threadExecutionWidth != 32 || c->moeFwhtPostPairsF32.maxTotalThreadsPerThreadgroup < 256 ||
@@ -545,7 +572,11 @@ static ftq_status create_ctx_for_device(id<MTLDevice> dev, ftq_metal_ctx **out) 
             c->moePrepSortedF16.threadExecutionWidth != 32 || c->moePrepSortedF16.maxTotalThreadsPerThreadgroup < 128 ||
             c->moeZeroMissingF32.maxTotalThreadsPerThreadgroup < 256 ||
             c->moeGroupedF16Mma.threadExecutionWidth != 32 || c->moeGroupedF16Mma.maxTotalThreadsPerThreadgroup < 128 ||
-            c->moeFwhtPostSortedF32.threadExecutionWidth != 32 || c->moeFwhtPostSortedF32.maxTotalThreadsPerThreadgroup < 256
+            c->moeFwhtPostSortedF32.threadExecutionWidth != 32 || c->moeFwhtPostSortedF32.maxTotalThreadsPerThreadgroup < 256 ||
+            c->decodeRow128F32.threadExecutionWidth != 32 || c->decodeRow128F32.maxTotalThreadsPerThreadgroup < 256 ||
+            c->decodeRow128F16.threadExecutionWidth != 32 || c->decodeRow128F16.maxTotalThreadsPerThreadgroup < 256 ||
+            c->getRowsRow128F32.threadExecutionWidth != 32 || c->getRowsRow128F32.maxTotalThreadsPerThreadgroup < 256 ||
+            c->getRowsTile16F32.threadExecutionWidth != 32 || c->getRowsTile16F32.maxTotalThreadsPerThreadgroup < 256
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
             || c->checkI8ActualOverflow.threadExecutionWidth != 32 || c->checkI8ActualOverflow.maxTotalThreadsPerThreadgroup < 256
 #endif
@@ -773,6 +804,7 @@ id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which) 
         case CtxPipe::moe_prep_sorted_i8_norot: return c->moePrepSortedI8Norot;
         case CtxPipe::moe_zero_missing_f32: return c->moeZeroMissingF32;
         case CtxPipe::moe_route_map_tiles: return c->moeRouteMapTiles;
+        case CtxPipe::moe_fwht_pre_unique_f32: return c->moeFwhtPreUniqueF32;
     }
     return nil;
 }
@@ -813,6 +845,10 @@ bool moe_table_view(const ftq_metal_ctx *c, const ftq_metal_moe_table *tbl, MoeT
     out->pc_max = tbl->pc_max;
     out->has_rot_in = tbl->has_rot_in;
     out->has_rot_out = tbl->has_rot_out;
+    out->shared_rot_in = tbl->shared_rot_in;
+    out->shared_rot_out = tbl->shared_rot_out;
+    out->shared_signs_in_off = tbl->shared_signs_in_off;
+    out->shared_signs_out_off = tbl->shared_signs_out_off;
     out->all_fp16_mma_safe = tbl->all_fp16_mma_safe;
     out->all_w8a8_eligible = tbl->all_w8a8_eligible;
     out->uniform_rate = false;

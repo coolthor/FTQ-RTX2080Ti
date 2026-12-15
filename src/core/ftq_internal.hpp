@@ -62,12 +62,13 @@ static inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
 }
 
 static inline uint32_t padded_rows_for(const ftq_format &fmt) {
+    if (fmt.flags & FTQ_FLAG_ROW_TILE) return fmt.rows;
     uint32_t mult = (fmt.flags & FTQ_FLAG_ROT_OUT_128) ? FTQ_FWHT_BLOCK : FTQ_TILE_DIM;
     return align_up_u32(fmt.rows, mult);
 }
 
 static inline uint32_t padded_cols_for(const ftq_format &fmt) {
-    uint32_t mult = (fmt.flags & FTQ_FLAG_ROT_IN_128) ? FTQ_FWHT_BLOCK : FTQ_TILE_DIM;
+    uint32_t mult = (fmt.flags & (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROW_TILE)) ? FTQ_FWHT_BLOCK : FTQ_TILE_DIM;
     return align_up_u32(fmt.cols, mult);
 }
 
@@ -208,6 +209,21 @@ struct PairLutF32 {
     uint32_t entries;  /* 1024 or 512 */
 };
 
+/* Extract 16-bit MSB-first state ending at `end_bit` (1-based) in a tail-biting ring of
+ * B_c = 8 * nc bits stored across nc bytes (MSB = bit 7 of byte 0). */
+static inline uint16_t ftq_extract_state_row128(const uint8_t *coarse_bytes, uint32_t end_bit, uint32_t nc) {
+    const uint32_t total_bits = 8u * nc;
+    const uint32_t start = (end_bit >= 16u) ? (end_bit - 16u) : (total_bits + end_bit - 16u);
+    const uint32_t i0 = start >> 3;
+    const uint32_t bi = start & 7u;
+    const uint32_t i1 = (i0 + 1u == nc) ? 0u : (i0 + 1u);
+    const uint32_t i2 = (i1 + 1u == nc) ? 0u : (i1 + 1u);
+    const uint32_t w24 = (uint32_t(coarse_bytes[i0]) << 16) |
+                         (uint32_t(coarse_bytes[i1]) << 8) |
+                         uint32_t(coarse_bytes[i2]);
+    return (uint16_t)((w24 >> (8u - bi)) & 0xFFFFu);
+}
+
 static inline void ftq_emit_pair_f32(const PairLutF32 &lut, uint16_t state, float &w0, float &w1) {
     uint32_t h = (uint32_t)state * FTQ_FIB_HASH;
     uint32_t idx = (h >> lut.shift) & lut.mask;
@@ -227,83 +243,95 @@ static inline void ftq_emit_pair_f32(const PairLutF32 &lut, uint16_t state, floa
  *   fb == 6: [u32 b4_lo[16]][u32 b4_hi[16]][u32 b2[16]]    (192 B)
  * Every sub-plane is unit-stride across the 16 rows -> 100% coalesced GPU loads!
  */
-static inline void ftq_unpack_fine_row16(const uint8_t *fine_base, uint32_t row, uint32_t fb, uint8_t out_u[16]) {
+template <uint32_t N_GROUPS>
+static inline void ftq_unpack_fine_group16(const uint8_t *fine_base, uint32_t grp, uint32_t fb, uint8_t out_u[16]) {
     if (fb == 0u) {
         std::memset(out_u, 0, 16);
         return;
     }
+    constexpr uint32_t u32_plane_bytes = 4u * N_GROUPS;
     if (fb == 1u) {
-        uint16_t b1 = load_le16(fine_base + 2u * row);
+        uint16_t b1 = load_le16(fine_base + 2u * grp);
         for (int c = 0; c < 16; c++) out_u[c] = (uint8_t)((b1 >> c) & 1u);
     } else if (fb == 2u) {
-        uint32_t b2 = load_le32(fine_base + 4u * row);
+        uint32_t b2 = load_le32(fine_base + 4u * grp);
         for (int c = 0; c < 16; c++) out_u[c] = (uint8_t)((b2 >> (2 * c)) & 3u);
     } else if (fb == 3u) {
-        uint32_t b2 = load_le32(fine_base + 4u * row);
-        uint16_t b1 = load_le16(fine_base + 64u + 2u * row);
+        uint32_t b2 = load_le32(fine_base + 4u * grp);
+        uint16_t b1 = load_le16(fine_base + u32_plane_bytes + 2u * grp);
         for (int c = 0; c < 16; c++)
             out_u[c] = (uint8_t)(((b2 >> (2 * c)) & 3u) | (((b1 >> c) & 1u) << 2));
     } else if (fb == 4u) {
-        uint32_t lo = load_le32(fine_base + 4u * row);
-        uint32_t hi = load_le32(fine_base + 64u + 4u * row);
+        uint32_t lo = load_le32(fine_base + 4u * grp);
+        uint32_t hi = load_le32(fine_base + u32_plane_bytes + 4u * grp);
         for (int c = 0; c < 8; c++) out_u[c] = (uint8_t)((lo >> (4 * c)) & 15u);
         for (int c = 0; c < 8; c++) out_u[c + 8] = (uint8_t)((hi >> (4 * c)) & 15u);
     } else if (fb == 5u) {
-        uint32_t lo = load_le32(fine_base + 4u * row);
-        uint32_t hi = load_le32(fine_base + 64u + 4u * row);
-        uint16_t b1 = load_le16(fine_base + 128u + 2u * row);
+        uint32_t lo = load_le32(fine_base + 4u * grp);
+        uint32_t hi = load_le32(fine_base + u32_plane_bytes + 4u * grp);
+        uint16_t b1 = load_le16(fine_base + 2u * u32_plane_bytes + 2u * grp);
         for (int c = 0; c < 8; c++) out_u[c] = (uint8_t)(((lo >> (4 * c)) & 15u) | (((b1 >> c) & 1u) << 4));
         for (int c = 0; c < 8; c++) out_u[c + 8] = (uint8_t)(((hi >> (4 * c)) & 15u) | (((b1 >> (c + 8)) & 1u) << 4));
     } else { /* fb == 6 */
-        uint32_t lo = load_le32(fine_base + 4u * row);
-        uint32_t hi = load_le32(fine_base + 64u + 4u * row);
-        uint32_t b2 = load_le32(fine_base + 128u + 4u * row);
+        uint32_t lo = load_le32(fine_base + 4u * grp);
+        uint32_t hi = load_le32(fine_base + u32_plane_bytes + 4u * grp);
+        uint32_t b2 = load_le32(fine_base + 2u * u32_plane_bytes + 4u * grp);
         for (int c = 0; c < 8; c++) out_u[c] = (uint8_t)(((lo >> (4 * c)) & 15u) | (((b2 >> (2 * c)) & 3u) << 4));
         for (int c = 0; c < 8; c++) out_u[c + 8] = (uint8_t)(((hi >> (4 * c)) & 15u) | (((b2 >> (2 * (c + 8))) & 3u) << 4));
     }
 }
 
-static inline void ftq_pack_fine_row16(const uint8_t in_u[16], uint32_t row, uint32_t fb, uint8_t *fine_base) {
+template <uint32_t N_GROUPS>
+static inline void ftq_pack_fine_group16(const uint8_t in_u[16], uint32_t grp, uint32_t fb, uint8_t *fine_base) {
     if (fb == 0u) return;
+    constexpr uint32_t u32_plane_bytes = 4u * N_GROUPS;
     if (fb == 1u) {
         uint16_t b1 = 0;
         for (int c = 0; c < 16; c++) b1 |= (uint16_t)((in_u[c] & 1u) << c);
-        store_le16(fine_base + 2u * row, b1);
+        store_le16(fine_base + 2u * grp, b1);
     } else if (fb == 2u) {
         uint32_t b2 = 0;
         for (int c = 0; c < 16; c++) b2 |= (uint32_t)(in_u[c] & 3u) << (2 * c);
-        store_le32(fine_base + 4u * row, b2);
+        store_le32(fine_base + 4u * grp, b2);
     } else if (fb == 3u) {
         uint32_t b2 = 0; uint16_t b1 = 0;
         for (int c = 0; c < 16; c++) {
             b2 |= (uint32_t)(in_u[c] & 3u) << (2 * c);
             b1 |= (uint16_t)(((in_u[c] >> 2) & 1u) << c);
         }
-        store_le32(fine_base + 4u * row, b2);
-        store_le16(fine_base + 64u + 2u * row, b1);
+        store_le32(fine_base + 4u * grp, b2);
+        store_le16(fine_base + u32_plane_bytes + 2u * grp, b1);
     } else if (fb == 4u) {
         uint32_t lo = 0, hi = 0;
         for (int c = 0; c < 8; c++) lo |= (uint32_t)(in_u[c] & 15u) << (4 * c);
         for (int c = 0; c < 8; c++) hi |= (uint32_t)(in_u[c + 8] & 15u) << (4 * c);
-        store_le32(fine_base + 4u * row, lo);
-        store_le32(fine_base + 64u + 4u * row, hi);
+        store_le32(fine_base + 4u * grp, lo);
+        store_le32(fine_base + u32_plane_bytes + 4u * grp, hi);
     } else if (fb == 5u) {
         uint32_t lo = 0, hi = 0; uint16_t b1 = 0;
         for (int c = 0; c < 8; c++) lo |= (uint32_t)(in_u[c] & 15u) << (4 * c);
         for (int c = 0; c < 8; c++) hi |= (uint32_t)(in_u[c + 8] & 15u) << (4 * c);
         for (int c = 0; c < 16; c++) b1 |= (uint16_t)(((in_u[c] >> 4) & 1u) << c);
-        store_le32(fine_base + 4u * row, lo);
-        store_le32(fine_base + 64u + 4u * row, hi);
-        store_le16(fine_base + 128u + 2u * row, b1);
+        store_le32(fine_base + 4u * grp, lo);
+        store_le32(fine_base + u32_plane_bytes + 4u * grp, hi);
+        store_le16(fine_base + 2u * u32_plane_bytes + 2u * grp, b1);
     } else { /* fb == 6 */
         uint32_t lo = 0, hi = 0, b2 = 0;
         for (int c = 0; c < 8; c++) lo |= (uint32_t)(in_u[c] & 15u) << (4 * c);
         for (int c = 0; c < 8; c++) hi |= (uint32_t)(in_u[c + 8] & 15u) << (4 * c);
         for (int c = 0; c < 16; c++) b2 |= (uint32_t)((in_u[c] >> 4) & 3u) << (2 * c);
-        store_le32(fine_base + 4u * row, lo);
-        store_le32(fine_base + 64u + 4u * row, hi);
-        store_le32(fine_base + 128u + 4u * row, b2);
+        store_le32(fine_base + 4u * grp, lo);
+        store_le32(fine_base + u32_plane_bytes + 4u * grp, hi);
+        store_le32(fine_base + 2u * u32_plane_bytes + 4u * grp, b2);
     }
+}
+
+static inline void ftq_unpack_fine_row16(const uint8_t *fine_base, uint32_t row, uint32_t fb, uint8_t out_u[16]) {
+    ftq_unpack_fine_group16<16u>(fine_base, row, fb, out_u);
+}
+
+static inline void ftq_pack_fine_row16(const uint8_t in_u[16], uint32_t row, uint32_t fb, uint8_t *fine_base) {
+    ftq_pack_fine_group16<16u>(in_u, row, fb, fine_base);
 }
 
 /* Exact dyadic scaling constant for INT8 LUT modes: q_i8 * (1/64) is 100% lossless in IEEE FP16. */
@@ -505,8 +533,9 @@ static inline ftq_status parse_blob_header_bounded(const uint8_t hdr64[64], uint
     if (scales_bytes != need_scales) return FTQ_ERROR_CORRUPT;
 
     if (!(out->fmt.flags & FTQ_FLAG_VAR_RATE)) {
-        uint64_t need_pl = (uint64_t)(pr / FTQ_TILE_DIM) * (uint64_t)(pc / FTQ_TILE_DIM) *
-                           4u * (uint64_t)out->fmt.rate_q3;
+        uint64_t need_pl = (out->fmt.flags & FTQ_FLAG_ROW_TILE)
+            ? (uint64_t)pr * (uint64_t)(pc / FTQ_ROW_TILE_COLS) * 2u * (uint64_t)out->fmt.rate_q3
+            : (uint64_t)(pr / FTQ_TILE_DIM) * (uint64_t)(pc / FTQ_TILE_DIM) * 4u * (uint64_t)out->fmt.rate_q3;
         if (payload_bytes != need_pl) return FTQ_ERROR_CORRUPT;
     }
 

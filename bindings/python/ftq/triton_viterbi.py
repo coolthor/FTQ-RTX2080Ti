@@ -45,12 +45,12 @@ def triton_available() -> bool:
     return _TRITON_AVAILABLE and torch.cuda.is_available()
 
 
-def pair_end_bits(nc: int) -> Tuple[int, ...]:
-    return tuple(((j + 1) * nc) >> 3 for j in range(128))
+def pair_end_bits(nc: int, n_pairs: int = 128) -> Tuple[int, ...]:
+    return tuple(((j + 1) * nc) >> 3 for j in range(n_pairs))
 
 
-def pair_fresh_bits(nc: int) -> Tuple[int, ...]:
-    ends = pair_end_bits(nc)
+def pair_fresh_bits(nc: int, n_pairs: int = 128) -> Tuple[int, ...]:
+    ends = pair_end_bits(nc, n_pairs)
     out = []
     prev = 0
     for e in ends:
@@ -117,14 +117,15 @@ if _TRITON_AVAILABLE:
         M: tl.constexpr,
         FB: tl.constexpr,
         USE_I8_LUT: tl.constexpr,
+        N_ELEMS: tl.constexpr,
     ):
         b = tl.program_id(0)
         m = tl.arange(0, M)
 
-        y0 = tl.load(Y_PTR + b * 256 + 2 * step_j)
-        y1 = tl.load(Y_PTR + b * 256 + 2 * step_j + 1)
-        w0 = tl.load(W_PTR + b * 256 + 2 * step_j)
-        w1 = tl.load(W_PTR + b * 256 + 2 * step_j + 1)
+        y0 = tl.load(Y_PTR + b * N_ELEMS + 2 * step_j)
+        y1 = tl.load(Y_PTR + b * N_ELEMS + 2 * step_j + 1)
+        w0 = tl.load(W_PTR + b * N_ELEMS + 2 * step_j)
+        w1 = tl.load(W_PTR + b * N_ELEMS + 2 * step_j + 1)
 
         a = tl.load(LUT_A_PTR + m)
         bv = tl.load(LUT_B_PTR + m)
@@ -257,12 +258,13 @@ if _TRITON_AVAILABLE:
         STATES_OUT_PTR,
         B,
         MAX_G: tl.constexpr,
+        N_PAIRS: tl.constexpr,
     ):
         b = tl.program_id(0)
         cur = tl.load(RING_S_PTR + b).to(tl.int32)
-        for rev in range(0, 128):
-            j = 127 - rev
-            tl.store(STATES_OUT_PTR + b * 128 + j, cur.to(tl.int32))
+        for rev in range(0, N_PAIRS):
+            j = (N_PAIRS - 1) - rev
+            tl.store(STATES_OUT_PTR + b * N_PAIRS + j, cur.to(tl.int32))
             f = tl.load(FRESH_PTR + j).to(tl.int32)
             g = cur >> f
             top = tl.load(GARG_PTR + (j * B + b) * MAX_G + g).to(tl.int32)
@@ -280,25 +282,28 @@ def _viterbi_exact_batch_triton(
     fb: int,
     fine_delta: float,
     use_i8_lut: bool,
+    n_pairs: int = 128,
 ) -> torch.Tensor:
-    """Exact 2-pass tail-biting Viterbi on CUDA via Triton. Returns states int32 [B, 128]."""
+    """Exact 2-pass tail-biting Viterbi on CUDA via Triton. Returns states int32 [B, n_pairs]."""
     B = int(y.shape[0])
     if B <= 0:
-        return torch.empty((0, 128), dtype=torch.int32, device=y.device)
+        return torch.empty((0, n_pairs), dtype=torch.int32, device=y.device)
     device = y.device
     M = lut_a.shape[0]
     lut_shift = 21 if M == 1024 else 22
     lut_mask = M - 1
-    fresh = pair_fresh_bits(nc)
+    n_elems = 2 * n_pairs
+    fresh = pair_fresh_bits(nc, n_pairs)
     max_g = max(1 << (16 - f) for f in fresh)
-    # Cap per-launch batch so 128 * B * max_g stays < 2^30 (<= 1 GiB traceback, no int32 offset overflow).
-    max_b = max(1, (1 << 30) // (128 * max_g))
+    # Cap per-launch batch so n_pairs * B * max_g stays < 2^30 (<= 1 GiB traceback, no int32 offset overflow).
+    max_b = max(1, (1 << 30) // (n_pairs * max_g))
     if B > max_b:
-        out = torch.empty((B, 128), dtype=torch.int32, device=device)
+        out = torch.empty((B, n_pairs), dtype=torch.int32, device=device)
         for s0 in range(0, B, max_b):
             s1 = min(B, s0 + max_b)
             out[s0:s1] = _viterbi_exact_batch_triton(
-                y[s0:s1], w_imp[s0:s1], lut_a, lut_b, lut_a_i8, lut_b_i8, nc, fb, fine_delta, use_i8_lut
+                y[s0:s1], w_imp[s0:s1], lut_a, lut_b, lut_a_i8, lut_b_i8,
+                nc, fb, fine_delta, use_i8_lut, n_pairs=n_pairs,
             )
         return out
     inv_d = (1.0 / fine_delta) if (fb > 0 and fine_delta > 0.0) else 0.0
@@ -307,10 +312,10 @@ def _viterbi_exact_batch_triton(
     gmin_a = torch.empty((B, max_g), dtype=torch.float32, device=device)
     gmin_b = torch.empty((B, max_g), dtype=torch.float32, device=device)
     step_err = torch.empty((B, 4 * M), dtype=torch.float32, device=device)
-    garg = torch.empty((128, B, max_g), dtype=torch.uint8, device=device)
+    garg = torch.empty((n_pairs, B, max_g), dtype=torch.uint8, device=device)
     ring_s = torch.empty((B,), dtype=torch.int32, device=device)
     fresh_t = torch.tensor(fresh, dtype=torch.int32, device=device)
-    states_out = torch.empty((B, 128), dtype=torch.int32, device=device)
+    states_out = torch.empty((B, n_pairs), dtype=torch.int32, device=device)
 
     block_g = 256
     with _LAUNCH_LOCK:
@@ -318,10 +323,10 @@ def _viterbi_exact_batch_triton(
         gmin_a.zero_()
         _ftq_step_err_kernel[(B,)](
             y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
+            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, N_ELEMS=n_elems, num_warps=4,
         )
         cur_in, cur_out = gmin_a, gmin_b
-        for j in range(1, 128):
+        for j in range(1, n_pairs):
             f_prev, f_cur = fresh[j - 1], fresh[j]
             g_cur = 1 << (16 - f_cur)
             _ftq_viterbi_step_kernel[(B, g_cur // block_g)](
@@ -331,17 +336,17 @@ def _viterbi_exact_batch_triton(
             )
             _ftq_step_err_kernel[(B,)](
                 y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
+                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, N_ELEMS=n_elems, num_warps=4,
             )
             cur_in, cur_out = cur_out, cur_in
 
         _ftq_final_argmin_kernel[(B,)](
             cur_in, step_err, ring_s,
-            MAX_G=max_g, F_LAST=fresh[127], M=M,
+            MAX_G=max_g, F_LAST=fresh[n_pairs - 1], M=M,
             LUT_SHIFT=lut_shift, LUT_MASK=lut_mask, BLOCK_S=1024, num_warps=4,
         )
 
-        # ---- Pass 2: anchored at ring_s[B] -> record garg[0..127] ----
+        # ---- Pass 2: anchored at ring_s[B] -> record garg[0..n_pairs-1] ----
         f0 = fresh[0]
         g0 = 1 << (16 - f0)
         gmin_a.fill_(1e30)
@@ -354,10 +359,10 @@ def _viterbi_exact_batch_triton(
 
         _ftq_step_err_kernel[(B,)](
             y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
+            0, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, N_ELEMS=n_elems, num_warps=4,
         )
         cur_in, cur_out = gmin_a, gmin_b
-        for j in range(1, 128):
+        for j in range(1, n_pairs):
             f_prev, f_cur = fresh[j - 1], fresh[j]
             g_cur = 1 << (16 - f_cur)
             _ftq_viterbi_step_kernel[(B, g_cur // block_g)](
@@ -367,11 +372,11 @@ def _viterbi_exact_batch_triton(
             )
             _ftq_step_err_kernel[(B,)](
                 y, w_imp, lut_a, lut_b, lut_a_i8, lut_b_i8, step_err,
-                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, num_warps=4,
+                j, fine_delta, inv_d, half_step, M=M, FB=fb, USE_I8_LUT=use_i8_lut, N_ELEMS=n_elems, num_warps=4,
             )
             cur_in, cur_out = cur_out, cur_in
 
-        _ftq_traceback_kernel[(B,)](garg, ring_s, fresh_t, states_out, B, MAX_G=max_g, num_warps=1)
+        _ftq_traceback_kernel[(B,)](garg, ring_s, fresh_t, states_out, B, MAX_G=max_g, N_PAIRS=n_pairs, num_warps=1)
 
     return states_out
 
@@ -473,12 +478,13 @@ def _viterbi_exact_batch_torch(
     fb: int,
     fine_delta: float,
     use_i8_lut: bool,
+    n_pairs: int = 128,
 ) -> torch.Tensor:
-    """Pure-PyTorch vectorized exact 2-pass tail-biting Viterbi (MPS / CUDA / CPU). Returns int32 [B, 128]."""
+    """Pure-PyTorch vectorized exact 2-pass tail-biting Viterbi (MPS / CUDA / CPU). Returns int32 [B, n_pairs]."""
     B = y.shape[0]
     device = y.device
     M = lut_a.shape[0]
-    fresh = pair_fresh_bits(nc)
+    fresh = pair_fresh_bits(nc, n_pairs)
     signed_pair_index = _get_signed_pair_index(M, device)
 
     def run_pass(start_states: torch.Tensor | None, record_bp: bool):
@@ -501,7 +507,7 @@ def _viterbi_exact_batch_torch(
             y[:, 0:1], y[:, 1:2], w_imp[:, 0:1], w_imp[:, 1:2],
             lut_a, lut_b, lut_a_i8, lut_b_i8, fb, fine_delta, use_i8_lut,
         )
-        for j in range(1, 128):
+        for j in range(1, n_pairs):
             f_prev, f_cur = fresh[j - 1], fresh[j]
             h_prev = 1 << f_prev
             h_cur = 1 << f_cur
@@ -519,7 +525,7 @@ def _viterbi_exact_batch_torch(
             )
 
         if start_states is None:
-            f_last = fresh[127]
+            f_last = fresh[n_pairs - 1]
             cost_final = gmin.repeat_interleave(1 << f_last, dim=1) + err[:, signed_pair_index]
             return cost_final.argmin(dim=1).to(torch.int32), None
         return start_states, garg_list
@@ -527,10 +533,10 @@ def _viterbi_exact_batch_torch(
     ring_s, _ = run_pass(None, False)
     _, garg_list = run_pass(ring_s, True)
 
-    states = torch.empty((B, 128), dtype=torch.int32, device=device)
+    states = torch.empty((B, n_pairs), dtype=torch.int32, device=device)
     cur = ring_s.clone()
     b_idx = torch.arange(B, device=device, dtype=torch.int64)
-    for j in range(127, -1, -1):
+    for j in range(n_pairs - 1, -1, -1):
         states[:, j] = cur
         f = fresh[j]
         g = (cur >> f).to(torch.int64)
@@ -551,19 +557,22 @@ def viterbi_exact_batch(
     fine_delta: float,
     int8_grid: bool,
     use_triton: bool | None = None,
+    n_pairs: int = 128,
 ) -> torch.Tensor:
     """Dispatch exact 2-pass tail-biting Viterbi to Triton (CUDA) or vectorized PyTorch (MPS/CUDA/CPU)."""
+    if y.ndim != 2 or y.shape[1] != 2 * n_pairs:
+        raise ValueError(f"expected y shape [B, {2 * n_pairs}], got {tuple(y.shape)}")
     want_triton = triton_available() if use_triton is None else (use_triton and triton_available())
     if want_triton and y.is_cuda:
         return _viterbi_exact_batch_triton(
             y.contiguous(), w_imp.contiguous(),
             lut_a.contiguous(), lut_b.contiguous(),
             lut_a_i8.contiguous(), lut_b_i8.contiguous(),
-            nc, fb, float(fine_delta), int8_grid,
+            nc, fb, float(fine_delta), int8_grid, n_pairs=n_pairs,
         )
     return _viterbi_exact_batch_torch(
         y.contiguous(), w_imp.contiguous(),
         lut_a.contiguous(), lut_b.contiguous(),
         lut_a_i8.contiguous(), lut_b_i8.contiguous(),
-        nc, fb, float(fine_delta), int8_grid,
+        nc, fb, float(fine_delta), int8_grid, n_pairs=n_pairs,
     )

@@ -115,6 +115,14 @@ FTQ_API ftq_status ftq_metal_encode_decode_f16(ftq_metal_ctx *ctx, const ftq_met
                                                void *mtl_buf_f16, size_t off_f16,
                                                ptrdiff_t dst_row_stride_bytes,
                                                uint32_t decode_flags);
+/* Device-side row gather: decodes logical rows mtl_buf_row_ids[0..n_rows-1] into mtl_buf_dst[n_rows, cols] (F32).
+ * Supports FTQ_FLAG_ROW_TILE (1x128) and non-ROT_OUT_128 16x16 tensors. */
+FTQ_API ftq_status ftq_metal_encode_get_rows_f32(ftq_metal_ctx *ctx, const ftq_metal_tensor *w,
+                                                 void *mtl_cmd_buf,
+                                                 void *mtl_buf_row_ids, size_t off_row_ids,
+                                                 uint32_t n_rows,
+                                                 void *mtl_buf_dst, size_t off_dst,
+                                                 ptrdiff_t dst_row_stride_bytes);
 
 /* Async batched in-place FWHT-128 over [batch, padded_width] in caller MTLBuffers (does NOT commit/wait).
  * padded_width must be a non-zero multiple of 128. mtl_buf_signs may be NULL (omits sign flip);
@@ -166,6 +174,14 @@ FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
  * INT8-grid-eligible, and verified overflow-free when built with FTQ_VERIFY_I8_OVERFLOW=ON),
  * or 0 otherwise. */
 FTQ_API int ftq_metal_moe_table_is_w8a8_eligible(const ftq_metal_moe_table *tbl);
+
+/* Intra-layer shared hidden-side rotation introspection (returns 1 iff all n_slots share identical packed signs). */
+FTQ_API int        ftq_metal_moe_table_has_shared_rot_in(const ftq_metal_moe_table *tbl);
+FTQ_API int        ftq_metal_moe_table_has_shared_rot_out(const ftq_metal_moe_table *tbl);
+FTQ_API ftq_status ftq_metal_moe_table_shared_signs_in(const ftq_metal_moe_table *tbl,
+                                                       void **out_mtl_buf, size_t *out_byte_offset);
+FTQ_API ftq_status ftq_metal_moe_table_shared_signs_out(const ftq_metal_moe_table *tbl,
+                                                        void **out_mtl_buf, size_t *out_byte_offset);
 
 /* Routing-driven MoE GEMM with zero host sync after table construction and direct F32 I/O in caller MTLBuffers.
  * Contract mirrors ftq_cuda_moe_gemm_f32_device and ftq_moe_gemm_desc (72B POD, byte strides, 0 = tight).

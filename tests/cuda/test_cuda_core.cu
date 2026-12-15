@@ -713,5 +713,81 @@ int ftq_test_cuda_core(void) {
         ftq_cuda_destroy(tctx);
     }
 
+    /* 7f. CUDA Row-Trellis (FTQ_FLAG_ROW_TILE) decode & ftq_cuda_get_rows_f32_device */
+    {
+        ftq::ThreadPool pool(4);
+        ftq_cuda_ctx *rctx = nullptr;
+        CHECK(ftq_cuda_create(0, &rctx) == FTQ_OK, "row_tile cuda_create");
+        cudaStream_t rstream = nullptr;
+        CHECK(cudaStreamCreate(&rstream) == cudaSuccess, "row_tile stream");
+
+        const uint32_t Rr = 7u, Cr = 200u;
+        std::vector<float> W((size_t)Rr * Cr);
+        for (size_t i = 0; i < W.size(); ++i) W[i] = 0.35f * std::sin((float)(i * 17 + 5));
+
+        for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
+            for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)32u}) {
+                auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
+                auto tv = enc.view();
+                std::vector<float> cpu_dec((size_t)Rr * Cr);
+                std::vector<uint16_t> cpu_dec16((size_t)Rr * Cr);
+                CHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), (ptrdiff_t)(Cr * sizeof(float)), 0u, nullptr) == FTQ_OK, "row_tile cpu f32");
+                CHECK(ftq_decode_f16(&tv, 0, 0, cpu_dec16.data(), (ptrdiff_t)(Cr * sizeof(uint16_t)), 0u, nullptr) == FTQ_OK, "row_tile cpu f16");
+
+                ftq_cuda_tensor *ct = nullptr;
+                CHECK(ftq_cuda_tensor_create(rctx, &tv, &ct) == FTQ_OK, "row_tile cuda tensor create");
+                std::vector<float> gpu_dec((size_t)Rr * Cr);
+                CHECK(ftq_cuda_decode_f32(rctx, ct, gpu_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "row_tile cuda decode_f32");
+                CHECK(std::memcmp(cpu_dec.data(), gpu_dec.data(), cpu_dec.size() * sizeof(float)) == 0,
+                      "row_tile cuda decode_f32 bit-exact");
+
+                const int32_t rids[] = {5, 0, -1, 6, 7, 2};
+                const uint32_t n_ids = 6u, dst_cols = Cr + 8u;
+                int32_t *d_ids = nullptr;
+                float *d_gr = nullptr;
+                uint16_t *d_f16 = nullptr;
+                CHECK(cudaMalloc(&d_ids, sizeof(rids)) == cudaSuccess, "row_tile d_ids");
+                CHECK(cudaMalloc(&d_gr, (size_t)n_ids * dst_cols * sizeof(float)) == cudaSuccess, "row_tile d_gr");
+                CHECK(cudaMalloc(&d_f16, (size_t)Rr * Cr * sizeof(uint16_t)) == cudaSuccess, "row_tile d_f16");
+                CHECK(cudaMemcpy(d_ids, rids, sizeof(rids), cudaMemcpyHostToDevice) == cudaSuccess, "row_tile ids h2d");
+                CHECK(cudaMemset(d_gr, 0x55, (size_t)n_ids * dst_cols * sizeof(float)) == cudaSuccess, "row_tile gr memset");
+
+                CHECK(ftq_cuda_decode_f16_device(rctx, ct, d_f16, (ptrdiff_t)(Cr * sizeof(uint16_t)), 0u, rstream) == FTQ_OK,
+                      "row_tile cuda decode_f16_device");
+                CHECK(ftq_cuda_get_rows_f32_device(rctx, ct, d_ids, n_ids, d_gr, (ptrdiff_t)(dst_cols * sizeof(float)), rstream) == FTQ_OK,
+                      "row_tile cuda get_rows_f32_device");
+                std::vector<uint16_t> h_f16((size_t)Rr * Cr);
+                std::vector<float> h_gr((size_t)n_ids * dst_cols);
+                CHECK(cudaMemcpyAsync(h_f16.data(), d_f16, h_f16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, rstream) == cudaSuccess, "row_tile d2h1");
+                CHECK(cudaMemcpyAsync(h_gr.data(), d_gr, h_gr.size() * sizeof(float), cudaMemcpyDeviceToHost, rstream) == cudaSuccess, "row_tile d2h2");
+                CHECK(cudaStreamSynchronize(rstream) == cudaSuccess, "row_tile sync");
+                CHECK(std::memcmp(cpu_dec16.data(), h_f16.data(), cpu_dec16.size() * sizeof(uint16_t)) == 0,
+                      "row_tile cuda decode_f16 matches CPU");
+                for (uint32_t k = 0; k < n_ids; ++k) {
+                    const float *rowp = h_gr.data() + (size_t)k * dst_cols;
+                    if (rids[k] < 0 || rids[k] >= (int32_t)Rr) {
+                        for (uint32_t c = 0; c < Cr; ++c) CHECK(rowp[c] == 0.0f, "cuda get_rows zeros OOB/negative id");
+                    } else {
+                        CHECK(std::memcmp(rowp, &cpu_dec[(size_t)rids[k] * Cr], Cr * sizeof(float)) == 0,
+                              "cuda get_rows_f32 matches CPU decode");
+                    }
+                }
+
+                CHECK(ftq_cuda_dequant_i8_device(rctx, ct, reinterpret_cast<int8_t *>(d_gr), (ptrdiff_t)Cr,
+                                                 reinterpret_cast<float *>(d_f16), 0u, rstream) == FTQ_ERROR_UNSUPPORTED,
+                      "cuda dequant_i8 rejects ROW_TILE");
+                std::vector<float> hx(Cr, 1.0f), hy(Rr, 0.0f);
+                CHECK(ftq_cuda_gemv_f32(rctx, ct, hx.data(), hy.data()) == FTQ_ERROR_UNSUPPORTED,
+                      "cuda gemv_f32 rejects ROW_TILE");
+
+                cudaFree(d_f16); cudaFree(d_gr); cudaFree(d_ids);
+                ftq_cuda_tensor_destroy(ct);
+            }
+        }
+        cudaStreamDestroy(rstream);
+        ftq_cuda_destroy(rctx);
+        std::printf("[PASS] 7f. CUDA row-trellis (FTQ_FLAG_ROW_TILE) & ftq_cuda_get_rows_f32_device verified\n");
+    }
+
     return run_cuda_basic_and_zero_copy();
 }

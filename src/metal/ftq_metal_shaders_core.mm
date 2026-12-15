@@ -17,6 +17,20 @@ constant ushort static_nc [[function_constant(0)]];
 constant ushort static_fine_bits [[function_constant(1)]];
 constant bool variable_rate [[function_constant(2)]];
 struct TileRowRate { ulong word_offset; float fine_delta; ushort nc, fine_bits; };
+struct RowTileCfg {
+    uint  rows;
+    uint  cols;
+    uint  pc;
+    uint  nc;
+    uint  fb;
+    uint  tile_bytes;
+    float fine_delta;
+    uint  lut_shift;
+    uint  lut_mask;
+    uint  rot_in;
+    uint  dst_stride_elems;
+    uint  n_rows_gather;
+};
 struct I8RowParam { float dst_scale; float rscale; float inv; uint is_grid; };
 struct MetalMoeSlot {
     ulong payload_off_words;
@@ -1779,6 +1793,248 @@ kernel void f32_copy_2d(device const float *src [[buffer(0)]], device float *dst
     // dims = {cols, rows}, strides = {ld_src, ld_dst}
     if (gid.x < dims.x && gid.y < dims.y) {
         dst[ulong(gid.y) * strides.y + gid.x] = src[ulong(gid.y) * strides.x + gid.x];
+    }
+}
+
+inline ushort row128_u16(device const uchar *p) {
+    return ushort(p[0]) | (ushort(p[1]) << 8u);
+}
+
+inline uint row128_u32(device const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+inline uint row128_unpack_fine(device const uchar *fine_base, uint g, uint c16, uint fb) {
+    if (fb == 1u) return (row128_u16(fine_base + 2u * g) >> c16) & 1u;
+    if (fb == 2u) return (row128_u32(fine_base + 4u * g) >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        uint lo2 = (row128_u32(fine_base + 4u * g) >> (2u * c16)) & 3u;
+        uint b1 = (row128_u16(fine_base + 32u + 2u * g) >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    uint f4 = (row128_u32(fine_base + (c16 < 8u ? 0u : 32u) + 4u * g) >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) return f4 | (((row128_u16(fine_base + 64u + 2u * g) >> c16) & 1u) << 4u);
+    return f4 | (((row128_u32(fine_base + 64u + 4u * g) >> (2u * c16)) & 3u) << 4u);
+}
+
+inline float4 row128_decode_block_f32(device const uchar *tile_bytes_ptr, float row_scale,
+                                      device const float2 *lut, device const uchar *in_signs,
+                                      constant RowTileCfg &cfg, uint tc, uint lane) {
+    uint side = lane & 1u;
+    uint grp_in_half = lane >> 4u;
+    uint pair_in_grp = (lane >> 1u) & 7u;
+    uint col_in_grp = lane & 15u;
+    float fcenter = cfg.fb ? (0.5f * float((1u << cfg.fb) - 1u)) : 0.0f;
+    device const uchar *fine_base = tile_bytes_ptr + cfg.nc;
+    uint total_bits = 8u * cfg.nc;
+    float4 v;
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint g = 2u * k + grp_in_half;
+        uint j = g * 8u + pair_in_grp;
+        uint end_b = ((j + 1u) * cfg.nc) >> 3u;
+        uint start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+        uint i0 = start >> 3u;
+        uint bi = start & 7u;
+        uint i1 = (i0 + 1u == cfg.nc) ? 0u : (i0 + 1u);
+        uint i2 = (i1 + 1u == cfg.nc) ? 0u : (i1 + 1u);
+        uint w24 = (uint(tile_bytes_ptr[i0]) << 16u) |
+                   (uint(tile_bytes_ptr[i1]) << 8u) |
+                   uint(tile_bytes_ptr[i2]);
+        uint state = (w24 >> (8u - bi)) & 0xFFFFu;
+        uint h = state * 0x61C88647u;
+        float2 lp = lut[(h >> cfg.lut_shift) & cfg.lut_mask];
+        float w = (side == 0u) ? lp.x : lp.y;
+        if ((h & ((side == 0u) ? 0x00008000u : 0x80000000u)) != 0u) w = -w;
+        if (cfg.fb) {
+            uint u = row128_unpack_fine(fine_base, g, col_in_grp, cfg.fb);
+            w += cfg.fine_delta * (float(u) - fcenter);
+        }
+        v[k] = w * row_scale;
+    }
+    if (cfg.rot_in != 0u) {
+        v = fwht128_step_f32(v, lane) * load_fwht128_signs(in_signs, tc * 128u, lane);
+    }
+    return v;
+}
+
+kernel void decode_row128_f32(device const uchar *payload [[buffer(0)]],
+                              device const float2 *lut [[buffer(1)]],
+                              device const float *scales [[buffer(2)]],
+                              device const uchar *in_signs [[buffer(3)]],
+                              device float *out [[buffer(4)]],
+                              constant RowTileCfg &cfg [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.y * 8u + sg;
+    uint tc = group.x;
+    uint tpr = cfg.pc >> 7u;
+    if (row >= cfg.rows || tc >= tpr) return;
+    ulong row_pitch = ulong(tpr) * ulong(cfg.tile_bytes);
+    device const uchar *tile_ptr = payload + ulong(row) * row_pitch + ulong(tc) * ulong(cfg.tile_bytes);
+    float4 v = row128_decode_block_f32(tile_ptr, scales[row], lut, in_signs, cfg, tc, lane);
+    uint col0 = tc * 128u;
+    device float *drow = out + ulong(row) * cfg.dst_stride_elems;
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint col = col0 + lane + 32u * k;
+        if (col < cfg.cols) drow[col] = v[k];
+    }
+}
+
+kernel void decode_row128_f16(device const uchar *payload [[buffer(0)]],
+                              device const float2 *lut [[buffer(1)]],
+                              device const float *scales [[buffer(2)]],
+                              device const uchar *in_signs [[buffer(3)]],
+                              device half *out [[buffer(4)]],
+                              constant RowTileCfg &cfg [[buffer(5)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.y * 8u + sg;
+    uint tc = group.x;
+    uint tpr = cfg.pc >> 7u;
+    if (row >= cfg.rows || tc >= tpr) return;
+    ulong row_pitch = ulong(tpr) * ulong(cfg.tile_bytes);
+    device const uchar *tile_ptr = payload + ulong(row) * row_pitch + ulong(tc) * ulong(cfg.tile_bytes);
+    float4 v = row128_decode_block_f32(tile_ptr, scales[row], lut, in_signs, cfg, tc, lane);
+    uint col0 = tc * 128u;
+    device half *drow = out + ulong(row) * cfg.dst_stride_elems;
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint col = col0 + lane + 32u * k;
+        if (col < cfg.cols) drow[col] = half(v[k]);
+    }
+}
+
+kernel void get_rows_row128_f32(device const uchar *payload [[buffer(0)]],
+                                device const float2 *lut [[buffer(1)]],
+                                device const float *scales [[buffer(2)]],
+                                device const uchar *in_signs [[buffer(3)]],
+                                device const int *row_ids [[buffer(4)]],
+                                device float *out [[buffer(5)]],
+                                constant RowTileCfg &cfg [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint out_idx = group.y * 8u + sg;
+    uint tc = group.x;
+    uint tpr = cfg.pc >> 7u;
+    if (out_idx >= cfg.n_rows_gather || tc >= tpr) return;
+    int rid = row_ids[out_idx];
+    uint col0 = tc * 128u;
+    device float *drow = out + ulong(out_idx) * cfg.dst_stride_elems;
+    if (rid < 0 || uint(rid) >= cfg.rows) {
+        #pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = col0 + lane + 32u * k;
+            if (col < cfg.cols) drow[col] = 0.0f;
+        }
+        return;
+    }
+    uint row = uint(rid);
+    ulong row_pitch = ulong(tpr) * ulong(cfg.tile_bytes);
+    device const uchar *tile_ptr = payload + ulong(row) * row_pitch + ulong(tc) * ulong(cfg.tile_bytes);
+    float4 v = row128_decode_block_f32(tile_ptr, scales[row], lut, in_signs, cfg, tc, lane);
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint col = col0 + lane + 32u * k;
+        if (col < cfg.cols) drow[col] = v[k];
+    }
+}
+
+inline uint tile16_unpack_fine(device const uint *plane, uint r_in, uint c16, uint fb) {
+    if (fb == 1u) return (((device const ushort *)plane)[r_in] >> c16) & 1u;
+    if (fb == 2u) return (plane[r_in] >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        uint lo2 = (plane[r_in] >> (2u * c16)) & 3u;
+        uint b1 = (((device const ushort *)(plane + 16u))[r_in] >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    uint f4 = (plane[(c16 < 8u ? 0u : 16u) + r_in] >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) return f4 | (((((device const ushort *)(plane + 32u))[r_in] >> c16) & 1u) << 4u);
+    return f4 | (((plane[32u + r_in] >> (2u * c16)) & 3u) << 4u);
+}
+
+kernel void get_rows_tile16_f32(device const uint *payload_words [[buffer(0)]],
+                                device const TileRowRate *tile_row_rates [[buffer(1)]],
+                                device const float2 *lut [[buffer(2)]],
+                                device const float *scales [[buffer(3)]],
+                                device const uchar *in_signs [[buffer(4)]],
+                                device const int *row_ids [[buffer(5)]],
+                                device float *out [[buffer(6)]],
+                                constant RowTileCfg &cfg [[buffer(7)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint out_idx = group.y * 8u + sg;
+    if (out_idx >= cfg.n_rows_gather) return;
+    uint blk = group.x;
+    uint col_base = blk * 128u;
+    uint n_tiles_row = cfg.pc >> 4u;
+    if (blk * 8u >= n_tiles_row) return;
+    int rid = row_ids[out_idx];
+    device float *drow = out + ulong(out_idx) * cfg.dst_stride_elems;
+    if (rid < 0 || uint(rid) >= cfg.rows) {
+        #pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = col_base + lane + 32u * k;
+            if (col < cfg.cols) drow[col] = 0.0f;
+        }
+        return;
+    }
+    uint row = uint(rid);
+    uint tr = row >> 4u;
+    uint r_in = row & 15u;
+    TileRowRate trr = tile_row_rates[tr];
+    uint nc = uint(trr.nc);
+    uint fb = uint(trr.fine_bits);
+    uint nwords = nc >> 1u;
+    uint stride_words = nwords + 8u * fb;
+    uint total_bits = 16u * nc;
+    float rscale = scales[row];
+    float fcenter = fb ? (0.5f * float((1u << fb) - 1u)) : 0.0f;
+    uint c16 = lane & 15u;
+    uint side = lane & 1u;
+    uint j = r_in * 8u + (c16 >> 1u);
+    uint end_b = ((j + 1u) * nc) >> 3u;
+    uint start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+    uint wi = start >> 5u;
+    uint bi = start & 31u;
+    uint wi_next = (wi + 1u == nwords) ? 0u : (wi + 1u);
+    float4 v = float4(0.0f);
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint c128 = lane + 32u * k;
+        uint tc = blk * 8u + (c128 >> 4u);
+        uint col = col_base + c128;
+        if (tc < n_tiles_row && (cfg.rot_in != 0u || col < cfg.cols)) {
+            device const uint *tile = payload_words + trr.word_offset + ulong(tc) * stride_words;
+            uint w0 = tile[wi];
+            uint state = (bi <= 16u)
+                ? ((w0 >> (16u - bi)) & 0xFFFFu)
+                : (((w0 << (bi - 16u)) | (tile[wi_next] >> (48u - bi))) & 0xFFFFu);
+            uint h = state * 0x61C88647u;
+            float2 lp = lut[(h >> cfg.lut_shift) & cfg.lut_mask];
+            float w = (side == 0u) ? lp.x : lp.y;
+            if ((h & ((side == 0u) ? 0x00008000u : 0x80000000u)) != 0u) w = -w;
+            if (fb) {
+                uint u = tile16_unpack_fine(tile + nwords, r_in, c16, fb);
+                w += trr.fine_delta * (float(u) - fcenter);
+            }
+            v[k] = w * rscale;
+        }
+    }
+    if (cfg.rot_in != 0u) {
+        v = fwht128_step_f32(v, lane) * load_fwht128_signs(in_signs, col_base, lane);
+    }
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        uint col = col_base + lane + 32u * k;
+        if (col < cfg.cols) drow[col] = v[k];
     }
 }
 )FTQ"

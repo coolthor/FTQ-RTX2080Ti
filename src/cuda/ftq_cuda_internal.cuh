@@ -2117,6 +2117,10 @@ struct ftq_cuda_moe_table {
     unsigned rows = 0u, cols = 0u, pr_max = 0u, pc_max = 0u;
     bool has_rot_in = false;
     bool has_rot_out = false;
+    bool shared_rot_in = false;
+    bool shared_rot_out = false;
+    const uint8_t *shared_signs_in = nullptr;
+    const uint8_t *shared_signs_out = nullptr;
     bool all_fp16_mma_safe = false;
     bool all_f16_acc_safe = false;
     bool any_fp16_mma_safe = false;
@@ -2320,6 +2324,7 @@ void launch_moe_gemv_f32(
     const int32_t *d_expert_to_slot,
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    unsigned eff_rows, unsigned eff_cols,
     bool skip_missing, cudaStream_t stream);
 void launch_moe_gemv_h2(
     const ::ftq_cuda_moe_table *tbl, unsigned tr_dec, uint32_t n_pairs,
@@ -2328,6 +2333,7 @@ void launch_moe_gemv_h2(
     const int32_t *d_expert_to_slot,
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_x_rot,
     float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s, float *d_y_rot,
+    unsigned eff_rows, unsigned eff_cols,
     bool skip_missing, unsigned sm_count, cudaStream_t stream);
 void launch_moe_fwht_pre_pairs_f32(
     const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,
@@ -2335,6 +2341,10 @@ void launch_moe_fwht_pre_pairs_f32(
     const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
     const int32_t *d_expert_to_slot,
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, float *d_x_rot,
+    cudaStream_t stream);
+void launch_moe_fwht_pre_unique_f32(
+    const ::ftq_cuda_moe_table *tbl, uint32_t n_tokens, uint32_t n_x_slots,
+    const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, float *d_x_unique_rot,
     cudaStream_t stream);
 void launch_moe_fwht_post_pairs_f32(
     const ::ftq_cuda_moe_table *tbl, uint32_t n_pairs, uint32_t top_k,

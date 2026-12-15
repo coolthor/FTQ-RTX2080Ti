@@ -2,7 +2,9 @@
 # Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 import gc
+import json
 import os
+import struct
 import sys
 import tempfile
 import threading
@@ -555,6 +557,122 @@ class BindingSafetyTests(unittest.TestCase):
                 np.testing.assert_array_equal(r.get_raw_tensor("layer.0.norm.weight"), norm_w)
                 np.testing.assert_array_equal(r.get_raw_tensor("lm_head.weight"), bf16_u16)
                 np.testing.assert_array_equal(r.get_tensor("layer.0.weight").decode(), t_rot.decode())
+            gc.collect()
+
+    def test_row_tile_get_rows_and_shared_rot_safetensors(self):
+        rng = np.random.default_rng(31415)
+        W = rng.standard_normal((7, 200), dtype=np.float32)
+
+        with self.assertRaises(ValueError):
+            ftq.encode(W, bpw=2.0, row_tile=True, rot_out=True)
+        with self.assertRaises(ValueError):
+            ftq.blob_size_for_format(7, 200, bpw=2.0, row_tile=True, rot_out=True)
+        with self.assertRaises(ValueError):
+            ftq.encode(W, bpw=2.0, row_tile=True, row_bpws=[2.0] * 7)
+
+        for rq in (9, 16, 32):
+            for had in (False, True):
+                t = ftq.encode(
+                    W, rate_q3=rq, row_tile=True, hadamard=had, quality=ftq.FTQ_QUALITY_EXACT
+                )
+                self.assertTrue(bool(t.fmt.flags & ftq.FTQ_FLAG_ROW_TILE))
+                self.assertFalse(bool(t.fmt.flags & ftq.FTQ_FLAG_ROT_OUT_128))
+                self.assertEqual(bool(t.fmt.flags & ftq.FTQ_FLAG_ROT_IN_128), had)
+                self.assertIsNone(t.signs_out)
+                self.assertEqual(len(t.scales.view(np.float16)), 7)
+                expected_blob_sz = ftq.blob_size_for_format(7, 200, rate_q3=rq, row_tile=True, hadamard=had)
+                self.assertEqual(len(t.to_bytes()), expected_blob_sz)
+
+                dec = t.decode()
+                ids = [5, 0, 6, 2, 0]
+                gr32 = t.get_rows(ids, dtype="f32")
+                self.assertEqual(gr32.dtype, np.float32)
+                np.testing.assert_array_equal(gr32, dec[ids])
+
+                gr16 = t.get_rows(ids, dtype="f16")
+                self.assertEqual(gr16.dtype, np.float16)
+                np.testing.assert_allclose(gr16.astype(np.float32), dec[ids], rtol=2e-3, atol=2e-3)
+
+                gr_empty = t.get_rows([], dtype="f32")
+                self.assertEqual(gr_empty.shape, (0, 200))
+
+                with self.assertRaises(ftq.FtqError):
+                    t.get_rows([-1])
+                with self.assertRaises(ftq.FtqError):
+                    t.get_rows([7])
+                with self.assertRaises(ftq.FtqError):
+                    t.dequant_i8()
+                with self.assertRaises(ftq.FtqError):
+                    t.gemv(np.ones((200,), dtype=np.float32))
+
+        # get_rows on standard 16x16 with ROT_BOTH_128 (dot-product order may differ by ~1-3e-7 from 128-row FWHT butterfly)
+        W16 = rng.standard_normal((19, 135), dtype=np.float32)
+        t16 = ftq.encode(W16, bpw=3.0, hadamard=True, quality=ftq.FTQ_QUALITY_FAST)
+        ids16 = [18, 0, 15, 3]
+        np.testing.assert_allclose(t16.get_rows(ids16), t16.decode()[ids16], rtol=1e-5, atol=1e-6)
+
+        # Safetensors shared_signs_in / shared_signs_out deduplication + row_tile archive
+        We = [rng.standard_normal((128, 128), dtype=np.float32) for _ in range(3)]
+        experts = [
+            ftq.encode(w, bpw=3.0, hadamard=True, sign_seed=0xBEEF1234, quality=ftq.FTQ_QUALITY_FAST)
+            for w in We
+        ]
+        expert_diff = ftq.encode(
+            We[0], bpw=3.0, hadamard=True, sign_seed=0xBEEF1235, quality=ftq.FTQ_QUALITY_FAST
+        )
+        t_emb = ftq.encode(W, bpw=2.0, row_tile=True, rot_in=True, quality=ftq.FTQ_QUALITY_FAST)
+
+        with tempfile.TemporaryDirectory() as td:
+            sw_bad = ftq.SafetensorsWriter()
+            sw_bad.add_tensor(
+                "e0", experts[0],
+                shared_signs_in="layer0.moe.shared_signs_in",
+                shared_signs_out="layer0.moe.shared_signs_out",
+            )
+            with self.assertRaises(ValueError):
+                sw_bad.add_tensor(
+                    "e_bad", expert_diff,
+                    shared_signs_in="layer0.moe.shared_signs_in",
+                )
+
+            p_sh = Path(td) / "shared_moe.safetensors"
+            sw = ftq.SafetensorsWriter()
+            sw.add_tensor("tok_emb", t_emb)
+            for idx, ex in enumerate(experts):
+                sw.add_tensor(
+                    f"layer0.expert.{idx}",
+                    ex,
+                    shared_signs_in="layer0.moe.shared_signs_in",
+                    shared_signs_out="layer0.moe.shared_signs_out",
+                    rotation_group="layer0.moe",
+                )
+            sw.write(p_sh)
+
+            raw_bytes = p_sh.read_bytes()
+            hdr_len = struct.unpack("<Q", raw_bytes[:8])[0]
+            hdr = json.loads(raw_bytes[8 : 8 + hdr_len].decode("utf-8"))
+            self.assertIn("layer0.moe.shared_signs_in", hdr)
+            self.assertIn("layer0.moe.shared_signs_out", hdr)
+            for idx in range(3):
+                self.assertNotIn(f"layer0.expert.{idx}.ftq.signs_in", hdr)
+                self.assertNotIn(f"layer0.expert.{idx}.ftq.signs_out", hdr)
+
+            with ftq.open_reader(p_sh) as r:
+                self.assertEqual(r.raw_tensor_names, [])
+                for idx, ex in enumerate(experts):
+                    got = r.get_tensor(f"layer0.expert.{idx}")
+                    np.testing.assert_array_equal(got.decode(), ex.decode())
+                    self.assertEqual(
+                        r.get_rotation_info(f"layer0.expert.{idx}"),
+                        {
+                            "signs_in_key": "layer0.moe.shared_signs_in",
+                            "signs_out_key": "layer0.moe.shared_signs_out",
+                            "rotation_group": "layer0.moe",
+                        },
+                    )
+                got_emb = r.get_tensor("tok_emb")
+                self.assertTrue(bool(got_emb.fmt.flags & ftq.FTQ_FLAG_ROW_TILE))
+                np.testing.assert_array_equal(got_emb.get_rows([4, 1, 6]), t_emb.get_rows([4, 1, 6]))
             gc.collect()
 
 

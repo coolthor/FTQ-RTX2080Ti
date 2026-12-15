@@ -69,6 +69,7 @@ extern "C" {
 
 #define FTQ_TILE_DIM         16u
 #define FTQ_TILE_WEIGHTS     256u
+#define FTQ_ROW_TILE_COLS    128u
 #define FTQ_TRELLIS_L        16u
 #define FTQ_TRELLIS_V        2u
 #define FTQ_FIB_HASH         0x61C88647u
@@ -112,6 +113,9 @@ typedef int32_t ftq_status;
 #define FTQ_FLAG_ROT_BOTH_128   (FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128)
 #define FTQ_FLAG_VAR_RATE       (1u << 2)  /* Per-tile-row variable rate via row_meta */
 #define FTQ_FLAG_CUSTOM_LUT     (1u << 3)  /* Tensor carries a custom LUT (size per ftq_lut_byte_size(lut_kind)) */
+#define FTQ_FLAG_ROW_TILE       (1u << 4)  /* 1x128 row-independent tiles for embedding/n-gram lookup (forbids ROT_OUT_128 and VAR_RATE) */
+
+#define FTQ_HAS_ROW_TILE        1u
 
 /* LUT storage dtype (positive-quadrant magnitude pairs, signs folded via hash XOR 0x80008000u).
  * INT8 kinds store exact integer magnitudes in [0, 127]; decoded values are q_i8 * (1/64) in
@@ -419,6 +423,17 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *tensor,
                                   uint16_t *dst, ptrdiff_t dst_row_stride_bytes,
                                   uint32_t decode_flags, const ftq_exec *exec);
 
+/* Gather logical rows `row_ids[0..n_rows-1]` into dst[n_rows, cols] (float32 or IEEE binary16).
+ * Supports both FTQ_FLAG_ROW_TILE (1x128 row-independent lookup, 1x decode work) and standard 16x16 tensors. */
+FTQ_API ftq_status ftq_get_rows_f32(const ftq_tensor *tensor,
+                                    const int32_t *row_ids, uint32_t n_rows,
+                                    float *dst, ptrdiff_t dst_row_stride_bytes,
+                                    const ftq_exec *exec);
+FTQ_API ftq_status ftq_get_rows_f16(const ftq_tensor *tensor,
+                                    const int32_t *row_ids, uint32_t n_rows,
+                                    uint16_t *dst, ptrdiff_t dst_row_stride_bytes,
+                                    const ftq_exec *exec);
+
 /* Dequantize tile rows [tile_row_begin, tile_row_end) to signed int8_t codes + per-row FP32 scales
  * in the stored (rotated) domain. Pass FTQ_DECODE_DEFAULT for logical [rows, cols], or
  * FTQ_DECODE_PADDED (optionally combined with FTQ_DECODE_KEEP_ROTATED) for full
@@ -456,14 +471,19 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
  *                        dequant/requant fallbacks (byte repack/zero-pad allowed; INT8 weight overflow
  *                        still scanned only when built with FTQ_VERIFY_I8_OVERFLOW=ON). Rejected on F32/F16/MoE.
  * FTQ_MOE_SKIP_MISSING:  MoE only; id < 0 / out-of-range leaves y untouched (default: zero). Dense rejects.
+ * FTQ_MOE_KEEP_ROT_OUT:  MoE only; requires shared_rot_out == true (else FTQ_ERROR_UNSUPPORTED).
+ *                        Skips per-expert output inverse FWHT-128 so caller receives stored-domain
+ *                        [n_tokens, top_k, pr_max] outputs for post-reduction single FWHT-128. Dense/epilogue reject.
  * Unknown or inapplicable bits return FTQ_ERROR_UNSUPPORTED. */
 #define FTQ_GEMM_DEFAULT      0u
 #define FTQ_GEMM_ALLOW_W8A8   (1u << 0)
 #define FTQ_MOE_SKIP_MISSING  (1u << 1)
 #define FTQ_GEMM_ALLOW_FP16   (1u << 2)
 #define FTQ_GEMM_STRICT_INT8  (1u << 3)
+#define FTQ_MOE_KEEP_ROT_OUT  (1u << 4)
 
 #define FTQ_HAS_GEMM_I8       1u
+#define FTQ_HAS_MOE_SHARED_ROT 1u
 
 /* Activation dtype and domain constants for pre-quantized INT8 GEMM (distinct from FTQ_SCALE_FP16=0 / FP32=1). */
 #define FTQ_ACT_DTYPE_FP32     0x100u

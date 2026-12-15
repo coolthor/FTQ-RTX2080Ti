@@ -18,6 +18,7 @@
 - `ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *opts, const float *src, ptrdiff_t src_row_stride_bytes, ftq_encode_out *out, const ftq_exec *exec)`
 - `ftq_status ftq_decode_f32(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, float *dst, ptrdiff_t dst_row_stride_bytes, uint32_t decode_flags, const ftq_exec *exec)`
 - `ftq_status ftq_decode_f16(...)` — Decodes directly to IEEE binary16 (`uint16_t`).
+- `ftq_status ftq_get_rows_f32(const ftq_tensor *tensor, const int32_t *row_ids, uint32_t n_rows, float *dst, ptrdiff_t dst_row_stride_bytes, const ftq_exec *exec)` / `ftq_get_rows_f16(...)` — Gather-decodes arbitrary `row_ids` into dense rows for both `FTQ_FLAG_ROW_TILE` (`1×128`) and standard `16×16` tensors.
 - `ftq_status ftq_dequant_i8(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes, float *dst_row_scales, uint32_t decode_flags, const ftq_exec *exec)` — Materializes stored-domain `int8_t` codes + FP32 `dst_row_scales` (`FTQ_DECODE_DEFAULT` for logical `[rows, cols]`, or `FTQ_DECODE_PADDED` for full `[padded_rows, padded_cols]` rotated prefill GEMM). Uses `stored_row_scale / 64` for exact-grid eligible tile-rows without per-row `[-127, 127]` overflow, and falls back per row to `absmax / 127` for off-grid tile-rows or overflowing rows.
 - `ftq_status ftq_gemv_f32(const ftq_tensor *tensor, const float *x, float *y, const ftq_exec *exec)`
 - `ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch, const float *x, ptrdiff_t x_row_stride_bytes, float *y, ptrdiff_t y_row_stride_bytes, const ftq_exec *exec)`
@@ -39,6 +40,8 @@
 - `ftq_metal_gemv_f16` — Overflow-safe FP32-accumulated `S=16` (512 threads/TG, 32 K-streams) FP16 host GEMV.
 - `ftq_metal_encode_gemv_f16` / `ftq_metal_encode_dequant_i8` / `ftq_metal_encode_decode_f16` / `ftq_metal_encode_fwht128_batch_f32` / `ftq_metal_encode_fwht128_batch_f16` — Asynchronous encoding onto a caller-owned `MTLCommandBuffer` (no forced wait).
 - `ftq_metal_decode_f32` / `ftq_metal_dequant_i8` (logical `[rows, cols]`).
+- `ftq_metal_encode_get_rows_f32(...)` — Gather-decodes arbitrary `row_ids` into `MTLBuffer` rows (`ROW_TILE` and standard `16×16` non-`ROT_OUT_128`).
+- **MoE Shared Hidden-Side Rotation**: `ftq_metal_moe_table_has_shared_rot_in/out` and `ftq_metal_moe_table_shared_signs_in/out` detect/expose byte-identical expert rotation masks across an MoE table; `ftq_metal_moe_gemm*` and fused MoE epilogue automatically run a single unique FWHT-128 per token/expert input when `shared_rot_in` is active, and `FTQ_MOE_KEEP_ROT_OUT` skips per-expert post-FWHT when `shared_rot_out` holds so callers can apply a single post-combine FWHT.
 
 ---
 
@@ -50,9 +53,11 @@
 - `ftq_cuda_fwht128_batch_f32_device` / `ftq_cuda_fwht128_batch_f16_device` — Batched device FWHT-128 reusing feature signs across rows.
 - `ftq_cuda_quantize_x_i8_device` / `ftq_cuda_gemm_i8_device` — Per-token symmetric INT8 activation quantization (`FTQ_ACT_DTYPE_FP32=0x100u` / `FTQ_ACT_DTYPE_FP16=0x101u`, non-FTZ IEEE binary64 reduction & unnormalized FWHT-128 for `ROT_IN`) and pre-quantized INT8 GEMM (`ftq_act_i8_desc`, `ftq_act_i8_desc_init`, `FTQ_GEMM_STRICT_INT8`, zero-copy strided W8A8 & binary64 epilogue/ROT_OUT).
 - `ftq_cuda_gemv_f32` / `ftq_cuda_decode_f32` / `ftq_cuda_dequant_i8`.
+- `ftq_cuda_get_rows_f32_device(...)` — Device gather-decode for `FTQ_FLAG_ROW_TILE` (`1×128`) and standard `16×16` non-`ROT_OUT_128` tables on caller `cudaStream_t`.
+- **MoE Shared Hidden-Side Rotation**: `ftq_cuda_moe_table_has_shared_rot_in/out`, `ftq_cuda_moe_table_shared_signs_in/out`, `FTQ_MOE_KEEP_ROT_OUT`, and single-FWHT fast paths in MoE decode/grouped prefill kernels.
 
 ---
 
 ## 4. Python & Rust Bindings
-- **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
+- **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., row_tile=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., row_tile=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.get_rows(row_ids, dtype="f32"|"f16")`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` (including `shared_signs_in`, `shared_signs_out`, `rotation_group` deduplication) / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
 - **Rust (`bindings/rust/ftq` & `ftq-sys`)**: `OwnedTensor::encode_f32(...)`, `OwnedTensor::to_blob()` (`Vec<u64>`, 8-byte aligned), `TensorView::from_blob_u64(...)`, `view.decode_f32(...)`, `view.decode_f16(...)`, `view.dequant_i8(decode_flags)`, `view.gemv_f32(...)`.

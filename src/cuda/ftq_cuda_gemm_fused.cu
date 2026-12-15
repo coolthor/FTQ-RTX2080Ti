@@ -1127,6 +1127,7 @@ ftq_status ftq_cuda_gemm_f32_device_with_epilogue(
 
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     FTQ_RETURN_IF_ERROR(validate_epilogue_header(epilogue, false));
 
@@ -1144,6 +1145,7 @@ ftq_status ftq_cuda_gemm_f32_device_with_epilogue(
         out_rows = w->fmt.rows / 2u;
     } else {
         if (w_gate == nullptr || w_gate->device != ctx->device) return FTQ_ERROR_INVALID_ARG;
+        if (w_gate->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
         if (w_gate->fmt.rows != w->fmt.rows || w_gate->fmt.cols != w->fmt.cols) return FTQ_ERROR_BAD_SHAPE;
     }
 

@@ -226,6 +226,41 @@ class TorchEncodeTests(unittest.TestCase):
         np.testing.assert_allclose(lin_dst(x1).numpy(), lin_src(x1).numpy(), atol=1e-4, rtol=1e-4)
         np.testing.assert_allclose(lin_dst(x2).numpy(), lin_src(x2).numpy(), atol=1e-4, rtol=1e-4)
 
+    def test_torch_encode_row_tile(self):
+        rng = np.random.default_rng(271828)
+        for cols in (128, 200):
+            W_np = rng.standard_normal((7, cols)).astype(np.float32)
+            W_t = torch.from_numpy(W_np).to(self.device)
+            with self.assertRaises(ValueError):
+                ftq.encode_torch(W_t, bpw=2.0, row_tile=True, rot_out=True, device=self.device)
+            for rq, min_snr in ((9, 5.0), (16, 10.0), (32, 21.0)):
+                for had in (False, True):
+                    t = ftq.encode_torch(
+                        W_t, rate_q3=rq, row_tile=True, hadamard=had, refine_iters=2, device=self.device
+                    )
+                    self.assertTrue(bool(t.fmt.flags & ftq.FTQ_FLAG_ROW_TILE))
+                    self.assertFalse(bool(t.fmt.flags & ftq.FTQ_FLAG_ROT_OUT_128))
+                    self.assertEqual(bool(t.fmt.flags & ftq.FTQ_FLAG_ROT_IN_128), had)
+                    dec = ftq.from_bytes(t.to_bytes()).decode()
+                    snr = self._snr_db(W_np, dec)
+                    self.assertGreater(snr, min_snr, f"cols={cols} q3={rq} had={had} snr={snr:.2f}")
+                    np.testing.assert_array_equal(t.get_rows([5, 0, 6]), dec[[5, 0, 6]])
+
+        # Also exercise row_tile + 1D diagonal importance & 2D LDLQ importance
+        W128 = rng.standard_normal((5, 128)).astype(np.float32)
+        imp1d = torch.linspace(1.0, 4.0, 128, device=self.device)
+        t_diag = ftq.encode_torch(
+            torch.from_numpy(W128).to(self.device), bpw=2.0, row_tile=True, importance=imp1d,
+            refine_iters=1, device=self.device,
+        )
+        self.assertGreater(self._snr_db(W128, t_diag.decode()), 9.5)
+        H128 = torch.diag(imp1d)
+        t_ldlq = ftq.encode_torch(
+            torch.from_numpy(W128).to(self.device), bpw=2.0, row_tile=True, rot_in=True,
+            importance=H128, refine_iters=1, device=self.device,
+        )
+        self.assertGreater(self._snr_db(W128, t_ldlq.decode()), 9.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

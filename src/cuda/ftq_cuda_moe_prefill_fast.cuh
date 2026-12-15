@@ -104,7 +104,8 @@ ftq_status launch_moe_grouped_w8a8_fast(
     const MoePrefillFastTile *d_tiles, const uint32_t *d_bucket_begin, const uint32_t *d_bucket_count,
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
     const int8_t *d_qx, unsigned k_pad32, const float *d_xsc,
-    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream);
+    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned eff_rows, cudaStream_t stream);
 
 /*
  * Host-only eligibility predicate for the fused packed GLU Prefill path. Call it BEFORE planning and

@@ -1746,6 +1746,110 @@ int ftq_test_cuda_moe(void) {
         }
     }
 
+    /* 9b. CUDA MoE Shared Hidden-Side Rotation (shared_rot_in/out + FTQ_MOE_KEEP_ROT_OUT) */
+    {
+        const uint32_t E = 3u, Rm = 128u, Km = 128u;
+        const uint16_t q3m = 24u;
+        ftq::ThreadPool pool(4);
+        auto make_tbl = [&](bool share_seed, std::vector<ftq::OwnedTensor> &host_slots,
+                            uint8_t **out_dblobs, ftq_cuda_moe_table **out_tbl) -> int {
+            std::vector<uint8_t> headers(E * 64u, 0u);
+            std::vector<std::vector<uint8_t>> blobs(E);
+            uint64_t total = 0u;
+            for (uint32_t e = 0; e < E; ++e) {
+                std::vector<float> w((size_t)Rm * Km);
+                for (size_t i = 0; i < w.size(); ++i)
+                    w[i] = 0.25f * std::sin((float)(i * 11 + e * 37 + 1));
+                ftq_encode_opts eo{};
+                ftq_encode_opts_init(&eo);
+                eo.quality = FTQ_QUALITY_FAST;
+                eo.sign_seed = 0x123456789ABCDEF0ULL ^ ((share_seed || e + 1u < E) ? 0ULL : 1ULL);
+                host_slots.push_back(ftq::encode_f32(w.data(), Rm, Km, q3m, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo));
+                if (serialize_blob(host_slots.back().view(), blobs[e]) != 0) return 1;
+                std::memcpy(headers.data() + e * 64u, blobs[e].data(), 64u);
+                total += blobs[e].size();
+            }
+            CCHECK(cudaMalloc(out_dblobs, size_t(total)) == cudaSuccess, "9b dblobs malloc");
+            size_t cur = 0u;
+            for (uint32_t e = 0; e < E; ++e) {
+                CCHECK(cudaMemcpy(*out_dblobs + cur, blobs[e].data(), blobs[e].size(), cudaMemcpyHostToDevice) == cudaSuccess, "9b h2d");
+                cur += blobs[e].size();
+            }
+            CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, E, headers.data(), *out_dblobs, 0u, out_tbl) == FTQ_OK, "9b tbl");
+            return 0;
+        };
+        std::vector<ftq::OwnedTensor> sh_slots, unsh_slots;
+        uint8_t *d_sh = nullptr, *d_unsh = nullptr;
+        ftq_cuda_moe_table *tbl_sh = nullptr, *tbl_unsh = nullptr;
+        if (make_tbl(true, sh_slots, &d_sh, &tbl_sh) != 0) return 1;
+        if (make_tbl(false, unsh_slots, &d_unsh, &tbl_unsh) != 0) return 1;
+
+        CCHECK(ftq_cuda_moe_table_has_shared_rot_in(tbl_sh) == 1 && ftq_cuda_moe_table_has_shared_rot_out(tbl_sh) == 1,
+               "cuda shared MoE table detects shared_rot_in/out");
+        CCHECK(ftq_cuda_moe_table_has_shared_rot_in(tbl_unsh) == 0 && ftq_cuda_moe_table_has_shared_rot_out(tbl_unsh) == 0,
+               "cuda unshared MoE table does not report shared_rot_in/out");
+        const uint8_t *d_sin = ftq_cuda_moe_table_shared_signs_in(tbl_sh);
+        const uint8_t *d_sout = ftq_cuda_moe_table_shared_signs_out(tbl_sh);
+        CCHECK(d_sin != nullptr && d_sout != nullptr, "cuda shared_signs_in/out non-null");
+
+        for (uint32_t T : {1u, 24u}) {
+            const uint32_t TOPK = 2u;
+            std::vector<int32_t> h_ids((size_t)T * TOPK);
+            for (uint32_t t = 0; t < T; ++t) {
+                h_ids[(size_t)t * TOPK + 0u] = int32_t(t % E);
+                h_ids[(size_t)t * TOPK + 1u] = int32_t((t + 1u) % E);
+            }
+            std::vector<float> h_x((size_t)T * Km), hy_norm((size_t)T * TOPK * Rm), hy_keep((size_t)T * TOPK * Rm);
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.2f * std::cos((float)(i * 5 + 3));
+            int32_t *dids = nullptr;
+            float *dx = nullptr, *dy_norm = nullptr, *dy_keep = nullptr;
+            CCHECK(cudaMalloc(&dids, h_ids.size() * sizeof(int32_t)) == cudaSuccess, "9b dids");
+            CCHECK(cudaMalloc(&dx, h_x.size() * sizeof(float)) == cudaSuccess, "9b dx");
+            CCHECK(cudaMalloc(&dy_norm, hy_norm.size() * sizeof(float)) == cudaSuccess, "9b dy_norm");
+            CCHECK(cudaMalloc(&dy_keep, hy_keep.size() * sizeof(float)) == cudaSuccess, "9b dy_keep");
+            CCHECK(cudaMemcpy(dids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess, "9b ids h2d");
+            CCHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "9b x h2d");
+
+            ftq_moe_gemm_desc d{};
+            d.struct_size = sizeof(d);
+            d.n_tokens = T;
+            d.top_k = TOPK;
+            d.n_x_slots = 1u;
+            d.ids_slot_stride_bytes = sizeof(int32_t);
+            d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
+            d.x_slot_stride_bytes = 0u;
+            d.x_token_stride_bytes = Km * sizeof(float);
+            d.y_slot_stride_bytes = Rm * sizeof(float);
+            d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
+            CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_norm, stream) == FTQ_OK, "9b norm");
+            d.flags = FTQ_MOE_KEEP_ROT_OUT;
+            CCHECK(ftq_cuda_moe_gemm_f32_device(ctx, tbl_sh, &d, dids, nullptr, dx, dy_keep, stream) == FTQ_OK, "9b keep");
+            CCHECK(ftq_cuda_fwht128_batch_f32_device(dy_keep, T * TOPK, Rm, d_sout, 0, stream) == FTQ_OK, "9b post fwht");
+            CCHECK(cudaMemcpyAsync(hy_norm.data(), dy_norm, hy_norm.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h1");
+            CCHECK(cudaMemcpyAsync(hy_keep.data(), dy_keep, hy_keep.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, "9b d2h2");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "9b sync");
+
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t s = 0; s < TOPK; ++s) {
+                    auto tv = sh_slots[(size_t)h_ids[(size_t)t * TOPK + s]].view();
+                    std::vector<float> cpu_ref(Rm, 0.0f);
+                    CCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "9b cpu ref");
+                    const float *gn = hy_norm.data() + ((size_t)t * TOPK + s) * Rm;
+                    const float *gk = hy_keep.data() + ((size_t)t * TOPK + s) * Rm;
+                    for (uint32_t r = 0; r < Rm; ++r) {
+                        CCHECK(std::fabs(gn[r] - cpu_ref[r]) <= 2e-3f * (1.0f + std::fabs(cpu_ref[r])), "9b norm vs cpu");
+                        CCHECK(std::fabs(gk[r] - gn[r]) <= 1e-4f * (1.0f + std::fabs(gn[r])), "9b keep_rot_out parity");
+                    }
+                }
+            }
+            cudaFree(dy_keep); cudaFree(dy_norm); cudaFree(dx); cudaFree(dids);
+        }
+        ftq_cuda_moe_table_destroy(tbl_unsh);
+        ftq_cuda_moe_table_destroy(tbl_sh);
+        cudaFree(d_unsh);
+        cudaFree(d_sh);
+    }
+
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
     std::printf("[PASS] 9. Stage 2 ftq_cuda_gemm_f32_device & MoE (heterogeneous, 3-tier, routing, tight/strided, overlap, +159, odd, _with_epilogue) verified\n");

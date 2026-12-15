@@ -77,6 +77,7 @@ bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWo
 ftq_status ftq_metal_gemv_f32(ftq_metal_ctx *c, const ftq_metal_tensor *w, const float *x, float *y) {
     if (!c || !w || w->owner != c || !x || !y)
         return FTQ_ERROR_INVALID_ARG;
+    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     @autoreleasepool {
         GemvWork b{};
         if (!prepare(c, w, b, x))
@@ -97,6 +98,7 @@ ftq_status ftq_metal_encode_gemv_f16(ftq_metal_ctx *c, const ftq_metal_tensor *w
                                      void *mtl_buf_y, size_t off_y) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
         return FTQ_ERROR_INVALID_ARG;
+    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     size_t x_bytes = 0, y_bytes = 0;
     if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(uint16_t), &x_bytes) ||
         !ftq_internal::safe_mul_size((size_t)w->fmt.rows, sizeof(uint16_t), &y_bytes))
@@ -253,6 +255,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        bool raw_out) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf || !mtl_buf_x || !mtl_buf_y)
         return FTQ_ERROR_INVALID_ARG;
+    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     const uint32_t out_cols_target = (raw_out && w->outSigns) ? w->pr : w->fmt.rows;
     size_t x_bytes = 0, y_bytes = 0;
     if (!ftq_internal::safe_mul_size((size_t)w->fmt.cols, sizeof(float), &x_bytes) ||
@@ -415,6 +418,7 @@ static ftq_status encode_gemm_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
                                        const ftq_metal_bridge::DenseRawPrep *shared_prep) {
     if (!c || !w || w->owner != c || !mtl_cmd_buf)
         return FTQ_ERROR_INVALID_ARG;
+    if (w->is_row_tile) return FTQ_ERROR_UNSUPPORTED;
     if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
     if (x_row_stride_bytes < 0 || y_row_stride_bytes < 0)

@@ -297,8 +297,12 @@ FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt) {
     if (fmt->struct_size != sizeof(ftq_format) || fmt->abi_version != FTQ_ABI_VERSION)
         return FTQ_ERROR_ABI_MISMATCH;
     if (fmt->rows == 0u || fmt->cols == 0u) return FTQ_ERROR_BAD_SHAPE;
-    if ((fmt->flags & ~(FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE | FTQ_FLAG_CUSTOM_LUT)) != 0u)
+    if ((fmt->flags & ~(FTQ_FLAG_ROT_BOTH_128 | FTQ_FLAG_VAR_RATE | FTQ_FLAG_CUSTOM_LUT | FTQ_FLAG_ROW_TILE)) != 0u)
         return FTQ_ERROR_UNSUPPORTED;
+    if ((fmt->flags & FTQ_FLAG_ROW_TILE) != 0u &&
+        (fmt->flags & (FTQ_FLAG_ROT_OUT_128 | FTQ_FLAG_VAR_RATE)) != 0u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     uint32_t pr = ftq_internal::padded_rows_for(*fmt);
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
     if (pr == 0u || pc == 0u) return FTQ_ERROR_BAD_SHAPE;
@@ -328,8 +332,9 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
 
     uint32_t pr = ftq_internal::padded_rows_for(*fmt);
     uint32_t pc = ftq_internal::padded_cols_for(*fmt);
-    uint32_t tile_rows = pr / FTQ_TILE_DIM;
-    uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+    const bool row_tile = (fmt->flags & FTQ_FLAG_ROW_TILE) != 0u;
+    uint32_t tile_rows = row_tile ? pr : (pr / FTQ_TILE_DIM);
+    uint32_t tiles_per_row = row_tile ? (pc / FTQ_ROW_TILE_COLS) : (pc / FTQ_TILE_DIM);
 
     uint64_t payload_bytes = 0;
     if (fmt->flags & FTQ_FLAG_VAR_RATE) {
@@ -339,7 +344,8 @@ FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_r
             payload_bytes += (uint64_t)tiles_per_row * 4u * (uint64_t)rq;
         }
     } else {
-        payload_bytes = (uint64_t)tile_rows * (uint64_t)tiles_per_row * 4u * (uint64_t)fmt->rate_q3;
+        uint64_t tile_bytes = row_tile ? (2u * (uint64_t)fmt->rate_q3) : (4u * (uint64_t)fmt->rate_q3);
+        payload_bytes = (uint64_t)tile_rows * (uint64_t)tiles_per_row * tile_bytes;
     }
 
     out_sizes->payload_bytes = payload_bytes;
@@ -365,8 +371,9 @@ FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
-    uint32_t tile_rows = pr / FTQ_TILE_DIM;
-    uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    uint32_t tile_rows = row_tile ? pr : (pr / FTQ_TILE_DIM);
+    uint32_t tiles_per_row = row_tile ? (pc / FTQ_ROW_TILE_COLS) : (pc / FTQ_TILE_DIM);
 
     uint64_t min_scales = (uint64_t)pr * (t->fmt.scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
     if (t->scales_bytes < min_scales) return FTQ_ERROR_CORRUPT;
@@ -420,7 +427,8 @@ FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *t) {
         }
         if (t->payload_bytes < expect_off) return FTQ_ERROR_CORRUPT;
     } else {
-        uint64_t need = (uint64_t)tile_rows * (uint64_t)tiles_per_row * 4u * (uint64_t)t->fmt.rate_q3;
+        uint64_t tile_bytes = row_tile ? (2u * (uint64_t)t->fmt.rate_q3) : (4u * (uint64_t)t->fmt.rate_q3);
+        uint64_t need = (uint64_t)tile_rows * (uint64_t)tiles_per_row * tile_bytes;
         if (t->payload_bytes < need) return FTQ_ERROR_CORRUPT;
     }
     return FTQ_OK;
@@ -437,15 +445,17 @@ static inline bool add_align16_u64(uint64_t &off, uint64_t len) {
 static uint64_t exact_payload_bytes(const ftq_tensor *t) {
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
-    uint32_t tile_rows = pr / FTQ_TILE_DIM;
-    uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    uint32_t tile_rows = row_tile ? pr : (pr / FTQ_TILE_DIM);
+    uint32_t tiles_per_row = row_tile ? (pc / FTQ_ROW_TILE_COLS) : (pc / FTQ_TILE_DIM);
     if (t->fmt.flags & FTQ_FLAG_VAR_RATE) {
         uint64_t total = 0;
         for (uint32_t tr = 0; tr < tile_rows; tr++)
             total += (uint64_t)tiles_per_row * 4u * (uint64_t)t->row_meta[tr].rate_q3;
         return total;
     }
-    return (uint64_t)tile_rows * (uint64_t)tiles_per_row * 4u * (uint64_t)t->fmt.rate_q3;
+    uint64_t tile_bytes = row_tile ? (2u * (uint64_t)t->fmt.rate_q3) : (4u * (uint64_t)t->fmt.rate_q3);
+    return (uint64_t)tile_rows * (uint64_t)tiles_per_row * tile_bytes;
 }
 
 static uint64_t exact_scales_bytes(const ftq_tensor *t) {

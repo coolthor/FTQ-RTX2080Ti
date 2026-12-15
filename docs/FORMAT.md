@@ -153,3 +153,15 @@ To store multi-layer models natively for **vLLM, SGLang, TensorRT-LLM, MLX, Cand
   - `<name>.ftq.signs_out` (`U8[padded_rows / 8]`, present iff `FTQ_FLAG_ROT_OUT_128`)
   - `<name>.ftq.row_meta` (`U8[padded_rows / 16, 16]`, present iff `FTQ_FLAG_VAR_RATE`)
 - Readers bind external spans via C11 `ftq_tensor_from_sections()` so `.ftq` blobs and `.safetensors` models share identical validation and zero-copy semantics.
+- **Shared Hidden-Side Rotation Keys**: Weights in the same layer or MoE block that share byte-identical `signs_in` or `signs_out` bitmasks can point `"components": {"signs_in": "<shared_key>", ...}` (and optional manifest fields `"signs_in_key"`, `"signs_out_key"`, `"rotation_group"`) to a single deduplicated `U8` tensor rather than duplicating `{name}.ftq.signs_in` / `{name}.ftq.signs_out` per tensor. `FtqReader` resolves `"components"` first, then `"signs_in_key"` / `"signs_out_key"`, with fallback to `{name}.ftq.signs_*` / `{name}.signs_*`.
+
+## Row-Trellis (`1 × 128`, `FTQ_FLAG_ROW_TILE`) Layout
+
+Intended for sparse row-lookup tables (such as `token_embd` and large n-gram tables) where single-row extraction must decode without decompressing neighboring rows:
+
+- **Flag**: `FTQ_FLAG_ROW_TILE = (1u << 4)` (`16`). Incompatible with `FTQ_FLAG_ROT_OUT_128` (`2`) and `FTQ_FLAG_VAR_RATE` (`4`); compatible with `FTQ_FLAG_ROT_IN_128` (`1`) and `FTQ_FLAG_CUSTOM_LUT` (`8`).
+- **Dimensions & Zero Row Padding**: `padded_rows = rows` (no 16-row or 128-row padding), `padded_cols = align_up(cols, 128)`.
+- **Tile Geometry**: Each tile covers `1 × 128` weights (`64` pairs `j ∈ [0, 63]`). `tiles_per_row = padded_cols / 128`; total tile payload size is `rows × tiles_per_row × tile_bytes`, where `tile_bytes = 2 * rate_q3 = nc + 16 * fine_bits` (`16..128` bytes across `rate_q3 ∈ [8, 64]`).
+- **Coarse Stream (`bytes [0, nc)`)**: `64` tail-biting Viterbi steps packed MSB-first across an `8 * nc`-bit ring (`nc` bytes, `end_b(j) = ((j + 1) * nc) >> 3`). State extraction uses a circular 24-bit window across `(i0, (i0 + 1) % nc, (i0 + 2) % nc)`.
+- **Fine Stream (`bytes [nc, nc + 16 * fine_bits)`)**: `8` groups (`g ∈ [0, 7]`) of `16` columns encoded in the same plane-major sub-planes (`b1` `u16[8]` = 16 B, `b2` `u32[8]` = 32 B, `b4_lo`/`b4_hi` `u32[8]` = 32 B each) as standard `16 × 16` tiles.
+- **Row Gather APIs**: `ftq_get_rows_f32` / `ftq_get_rows_f16` (CPU), `ftq_metal_encode_get_rows_f32` (Metal), and `ftq_cuda_get_rows_f32_device` (CUDA) gather requested `row_ids` cleanly; matrix multiplication / `dequant_i8` / MoE paths reject `FTQ_FLAG_ROW_TILE` with `FTQ_ERROR_UNSUPPORTED`.

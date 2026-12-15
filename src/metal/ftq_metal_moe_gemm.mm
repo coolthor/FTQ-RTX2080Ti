@@ -33,10 +33,12 @@ static ftq_status encode_moe_gemm_f32_impl(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16 | FTQ_MOE_KEEP_ROT_OUT)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
+    const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
     if (!c || !tbl || tbl->owner != c || !mtl_cmd_buf) return FTQ_ERROR_INVALID_ARG;
+    if (keep_rot_out && (raw_out || !tbl->shared_rot_out)) return FTQ_ERROR_UNSUPPORTED;
     if ((mtl_buf_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
     if (!mtl_buf_expert_to_slot && off_expert_to_slot != 0u) return FTQ_ERROR_INVALID_ARG;
     if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
@@ -73,7 +75,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
         if (x_tok_b < x_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
-        const uint64_t y_slot_min_b = uint64_t(raw_out ? tbl->pr_max : tbl->rows) * sizeof(float);
+        const uint64_t y_slot_min_b = uint64_t((raw_out || keep_rot_out) ? tbl->pr_max : tbl->rows) * sizeof(float);
         const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
         if (y_slot_b < y_slot_min_b) return FTQ_ERROR_INVALID_ARG;
         if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_ERROR_BAD_SHAPE;
@@ -136,13 +138,17 @@ static ftq_status encode_moe_gemm_f32_impl(
             ((by == bids) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_ids, span_ids_b)) ||
             (be2s && (by == be2s) && ftq_internal::byte_ranges_overlap((uint64_t)off_y, span_y_b, (uint64_t)off_expert_to_slot, (uint64_t)e2s_bytes));
         if (y_aliases_routing) return FTQ_ERROR_INVALID_ARG;
-        const bool need_y_buf = !raw_out && (tbl->has_rot_out || overlap);
+        const bool need_y_buf = !raw_out && ((tbl->has_rot_out && !keep_rot_out) || overlap);
 
         const ftq_metal_bridge::MoeGroupedPlan plan =
             ftq_metal_bridge::resolve_moe_grouped_plan(c, tbl, flags, n_tokens, n_pairs);
         const bool use_w8a8 = plan.use_w8a8;
         const bool use_grouped_mma = plan.grouped;
-        const bool fuse_moe_rot_in = (!use_grouped_mma && tbl->has_rot_in && !overlap);
+        const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
+        const bool use_shared_rot_gemv =
+            !use_grouped_mma && tbl->shared_rot_in && (n_pairs > n_unique_x) && (c->moeFwhtPreUniqueF32 != nil);
+        const bool fuse_moe_rot_in = (!use_grouped_mma && tbl->has_rot_in && !overlap && !use_shared_rot_gemv);
+        const bool pre_rot_pairs_gemv = (!use_grouped_mma && tbl->has_rot_in && !fuse_moe_rot_in && !use_shared_rot_gemv);
         Pipeline grouped_pipe = plan.grouped_pipe;
         const bool use_tensor_grouped = plan.use_tensor_grouped;
         const bool has_shared_routing =
@@ -163,7 +169,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         ma.n_x_slots = n_x_slots;
         ma.n_slots = tbl->max_slots;
         ma.n_logical_experts = n_logical_experts;
-        ma.valid_rows = tbl->rows;
+        ma.valid_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
         ma.valid_cols = tbl->cols;
         ma.flags = flags;
         ma.ids_slot_s = ids_slot_b;
@@ -172,7 +178,7 @@ static ftq_status encode_moe_gemm_f32_impl(
         ma.x_tok_s = x_tok_b;
         ma.y_slot_s = y_slot_b;
         ma.y_tok_s = y_tok_b;
-        ma.x_is_rot_buf = (!use_grouped_mma && tbl->has_rot_in && !fuse_moe_rot_in) ? 1u : 0u;
+        ma.x_is_rot_buf = pre_rot_pairs_gemv ? 1u : 0u;
         ma.y_is_rot_buf = (raw_out || need_y_buf) ? 1u : 0u;
         ma.pc_max = tbl->pc_max;
         ma.pr_max = tbl->pr_max;
@@ -213,6 +219,20 @@ static ftq_status encode_moe_gemm_f32_impl(
             const size_t bind_off_xscales =
                 use_work_xscales ? (has_shared_routing ? shared_prep->off_xscales : off_xscales) : 0u;
             if (!work || !x_sorted || !x_scales_buf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+            const bool use_shared_rot_pre =
+                !can_reuse_x && tbl->shared_rot_in && (n_pairs > n_unique_x) && (tbl->pc_max <= 4096u) &&
+                (c->moeFwhtPreUniqueF32 != nil) &&
+                ((use_w8a8 ? c->moePrepSortedI8Norot : c->moePrepSortedF16Norot) != nil);
+            Buffer x_unique_rot = nil;
+            if (use_shared_rot_pre) {
+                size_t ue = 0u, ub = 0u;
+                if (!ftq_internal::safe_mul_size(n_unique_x, size_t(tbl->pc_max), &ue) ||
+                    !ftq_internal::safe_mul_size(ue, sizeof(float), &ub))
+                    return FTQ_ERROR_BAD_SHAPE;
+                x_unique_rot = checkout_scratch(c, cmd, ub);
+                if (!x_unique_rot) return FTQ_ERROR_OUT_OF_MEMORY;
+            }
 
             Buffer y_rot = nil;
             if (need_y_buf) {
@@ -286,27 +306,59 @@ static ftq_status encode_moe_gemm_f32_impl(
                 }
             }
             if (!can_reuse_x) {
-                Pipeline prep_pipe = nil;
-                if (use_w8a8) {
-                    const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedI8Norot;
-                    prep_pipe = prep_norot ? c->moePrepSortedI8Norot : c->moePrepSortedI8;
+                if (use_shared_rot_pre) {
+                    const uint32_t nt_u32 = n_tokens;
+                    [e setComputePipelineState:c->moeFwhtPreUniqueF32];
+                    [e setBuffer:tbl->blob_buf offset:size_t(tbl->shared_signs_in_off) atIndex:0];
+                    [e setBuffer:bx offset:off_x atIndex:1];
+                    [e setBuffer:x_unique_rot offset:0 atIndex:2];
+                    [e setBytes:&ma length:sizeof(ma) atIndex:3];
+                    [e setBytes:&nt_u32 length:sizeof(nt_u32) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(tbl->pc_max / 128u, uint32_t((n_unique_x + 7u) / 8u), 1u)
+                      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                    stage_barrier(e, enc_conc, x_unique_rot);
+
+                    MetalMoeArgs ma_prep = ma;
+                    ma_prep.valid_cols = tbl->pc_max;
+                    ma_prep.x_slot_s = uint64_t(tbl->pc_max) * sizeof(float);
+                    ma_prep.x_tok_s = uint64_t(n_x_slots) * ma_prep.x_slot_s;
+                    Pipeline prep_pipe = use_w8a8 ? c->moePrepSortedI8Norot : c->moePrepSortedF16Norot;
+                    [e setComputePipelineState:prep_pipe];
+                    [e setBuffer:work offset:bind_off_sorted atIndex:0];
+                    [e setBuffer:work offset:bind_off_totals atIndex:1];
+                    [e setBuffer:bids offset:off_ids atIndex:2];
+                    [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+                    [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
+                    [e setBuffer:tbl->blob_buf offset:0 atIndex:5];
+                    [e setBuffer:x_unique_rot offset:0 atIndex:6];
+                    [e setBuffer:x_sorted offset:0 atIndex:7];
+                    [e setBuffer:x_scales_buf offset:bind_off_xscales atIndex:8];
+                    [e setBytes:&ma_prep length:sizeof(ma_prep) atIndex:9];
+                    [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u)
+                      threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
                 } else {
-                    const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedF16Norot;
-                    prep_pipe = prep_norot ? c->moePrepSortedF16Norot : c->moePrepSortedF16;
+                    Pipeline prep_pipe = nil;
+                    if (use_w8a8) {
+                        const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedI8Norot;
+                        prep_pipe = prep_norot ? c->moePrepSortedI8Norot : c->moePrepSortedI8;
+                    } else {
+                        const bool prep_norot = !tbl->has_rot_in && tbl->pc_max <= 4096u && c->moePrepSortedF16Norot;
+                        prep_pipe = prep_norot ? c->moePrepSortedF16Norot : c->moePrepSortedF16;
+                    }
+                    [e setComputePipelineState:prep_pipe];
+                    [e setBuffer:work offset:bind_off_sorted atIndex:0];
+                    [e setBuffer:work offset:bind_off_totals atIndex:1];
+                    [e setBuffer:bids offset:off_ids atIndex:2];
+                    [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+                    [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
+                    [e setBuffer:tbl->blob_buf offset:0 atIndex:5];
+                    [e setBuffer:bx offset:off_x atIndex:6];
+                    [e setBuffer:x_sorted offset:0 atIndex:7];
+                    [e setBuffer:x_scales_buf offset:bind_off_xscales atIndex:8];
+                    [e setBytes:&ma length:sizeof(ma) atIndex:9];
+                    [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u)
+                      threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
                 }
-                [e setComputePipelineState:prep_pipe];
-                [e setBuffer:work offset:bind_off_sorted atIndex:0];
-                [e setBuffer:work offset:bind_off_totals atIndex:1];
-                [e setBuffer:bids offset:off_ids atIndex:2];
-                [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
-                [e setBuffer:tbl->slots_buf offset:0 atIndex:4];
-                [e setBuffer:tbl->blob_buf offset:0 atIndex:5];
-                [e setBuffer:bx offset:off_x atIndex:6];
-                [e setBuffer:x_sorted offset:0 atIndex:7];
-                [e setBuffer:x_scales_buf offset:bind_off_xscales atIndex:8];
-                [e setBytes:&ma length:sizeof(ma) atIndex:9];
-                [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u)
-                  threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
             }
             if (use_work_xscales) {
                 stage_barrier(e, enc_conc, work, x_sorted);
@@ -348,7 +400,8 @@ static ftq_status encode_moe_gemm_f32_impl(
 
             if (need_y_buf) {
                 stage_barrier(e, enc_conc, y_rot, ((flags & FTQ_MOE_SKIP_MISSING) == 0u) ? by : nil);
-                const uint32_t post_blocks = tbl->has_rot_out ? (tbl->pr_max / 128u) : ((tbl->rows + 127u) / 128u);
+                const uint32_t post_blocks =
+                    (tbl->has_rot_out || keep_rot_out) ? (tbl->pr_max / 128u) : ((tbl->rows + 127u) / 128u);
                 [e setComputePipelineState:c->moeFwhtPostSortedF32];
                 [e setBuffer:work offset:bind_off_sorted atIndex:0];
                 [e setBuffer:work offset:bind_off_totals atIndex:1];
@@ -380,7 +433,14 @@ static ftq_status encode_moe_gemm_f32_impl(
         }
 
         Buffer x_rot = nil, y_rot = nil;
-        if (tbl->has_rot_in && !fuse_moe_rot_in) {
+        if (use_shared_rot_gemv) {
+            size_t xe = 0u, xb = 0u;
+            if (!ftq_internal::safe_mul_size(n_unique_x, size_t(tbl->pc_max), &xe) ||
+                !ftq_internal::safe_mul_size(xe, sizeof(float), &xb))
+                return FTQ_ERROR_BAD_SHAPE;
+            x_rot = checkout_scratch(c, cmd, xb);
+            if (!x_rot) return FTQ_ERROR_OUT_OF_MEMORY;
+        } else if (pre_rot_pairs_gemv) {
             size_t xe = 0u, xb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pc_max), &xe) ||
                 !ftq_internal::safe_mul_size(xe, sizeof(float), &xb))
@@ -401,7 +461,18 @@ static ftq_status encode_moe_gemm_f32_impl(
         Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
         if (!e) return FTQ_ERROR_BACKEND;
 
-        if (tbl->has_rot_in && !fuse_moe_rot_in) {
+        if (use_shared_rot_gemv) {
+            const uint32_t nt_u32 = n_tokens;
+            [e setComputePipelineState:c->moeFwhtPreUniqueF32];
+            [e setBuffer:tbl->blob_buf offset:size_t(tbl->shared_signs_in_off) atIndex:0];
+            [e setBuffer:bx offset:off_x atIndex:1];
+            [e setBuffer:x_rot offset:0 atIndex:2];
+            [e setBytes:&ma length:sizeof(ma) atIndex:3];
+            [e setBytes:&nt_u32 length:sizeof(nt_u32) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(tbl->pc_max / 128u, uint32_t((n_unique_x + 7u) / 8u), 1u)
+              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            stage_barrier(e, enc_conc, x_rot);
+        } else if (pre_rot_pairs_gemv) {
             [e setComputePipelineState:c->moeFwhtPrePairsF32];
             [e setBuffer:bids offset:off_ids atIndex:0];
             [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
@@ -416,6 +487,13 @@ static ftq_status encode_moe_gemm_f32_impl(
         }
 
         {
+            MetalMoeArgs ma_gemv = ma;
+            if (use_shared_rot_gemv) {
+                ma_gemv.valid_cols = tbl->pc_max;
+                ma_gemv.x_slot_s = uint64_t(tbl->pc_max) * sizeof(float);
+                ma_gemv.x_tok_s = uint64_t(n_x_slots) * ma_gemv.x_slot_s;
+                ma_gemv.x_is_rot_buf = 0u;
+            }
             const uint32_t gemv_x = (tbl->pr_max + 15u) / 16u;
             Pipeline gemv_pipe = fuse_moe_rot_in
                                      ? (tbl->uniform_rate ? tbl->moe_gemv_uniform : c->moeGemmF32Pairs)
@@ -431,7 +509,7 @@ static ftq_status encode_moe_gemm_f32_impl(
             [e setBuffer:e2s_bind offset:e2s_off atIndex:6];
             [e setBuffer:(x_rot ? x_rot : bx) offset:(x_rot ? 0u : off_x) atIndex:7];
             [e setBuffer:(y_rot ? y_rot : by) offset:(y_rot ? 0u : off_y) atIndex:8];
-            [e setBytes:&ma length:sizeof(ma) atIndex:9];
+            [e setBytes:&ma_gemv length:sizeof(ma_gemv) atIndex:9];
             [e setBuffer:tbl->blob_buf offset:0 atIndex:10];
             if (fuse_moe_rot_in) [e setThreadgroupMemoryLength:(gemv_threads / 32u) * 128u * sizeof(float) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(gemv_x, n_pairs, 1u)
@@ -440,7 +518,8 @@ static ftq_status encode_moe_gemm_f32_impl(
 
         if (need_y_buf) {
             stage_barrier(e, enc_conc, y_rot);
-            const uint32_t post_blocks = tbl->has_rot_out ? (tbl->pr_max / 128u) : ((tbl->rows + 127u) / 128u);
+            const uint32_t post_blocks =
+                (tbl->has_rot_out || keep_rot_out) ? (tbl->pr_max / 128u) : ((tbl->rows + 127u) / 128u);
             [e setComputePipelineState:c->moeFwhtPostPairsF32];
             [e setBuffer:bids offset:off_ids atIndex:0];
             [e setBuffer:e2s_bind offset:e2s_off atIndex:1];

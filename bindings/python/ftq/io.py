@@ -29,6 +29,7 @@ from . import (
     FTQ_FLAG_CUSTOM_LUT,
     FTQ_FLAG_ROT_IN_128,
     FTQ_FLAG_ROT_OUT_128,
+    FTQ_FLAG_ROW_TILE,
     FTQ_FLAG_VAR_RATE,
     FTQ_FORMAT_VERSION,
     FTQ_LUT_FP16_512,
@@ -106,8 +107,9 @@ class SafetensorsWriter:
     """
 
     def __init__(self) -> None:
-        self._entries: Dict[str, Tuple[Tensor, Optional[dict]]] = {}
+        self._entries: Dict[str, Tuple[Tensor, Optional[dict], Optional[str], Optional[str], Optional[str]]] = {}
         self._raw_entries: Dict[str, Tuple[str, List[int], bytes]] = {}
+        self._shared_signs: Dict[str, Tuple[str, bytes]] = {}
         self._phys_keys: set[str] = set()
 
     def add_tensor(
@@ -116,20 +118,81 @@ class SafetensorsWriter:
         tensor: Tensor,
         *,
         shard: Optional[dict] = None,
+        shared_signs_in: Optional[str] = None,
+        shared_signs_out: Optional[str] = None,
+        rotation_group: Optional[str] = None,
     ) -> None:
         if not name or not isinstance(name, str):
             raise ValueError("tensor name must be a non-empty string")
         if name in self._entries:
             raise ValueError(f"duplicate tensor name: {name!r}")
         # Validate via C before accepting
-        tensor._snapshot_and_validate()
-        for suffix in ("payload", "scales", "lut", "signs_in", "signs_out", "row_meta"):
+        tv, _ = tensor._snapshot_and_validate()
+        fmt = tv.fmt
+        flags = int(fmt.flags)
+
+        def _exact_sign_bytes(arr: Optional[np.ndarray], count: int) -> bytes:
+            raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+            need = count // 8
+            if raw.nbytes < need:
+                raise ValueError(f"signs buffer too small: have {raw.nbytes} B, need {need} B")
+            return raw[:need].tobytes()
+
+        if shared_signs_in is not None:
+            if not isinstance(shared_signs_in, str) or not shared_signs_in or shared_signs_in == "__metadata__":
+                raise ValueError(f"invalid shared_signs_in key: {shared_signs_in!r}")
+            if not (flags & FTQ_FLAG_ROT_IN_128) or tensor.signs_in is None:
+                raise ValueError(f"shared_signs_in requires FTQ_FLAG_ROT_IN_128 for {name!r}")
+            pc = ((int(fmt.cols) + 127) // 128) * 128
+            sin_bytes = _exact_sign_bytes(tensor.signs_in, pc)
+            if shared_signs_in in self._shared_signs:
+                kind, prev = self._shared_signs[shared_signs_in]
+                if kind != "in":
+                    raise ValueError(f"shared key {shared_signs_in!r} already used as signs_out")
+                if prev != sin_bytes:
+                    raise ValueError(f"shared_signs_in key {shared_signs_in!r} bytes differ from earlier tensor")
+            elif shared_signs_in in self._phys_keys:
+                raise ValueError(f"physical safetensors key collision: {shared_signs_in!r}")
+
+        if shared_signs_out is not None:
+            if not isinstance(shared_signs_out, str) or not shared_signs_out or shared_signs_out == "__metadata__":
+                raise ValueError(f"invalid shared_signs_out key: {shared_signs_out!r}")
+            if not (flags & FTQ_FLAG_ROT_OUT_128) or tensor.signs_out is None:
+                raise ValueError(f"shared_signs_out requires FTQ_FLAG_ROT_OUT_128 for {name!r}")
+            pr = ((int(fmt.rows) + 127) // 128) * 128
+            sout_bytes = _exact_sign_bytes(tensor.signs_out, pr)
+            if shared_signs_out == shared_signs_in:
+                raise ValueError(f"shared_signs_in and shared_signs_out cannot share key {shared_signs_in!r}")
+            if shared_signs_out in self._shared_signs:
+                kind, prev = self._shared_signs[shared_signs_out]
+                if kind != "out":
+                    raise ValueError(f"shared key {shared_signs_out!r} already used as signs_in")
+                if prev != sout_bytes:
+                    raise ValueError(f"shared_signs_out key {shared_signs_out!r} bytes differ from earlier tensor")
+            elif shared_signs_out in self._phys_keys:
+                raise ValueError(f"physical safetensors key collision: {shared_signs_out!r}")
+
+        local_suffixes = ["payload", "scales", "lut", "row_meta"]
+        if shared_signs_in is None:
+            local_suffixes.append("signs_in")
+        if shared_signs_out is None:
+            local_suffixes.append("signs_out")
+        for suffix in local_suffixes:
             k = f"{name}.ftq.{suffix}"
-            if k in self._phys_keys:
+            if k in self._phys_keys or k == shared_signs_in or k == shared_signs_out:
                 raise ValueError(f"physical safetensors key collision: {k!r}")
-        for suffix in ("payload", "scales", "lut", "signs_in", "signs_out", "row_meta"):
+
+        for suffix in local_suffixes:
             self._phys_keys.add(f"{name}.ftq.{suffix}")
-        self._entries[name] = (tensor, shard)
+        if shared_signs_in is not None and shared_signs_in not in self._shared_signs:
+            pc = ((int(fmt.cols) + 127) // 128) * 128
+            self._shared_signs[shared_signs_in] = ("in", _exact_sign_bytes(tensor.signs_in, pc))
+            self._phys_keys.add(shared_signs_in)
+        if shared_signs_out is not None and shared_signs_out not in self._shared_signs:
+            pr = ((int(fmt.rows) + 127) // 128) * 128
+            self._shared_signs[shared_signs_out] = ("out", _exact_sign_bytes(tensor.signs_out, pr))
+            self._phys_keys.add(shared_signs_out)
+        self._entries[name] = (tensor, shard, shared_signs_in, shared_signs_out, rotation_group)
 
     def add_raw_tensor(
         self,
@@ -188,19 +251,25 @@ class SafetensorsWriter:
                 raise ValueError(f"section buffer too small: have {raw.nbytes} B, need {nbytes} B")
             return raw[:nbytes].tobytes()
 
-        for name, (t, shard) in self._entries.items():
+        emitted_shared: set[str] = set()
+
+        for name, (t, shard, shared_sin, shared_sout, rot_group) in self._entries.items():
             # Re-validate live tensor right before serializing and compute exact C section byte lengths.
             tv, _ = t._snapshot_and_validate()
             fmt = tv.fmt
             flags = int(fmt.flags)
-            rmult = 128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16
-            cmult = 128 if (flags & FTQ_FLAG_ROT_IN_128) else 16
+            is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
+            rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
+            cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
             pr = ((int(fmt.rows) + rmult - 1) // rmult) * rmult
             pc = ((int(fmt.cols) + cmult - 1) // cmult) * cmult
-            nr = pr // 16
-            tpr = pc // 16
+            nr = pr if is_row_tile else (pr // 16)
+            tpr = pc // (128 if is_row_tile else 16)
 
-            if flags & FTQ_FLAG_VAR_RATE:
+            if is_row_tile:
+                rm_raw = None
+                exact_pl_bytes = nr * tpr * 2 * int(fmt.rate_q3)
+            elif flags & FTQ_FLAG_VAR_RATE:
                 rm_raw = raw_exact_bytes(t.row_meta, nr * ctypes.sizeof(FtqRowMeta))
                 rm_arr = (FtqRowMeta * nr).from_buffer_copy(rm_raw)
                 exact_pl_bytes = 0
@@ -239,15 +308,25 @@ class SafetensorsWriter:
                 comps["lut"] = k_lut
 
             if flags & FTQ_FLAG_ROT_IN_128:
-                k_sin = f"{name}.ftq.signs_in"
-                sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
-                emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                k_sin = shared_sin if shared_sin is not None else f"{name}.ftq.signs_in"
+                if shared_sin is None:
+                    sin_bytes = raw_exact_bytes(t.signs_in, pc // 8)
+                    emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                elif shared_sin not in emitted_shared:
+                    _, sin_bytes = self._shared_signs[shared_sin]
+                    emit_chunk(k_sin, "U8", [pc // 8], sin_bytes)
+                    emitted_shared.add(shared_sin)
                 comps["signs_in"] = k_sin
 
             if flags & FTQ_FLAG_ROT_OUT_128:
-                k_sout = f"{name}.ftq.signs_out"
-                sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
-                emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
+                k_sout = shared_sout if shared_sout is not None else f"{name}.ftq.signs_out"
+                if shared_sout is None:
+                    sout_bytes = raw_exact_bytes(t.signs_out, pr // 8)
+                    emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
+                elif shared_sout not in emitted_shared:
+                    _, sout_bytes = self._shared_signs[shared_sout]
+                    emit_chunk(k_sout, "U8", [pr // 8], sout_bytes)
+                    emitted_shared.add(shared_sout)
                 comps["signs_out"] = k_sout
 
             if flags & FTQ_FLAG_VAR_RATE:
@@ -268,6 +347,12 @@ class SafetensorsWriter:
                 "fine_delta_bits": _f32_to_u32_bits(fmt.fine_delta),
                 "components": comps,
             }
+            if shared_sin is not None:
+                entry_meta["signs_in_key"] = shared_sin
+            if shared_sout is not None:
+                entry_meta["signs_out_key"] = shared_sout
+            if rot_group is not None:
+                entry_meta["rotation_group"] = str(rot_group)
             if shard is not None:
                 entry_meta["shard"] = shard
             manifest[name] = entry_meta
@@ -439,10 +524,15 @@ class FtqReader:
         self._names = list(manifest.keys())
         ftq_phys_keys: set[str] = set()
         for ent in manifest.values():
-            if isinstance(ent, dict) and isinstance(ent.get("components"), dict):
-                for comp_key in ent["components"].values():
-                    if isinstance(comp_key, str):
-                        ftq_phys_keys.add(comp_key)
+            if isinstance(ent, dict):
+                if isinstance(ent.get("components"), dict):
+                    for comp_key in ent["components"].values():
+                        if isinstance(comp_key, str):
+                            ftq_phys_keys.add(comp_key)
+                for sk in ("signs_in_key", "signs_out_key"):
+                    v = ent.get(sk)
+                    if isinstance(v, str):
+                        ftq_phys_keys.add(v)
         self._raw_names = sorted(
             k for k in hdr.keys() if k != "__metadata__" and k not in ftq_phys_keys
         )
@@ -556,8 +646,9 @@ class FtqReader:
         fmt.lut_version = lut_version
         fmt.fine_delta = _u32_bits_to_f32(fine_delta_bits)
 
-        rmult = 128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16
-        cmult = 128 if (flags & FTQ_FLAG_ROT_IN_128) else 16
+        is_row_tile = bool(flags & FTQ_FLAG_ROW_TILE)
+        rmult = 1 if is_row_tile else (128 if (flags & FTQ_FLAG_ROT_OUT_128) else 16)
+        cmult = 128 if (is_row_tile or (flags & FTQ_FLAG_ROT_IN_128)) else 16
         pr = ((rows + rmult - 1) // rmult) * rmult
         pc = ((cols + cmult - 1) // cmult) * cmult
 
@@ -571,8 +662,20 @@ class FtqReader:
                 raise ValueError(f"missing or invalid component {field!r} for {name!r}")
             return key
 
+        def _req_sign_comp(field: str, meta_field: str) -> str:
+            key = comps.get(field)
+            if isinstance(key, str) and key:
+                return key
+            mkey = ent.get(meta_field)
+            if isinstance(mkey, str) and mkey:
+                return mkey
+            for cand in (f"{name}.ftq.{field}", f"{name}.{field}"):
+                if cand in self._st_header:
+                    return cand
+            raise ValueError(f"missing or invalid component {field!r} for {name!r}")
+
         pl_key = _req_comp("payload")
-        payload = self._slice_st(pl_key, "U8", 4)
+        payload = self._slice_st(pl_key, "U8", 2 if is_row_tile else 4)
         if len(self._st_header[pl_key]["shape"]) != 1:
             raise ValueError(f"component {pl_key!r} must be 1D U8")
         sc_dtype = "F32" if fmt.scale_kind == FTQ_SCALE_FP32 else "F16"
@@ -586,8 +689,8 @@ class FtqReader:
             M = 1024 if fmt.lut_kind in (FTQ_LUT_INT8_1024, FTQ_LUT_FP16_1024) else 512
             lut = self._slice_st(_req_comp("lut"), lut_dtype, lut_align, expect_shape=[M, 2])
 
-        signs_in = self._slice_st(_req_comp("signs_in"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_FLAG_ROT_IN_128) else None
-        signs_out = self._slice_st(_req_comp("signs_out"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else None
+        signs_in = self._slice_st(_req_sign_comp("signs_in", "signs_in_key"), "U8", 1, expect_shape=[pc // 8]) if (fmt.flags & FTQ_FLAG_ROT_IN_128) else None
+        signs_out = self._slice_st(_req_sign_comp("signs_out", "signs_out_key"), "U8", 1, expect_shape=[pr // 8]) if (fmt.flags & FTQ_FLAG_ROT_OUT_128) else None
         row_meta = (
             self._slice_st(_req_comp("row_meta"), "U8", 8, expect_shape=[pr // 16, ctypes.sizeof(FtqRowMeta)])
             if (fmt.flags & FTQ_FLAG_VAR_RATE)
@@ -627,6 +730,17 @@ class FtqReader:
         if self._kind != "safetensors":
             return None
         return self._manifest[name].get("shard")
+
+    def get_rotation_info(self, name: str) -> dict:
+        """Return optional shared-rotation metadata (`signs_in_key`, `signs_out_key`, `rotation_group`)."""
+        if self._kind != "safetensors":
+            return {}
+        ent = self._manifest[name]
+        out = {}
+        for k in ("signs_in_key", "signs_out_key", "rotation_group"):
+            if k in ent:
+                out[k] = ent[k]
+        return out
 
     def close(self) -> None:
         self._view = None

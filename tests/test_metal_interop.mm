@@ -4445,6 +4445,224 @@ int ftq_test_metal_interop(void) {
             ftq_metal_tensor_destroy(mt_edge);
         }
 
+        /* 17. MoE Shared Hidden-Side Rotation (shared_rot_in/out + FTQ_MOE_KEEP_ROT_OUT) */
+        {
+            const uint32_t E = 3u, Rm = 128u, Km = 128u;
+            const uint16_t q3m = 24u;
+            std::vector<ftq::OwnedTensor> shared_slots, unshared_slots;
+            ftq::ThreadPool pool(4);
+            for (uint32_t e = 0; e < E; ++e) {
+                std::vector<float> w((size_t)Rm * Km);
+                for (size_t i = 0; i < w.size(); ++i)
+                    w[i] = 0.25f * std::sin((float)(i * 11 + e * 37 + 1));
+                ftq_encode_opts eo{};
+                ftq_encode_opts_init(&eo);
+                eo.quality = FTQ_QUALITY_FAST;
+                eo.sign_seed = 0x123456789ABCDEF0ULL;
+                shared_slots.push_back(ftq::encode_f32(w.data(), Rm, Km, q3m, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo));
+                if (e == E - 1u) eo.sign_seed ^= 1u;
+                unshared_slots.push_back(ftq::encode_f32(w.data(), Rm, Km, q3m, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST, &pool, &eo));
+            }
+            std::vector<id<MTLBuffer>> keep_m;
+            ftq_metal_moe_table *tbl_sh = nullptr, *tbl_unsh = nullptr;
+            if (ep_make_moe_table(dev, ctx, shared_slots, 0u, keep_m, &tbl_sh) != 0) return 1;
+            if (ep_make_moe_table(dev, ctx, unshared_slots, 0u, keep_m, &tbl_unsh) != 0) return 1;
+
+            MCHECK(ftq_metal_moe_table_has_shared_rot_in(tbl_sh) == 1 && ftq_metal_moe_table_has_shared_rot_out(tbl_sh) == 1,
+                   "shared MoE table detects shared_rot_in/out");
+            MCHECK(ftq_metal_moe_table_has_shared_rot_in(tbl_unsh) == 0 && ftq_metal_moe_table_has_shared_rot_out(tbl_unsh) == 0,
+                   "unshared MoE table does not report shared_rot_in/out");
+            void *sin_buf = nullptr, *sout_buf = nullptr;
+            size_t sin_off = 0u, sout_off = 0u;
+            MCHECK(ftq_metal_moe_table_shared_signs_in(tbl_sh, &sin_buf, &sin_off) == FTQ_OK && sin_buf != nullptr,
+                   "shared_signs_in");
+            MCHECK(ftq_metal_moe_table_shared_signs_out(tbl_sh, &sout_buf, &sout_off) == FTQ_OK && sout_buf != nullptr,
+                   "shared_signs_out");
+
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            for (uint32_t T : {1u, 24u}) {
+                const uint32_t TOPK = 2u;
+                std::vector<int32_t> h_ids((size_t)T * TOPK);
+                for (uint32_t t = 0; t < T; ++t) {
+                    h_ids[(size_t)t * TOPK + 0u] = (int32_t)(t % E);
+                    h_ids[(size_t)t * TOPK + 1u] = (int32_t)((t + 1u) % E);
+                }
+                std::vector<float> h_x((size_t)T * Km);
+                for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.2f * std::cos((float)(i * 5 + 3));
+
+                id<MTLBuffer> bids = [dev newBufferWithLength:h_ids.size() * sizeof(int32_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bx = [dev newBufferWithLength:h_x.size() * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by_norm = [dev newBufferWithLength:(size_t)T * TOPK * Rm * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by_keep = [dev newBufferWithLength:(size_t)T * TOPK * Rm * sizeof(float) options:MTLResourceStorageModeShared];
+                std::memcpy(bids.contents, h_ids.data(), h_ids.size() * sizeof(int32_t));
+                std::memcpy(bx.contents, h_x.data(), h_x.size() * sizeof(float));
+
+                ftq_moe_gemm_desc d{};
+                d.struct_size = sizeof(d);
+                d.n_tokens = T;
+                d.top_k = TOPK;
+                d.n_x_slots = 1u;
+                d.ids_slot_stride_bytes = sizeof(int32_t);
+                d.ids_token_stride_bytes = TOPK * sizeof(int32_t);
+                d.x_slot_stride_bytes = 0u;
+                d.x_token_stride_bytes = Km * sizeof(float);
+                d.y_slot_stride_bytes = Rm * sizeof(float);
+                d.y_token_stride_bytes = TOPK * Rm * sizeof(float);
+
+                id<MTLCommandBuffer> cmd = [q commandBuffer];
+                MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
+                                                     (__bridge void *)bids, 0u, nullptr, 0u,
+                                                     (__bridge void *)bx, 0u, (__bridge void *)by_norm, 0u) == FTQ_OK,
+                       "shared rot MoE gemm");
+                d.flags = FTQ_MOE_KEEP_ROT_OUT;
+                MCHECK(ftq_metal_encode_moe_gemm_f32(ctx, tbl_sh, (__bridge void *)cmd, &d,
+                                                     (__bridge void *)bids, 0u, nullptr, 0u,
+                                                     (__bridge void *)bx, 0u, (__bridge void *)by_keep, 0u) == FTQ_OK,
+                       "shared rot MoE KEEP_ROT_OUT");
+                MCHECK(ftq_metal_encode_fwht128_batch_f32(ctx, (__bridge void *)cmd,
+                                                          (__bridge void *)by_keep, 0u, T * TOPK, Rm,
+                                                          sout_buf, sout_off, 0) == FTQ_OK,
+                       "single post-FWHT on KEEP_ROT_OUT");
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "shared rot MoE completed");
+
+                const float *yn = (const float *)by_norm.contents;
+                const float *yk = (const float *)by_keep.contents;
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t s = 0; s < TOPK; ++s) {
+                        uint32_t e = (uint32_t)h_ids[(size_t)t * TOPK + s];
+                        auto tv = shared_slots[e].view();
+                        std::vector<float> cpu_ref(Rm, 0.0f);
+                        MCHECK(ftq_gemv_f32(&tv, h_x.data() + (size_t)t * Km, cpu_ref.data(), nullptr) == FTQ_OK, "cpu ref");
+                        const float *gn = yn + ((size_t)t * TOPK + s) * Rm;
+                        const float *gk = yk + ((size_t)t * TOPK + s) * Rm;
+                        for (uint32_t r = 0; r < Rm; ++r) {
+                            MCHECK(std::fabs(gn[r] - cpu_ref[r]) <= 2e-3f * (1.0f + std::fabs(cpu_ref[r])),
+                                   "shared rot MoE matches CPU ref");
+                            MCHECK(std::fabs(gk[r] - gn[r]) <= 1e-4f * (1.0f + std::fabs(gn[r])),
+                                   "KEEP_ROT_OUT + single FWHT matches normal MoE");
+                        }
+                    }
+                }
+            }
+            ftq_metal_moe_table_destroy(tbl_sh);
+            ftq_metal_moe_table_destroy(tbl_unsh);
+            std::printf("[PASS] 17. Metal MoE shared hidden-side rotation & KEEP_ROT_OUT verified\n");
+        }
+
+        /* 18. Metal Row-Trellis (FTQ_FLAG_ROW_TILE) & ftq_metal_encode_get_rows_f32 */
+        {
+            id<MTLCommandQueue> q = [dev newCommandQueue];
+            ftq::ThreadPool pool(4);
+            const uint32_t Rr = 7u, Cr = 200u;
+            std::vector<float> W((size_t)Rr * Cr);
+            for (size_t i = 0; i < W.size(); ++i) W[i] = 0.35f * std::sin((float)(i * 17 + 5));
+
+            for (uint32_t fl : {FTQ_FLAG_ROW_TILE, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128}) {
+                for (uint16_t q3 : {(uint16_t)9u, (uint16_t)16u, (uint16_t)32u}) {
+                    auto enc = ftq::encode_f32(W.data(), Rr, Cr, q3, fl, FTQ_QUALITY_EXACT, &pool);
+                    auto tv = enc.view();
+                    std::vector<float> cpu_dec((size_t)Rr * Cr);
+                    MCHECK(ftq_decode_f32(&tv, 0, 0, cpu_dec.data(), (ptrdiff_t)(Cr * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                           "row_tile cpu decode");
+
+                    ftq_metal_tensor *mt = nullptr;
+                    MCHECK(ftq_metal_tensor_create(ctx, &tv, &mt) == FTQ_OK, "row_tile metal tensor create");
+                    std::vector<float> gpu_dec((size_t)Rr * Cr);
+                    MCHECK(ftq_metal_decode_f32(ctx, mt, gpu_dec.data(), FTQ_DECODE_DEFAULT) == FTQ_OK, "row_tile metal decode_f32");
+                    MCHECK(std::memcmp(cpu_dec.data(), gpu_dec.data(), cpu_dec.size() * sizeof(float)) == 0,
+                           "row_tile metal decode_f32 bit-exact with CPU");
+
+                    /* Async decode_f16 + get_rows_f32 (with duplicate/negative/OOB IDs + padded stride) */
+                    const int32_t rids[] = {5, 0, -1, 6, 7, 2};
+                    const uint32_t n_ids = 6u, dst_cols = Cr + 8u;
+                    id<MTLBuffer> bids = [dev newBufferWithLength:sizeof(rids) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> bdst = [dev newBufferWithLength:(size_t)n_ids * dst_cols * sizeof(float) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> bf16 = [dev newBufferWithLength:(size_t)Rr * Cr * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                    std::memcpy(bids.contents, rids, sizeof(rids));
+                    std::memset(bdst.contents, 0x55, bdst.length);
+
+                    id<MTLCommandBuffer> cmd = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_decode_f16(ctx, mt, (__bridge void *)cmd,
+                                                       (__bridge void *)bf16, 0u, (ptrdiff_t)(Cr * sizeof(uint16_t)), 0u) == FTQ_OK,
+                           "row_tile metal decode_f16");
+                    MCHECK(ftq_metal_encode_get_rows_f32(ctx, mt, (__bridge void *)cmd,
+                                                         (__bridge void *)bids, 0u, n_ids,
+                                                         (__bridge void *)bdst, 0u, (ptrdiff_t)(dst_cols * sizeof(float))) == FTQ_OK,
+                           "row_tile metal get_rows_f32");
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "row_tile metal cmd completed");
+
+                    std::vector<uint16_t> cpu_dec16((size_t)Rr * Cr);
+                    MCHECK(ftq_decode_f16(&tv, 0, 0, cpu_dec16.data(), (ptrdiff_t)(Cr * sizeof(uint16_t)), 0u, nullptr) == FTQ_OK,
+                           "row_tile cpu decode_f16");
+                    MCHECK(std::memcmp(cpu_dec16.data(), bf16.contents, cpu_dec16.size() * sizeof(uint16_t)) == 0,
+                           "row_tile metal decode_f16 matches CPU");
+
+                    const float *gr = (const float *)bdst.contents;
+                    for (uint32_t k = 0; k < n_ids; ++k) {
+                        const float *rowp = gr + (size_t)k * dst_cols;
+                        if (rids[k] < 0 || rids[k] >= (int32_t)Rr) {
+                            for (uint32_t c = 0; c < Cr; ++c) MCHECK(rowp[c] == 0.0f, "metal get_rows zeros OOB/negative id");
+                        } else {
+                            MCHECK(std::memcmp(rowp, &cpu_dec[(size_t)rids[k] * Cr], Cr * sizeof(float)) == 0,
+                                   "metal get_rows_f32 matches CPU decode");
+                        }
+                    }
+
+                    /* Unsupported ops reject ROW_TILE */
+                    id<MTLBuffer> bdum = [dev newBufferWithLength:4096u options:MTLResourceStorageModeShared];
+                    id<MTLCommandBuffer> cmd_bad = [q commandBuffer];
+                    MCHECK(ftq_metal_encode_dequant_i8(ctx, mt, (__bridge void *)cmd_bad, (__bridge void *)bdum, 0u, (ptrdiff_t)Cr,
+                                                       (__bridge void *)bdum, 0u, 0u) == FTQ_ERROR_UNSUPPORTED,
+                           "metal dequant_i8 rejects ROW_TILE");
+                    MCHECK(ftq_metal_encode_gemm_f32(ctx, mt, (__bridge void *)cmd_bad, 1u,
+                                                     (__bridge void *)bdum, 0u, (ptrdiff_t)(Cr * sizeof(float)),
+                                                     (__bridge void *)bdum, 0u, (ptrdiff_t)(Rr * sizeof(float)), 0u) == FTQ_ERROR_UNSUPPORTED,
+                           "metal gemm_f32 rejects ROW_TILE");
+                    std::vector<float> hx(Cr, 1.0f), hy(Rr, 0.0f);
+                    MCHECK(ftq_metal_gemv_f32(ctx, mt, hx.data(), hy.data()) == FTQ_ERROR_UNSUPPORTED,
+                           "metal gemv_f32 rejects ROW_TILE");
+                    ftq_metal_tensor_destroy(mt);
+                }
+            }
+
+            /* 16x16 non-ROT_OUT_128 also works via ftq_metal_encode_get_rows_f32 */
+            std::vector<float> W16(19u * 135u);
+            for (size_t i = 0; i < W16.size(); ++i) W16[i] = 0.25f * std::cos((float)(i * 7 + 1));
+            auto enc16 = ftq::encode_f32(W16.data(), 19u, 135u, 24u, FTQ_FLAG_ROT_IN_128, FTQ_QUALITY_FAST, &pool);
+            auto tv16 = enc16.view();
+            ftq_metal_tensor *mt16 = nullptr;
+            MCHECK(ftq_metal_tensor_create(ctx, &tv16, &mt16) == FTQ_OK, "16x16 get_rows create");
+            const int32_t ids16[] = {18, 0, -1, 19, 4};
+            std::vector<float> cpu_dec16(19u * 135u);
+            MCHECK(ftq_decode_f32(&tv16, 0, 0, cpu_dec16.data(), (ptrdiff_t)(135u * sizeof(float)), 0u, nullptr) == FTQ_OK,
+                   "16x16 get_rows cpu ref");
+            id<MTLBuffer> bids16 = [dev newBufferWithLength:sizeof(ids16) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bdst16 = [dev newBufferWithLength:5u * 135u * sizeof(float) options:MTLResourceStorageModeShared];
+            std::memcpy(bids16.contents, ids16, sizeof(ids16));
+            id<MTLCommandBuffer> cmd16 = [q commandBuffer];
+            MCHECK(ftq_metal_encode_get_rows_f32(ctx, mt16, (__bridge void *)cmd16, (__bridge void *)bids16, 0u, 5u,
+                                                 (__bridge void *)bdst16, 0u, (ptrdiff_t)(135u * sizeof(float))) == FTQ_OK,
+                   "metal 16x16 get_rows_f32");
+            [cmd16 commit];
+            [cmd16 waitUntilCompleted];
+            MCHECK(cmd16.status == MTLCommandBufferStatusCompleted, "metal 16x16 get_rows completed");
+            const float *gr16 = (const float *)bdst16.contents;
+            for (uint32_t k = 0; k < 5u; ++k) {
+                if (ids16[k] < 0 || ids16[k] >= 19) {
+                    for (uint32_t c = 0; c < 135u; ++c) MCHECK(gr16[k * 135u + c] == 0.0f, "metal 16x16 get_rows OOB zero");
+                } else {
+                    MCHECK(std::memcmp(gr16 + (size_t)k * 135u, &cpu_dec16[(size_t)ids16[k] * 135u], 135u * sizeof(float)) == 0,
+                           "metal 16x16 get_rows matches CPU");
+                }
+            }
+            ftq_metal_tensor_destroy(mt16);
+            std::printf("[PASS] 18. Metal row-trellis (FTQ_FLAG_ROW_TILE) & ftq_metal_encode_get_rows_f32 verified\n");
+        }
+
         ftq_metal_destroy(ctx);
         std::printf("[PASS] 6b. Metal zero-copy interop & regression suite (frac nc36/40/44, all rot decode, ScratchPool/dequant concurrency, overflow) verified\n");
         return 0;

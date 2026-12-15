@@ -62,6 +62,22 @@ struct TileRowRate {
 };
 static_assert(sizeof(TileRowRate) == 16);
 
+struct RowTileCfg {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t pc;
+    uint32_t nc;
+    uint32_t fb;
+    uint32_t tile_bytes;
+    float    fine_delta;
+    uint32_t lut_shift;
+    uint32_t lut_mask;
+    uint32_t rot_in;
+    uint32_t dst_stride_elems;
+    uint32_t n_rows_gather;
+};
+static_assert(sizeof(RowTileCfg) == 48u);
+
 struct alignas(16) I8RowParam {
     float dst_scale;
     float rscale;
@@ -225,12 +241,13 @@ struct ftq_metal_ctx {
                                  f32Pad, f32PadFwht, fwht128F32Crop, f32StridedPadFwhtBatch, f32StridedPadFwhtScaleF16Batch,
                                  f32StridedPadFwhtScaleI8Batch, f32StridedPadScaleI8Batch,
                                  fwht128BatchF32CropStrided, f32Copy2d,
-                                 moeFwhtPrePairsF32, moeGemmF32Pairs, moeFwhtPostPairsF32,
+                                 moeFwhtPrePairsF32, moeFwhtPreUniqueF32, moeGemmF32Pairs, moeFwhtPostPairsF32,
                                  moeZeroU32, moeHistPairs, moeScanEmitTiles, moeScatterPairs,
                                  moePrepSortedF16, moePrepSortedI8, moePrepSortedI8Norot,
                                  moeZeroMissingF32, moeGroupedF16Mma, moeGroupedF16Tensor, moeGroupedW8A8Tensor,
                                  moeFwhtPostSortedF32,
-                                 f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles
+                                 f32StridedPadScaleF16Batch, moePrepSortedF16Norot, moeGemmF32PairsNorot, moeRouteMapTiles,
+                                 decodeRow128F32, decodeRow128F16, getRowsRow128F32, getRowsTile16F32
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
                                  , checkI8ActualOverflow
 #endif
@@ -245,6 +262,10 @@ struct ftq_metal_tensor {
     const ftq_metal_ctx *owner;
     ftq_format fmt;
     uint32_t pr, pc;
+    bool is_row_tile;
+    uint16_t row_tile_nc, row_tile_fb;
+    uint32_t row_tile_bytes;
+    float row_tile_delta;
     size_t packed_payload_bytes;
     size_t payload_offset_bytes, inSignsOffset, outSignsOffset;
     uint8_t i8_grid_mode; /* i8_grid_none_eligible / i8_grid_all_eligible / i8_grid_mixed */
@@ -267,7 +288,8 @@ struct ftq_metal_tensor {
 struct ftq_metal_moe_table {
     const ftq_metal_ctx *owner;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
-    bool has_rot_in, has_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
+    bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out, uniform_rate, all_fp16_mma_safe, all_w8a8_eligible;
+    size_t shared_signs_in_off, shared_signs_out_off;
     ftq_metal_internal::Buffer blob_buf, slots_buf, row_rates_pool, scales_pool, lut_pool, lut_half2_pool, lut_i8_pool;
     ftq_metal_internal::Pipeline moe_gemv_uniform, moe_gemv_uniform_norot, moe_grouped_mma_uniform,
                                  moe_grouped_tensor_uniform, moe_grouped_w8a8_tensor_uniform;
@@ -339,7 +361,8 @@ struct TensorView {
 struct MoeTableView {
     id<MTLBuffer> blob, slots, row_rates_pool, scales_pool, lut_half2_pool, lut_i8_pool;
     uint32_t max_slots, rows, cols, pr_max, pc_max;
-    bool has_rot_in, has_rot_out;
+    bool has_rot_in, has_rot_out, shared_rot_in, shared_rot_out;
+    size_t shared_signs_in_off, shared_signs_out_off;
     bool all_fp16_mma_safe, all_w8a8_eligible;
     bool uniform_rate;          /* all slots share (nc, fine_bits, LUT entries) and none is variable-rate */
     uint16_t u_nc, u_fine_bits; /* valid iff uniform_rate */
@@ -365,6 +388,7 @@ enum class CtxPipe : uint32_t {
     /* Single-TG fused zero + hist + scan_emit + scatter (same buffers/totals as the 4-kernel path). Valid when
      * n_slots <= 256; dispatch 1 TG of 256..1024 threads (multiple of 32, 1024 measured best). */
     moe_route_map_tiles,
+    moe_fwht_pre_unique_f32,
 };
 
 /* kShaderCore + kShaderGemmMoe form the main library source (contiguous, no separator). */

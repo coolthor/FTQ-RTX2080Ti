@@ -241,15 +241,45 @@ TileRowInfo get_tile_row_info(const ftq_tensor *t, uint32_t tr, uint32_t tiles_p
         ftq_rate_info(rm.rate_q3, &rs);
         info.byte_offset = rm.byte_offset;
         info.fine_delta  = (rm.fine_delta > 0.0f) ? rm.fine_delta : rs.default_delta;
+        info.tile_bytes  = rs.tile_bytes;
     } else {
         ftq_rate_info(t->fmt.rate_q3, &rs);
-        info.byte_offset = (uint64_t)tr * (uint64_t)tiles_per_row * rs.tile_bytes;
+        const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+        info.tile_bytes  = row_tile ? (2u * uint32_t(t->fmt.rate_q3)) : rs.tile_bytes;
+        info.byte_offset = (uint64_t)tr * (uint64_t)tiles_per_row * info.tile_bytes;
         info.fine_delta  = (t->fmt.fine_delta > 0.0f) ? t->fmt.fine_delta : rs.default_delta;
     }
     info.nc = rs.nc;
     info.fine_bits = rs.fine_bits;
-    info.tile_bytes = rs.tile_bytes;
     return info;
+}
+
+static inline void decode_row128_tile_f32(const uint8_t *tile_bytes, uint32_t nc, uint32_t fb, float fine_delta,
+                                          const ftq_internal::PairLutF32 &lut, float row_scale,
+                                          float *dst, uint32_t valid_cols) {
+    const float fcenter = fb ? (0.5f * (float)((1u << fb) - 1u)) : 0.0f;
+    const uint8_t *fine_base = tile_bytes + nc;
+    uint8_t urow[16];
+    for (uint32_t g = 0; g < 8u; g++) {
+        uint32_t c0 = g * 16u;
+        if (c0 >= valid_cols) break;
+        if (fb) ftq_internal::ftq_unpack_fine_group16<8u>(fine_base, g, fb, urow);
+        for (uint32_t i = 0; i < 8u; i++) {
+            uint32_t col = c0 + 2u * i;
+            if (col >= valid_cols) break;
+            uint32_t j = g * 8u + i;
+            uint32_t end_b = ftq_internal::ftq_pair_end_bit(j, nc);
+            uint16_t state = ftq_internal::ftq_extract_state_row128(tile_bytes, end_b, nc);
+            float w0, w1;
+            ftq_internal::ftq_emit_pair_f32(lut, state, w0, w1);
+            if (fb) {
+                w0 += fine_delta * ((float)urow[2u * i + 0u] - fcenter);
+                w1 += fine_delta * ((float)urow[2u * i + 1u] - fcenter);
+            }
+            dst[col] = w0 * row_scale;
+            if (col + 1u < valid_cols) dst[col + 1u] = w1 * row_scale;
+        }
+    }
 }
 
 struct DecodeCtx {
@@ -262,10 +292,34 @@ struct DecodeCtx {
     ptrdiff_t dst_stride_floats;
     bool unrotate_in;
     bool decode_full_padded;
+    bool row_tile;
 };
 
 void decode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t /*worker*/) {
     auto *c = static_cast<DecodeCtx *>(vctx);
+    if (c->row_tile) {
+        const uint32_t decode_cols = c->decode_full_padded ? c->pc : c->t->fmt.cols;
+        for (uint32_t idx = begin; idx < end; idx++) {
+            uint32_t row = c->tr_begin + idx;
+            TileRowInfo ri = get_tile_row_info(c->t, row, c->tiles_per_row);
+            float scale = ftq_internal::load_row_scale(c->t, row);
+            const uint8_t *tr_ptr = c->t->payload + ri.byte_offset;
+            float *row_dst = c->dst + (ptrdiff_t)(row - c->tr_begin) * c->dst_stride_floats;
+            for (uint32_t tc = 0; tc < c->tiles_per_row; tc++) {
+                uint32_t col0 = tc * FTQ_ROW_TILE_COLS;
+                uint32_t vcols = (col0 < decode_cols)
+                    ? ((col0 + FTQ_ROW_TILE_COLS <= decode_cols) ? FTQ_ROW_TILE_COLS : (decode_cols - col0))
+                    : 0u;
+                if (vcols == 0u) continue;
+                decode_row128_tile_f32(tr_ptr + (size_t)tc * ri.tile_bytes, ri.nc, ri.fine_bits,
+                                       ri.fine_delta, c->lut, scale, row_dst + col0, vcols);
+            }
+            if (c->unrotate_in) {
+                c->kt->fwht128_f32(row_dst, c->pc / FTQ_FWHT_BLOCK, c->t->signs_in, 0);
+            }
+        }
+        return;
+    }
     for (uint32_t idx = begin; idx < end; idx++) {
         uint32_t tr = c->tr_begin + idx;
         uint32_t row0 = tr * FTQ_TILE_DIM;
@@ -473,6 +527,7 @@ struct DecodeF16DirectCtx {
     ptrdiff_t dst_stride_u16;
     bool unrotate_in;
     bool decode_full_cols;
+    bool row_tile;
     float *worker_scratch;
     uint32_t n_workers;
 };
@@ -480,9 +535,40 @@ struct DecodeF16DirectCtx {
 void decode_f16_direct_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint32_t worker_id) {
     auto *c = static_cast<DecodeF16DirectCtx *>(vctx);
     const uint32_t wid = (c->n_workers > 0u) ? (worker_id % c->n_workers) : 0u;
-    float *tr_buf = c->worker_scratch + (size_t)wid * FTQ_TILE_DIM * c->pc;
+    float *tr_buf = c->worker_scratch + (size_t)wid * (c->row_tile ? 1u : FTQ_TILE_DIM) * c->pc;
     const uint32_t total_out = c->out_rows;
-    const uint32_t row_origin = c->tr_begin * FTQ_TILE_DIM;
+    const uint32_t row_origin = c->tr_begin * (c->row_tile ? 1u : FTQ_TILE_DIM);
+
+    if (c->row_tile) {
+        const uint32_t decode_cols = c->decode_full_cols ? c->pc : c->out_cols;
+        for (uint32_t idx = begin; idx < end; idx++) {
+            uint32_t row = c->tr_begin + idx;
+            if (row >= row_origin + total_out) continue;
+            uint32_t out_r = row - row_origin;
+            TileRowInfo ri = get_tile_row_info(c->t, row, c->tiles_per_row);
+            float scale = ftq_internal::load_row_scale(c->t, row);
+            const uint8_t *tr_ptr = c->t->payload + ri.byte_offset;
+            for (uint32_t tc = 0; tc < c->tiles_per_row; tc++) {
+                uint32_t col0 = tc * FTQ_ROW_TILE_COLS;
+                uint32_t vcols = (col0 < decode_cols)
+                    ? ((col0 + FTQ_ROW_TILE_COLS <= decode_cols) ? FTQ_ROW_TILE_COLS : (decode_cols - col0))
+                    : 0u;
+                if (vcols == 0u) continue;
+                decode_row128_tile_f32(tr_ptr + (size_t)tc * ri.tile_bytes, ri.nc, ri.fine_bits,
+                                       ri.fine_delta, c->lut, scale, tr_buf + col0, vcols);
+            }
+            if (c->unrotate_in) {
+                c->kt->fwht128_f32(tr_buf, c->pc / FTQ_FWHT_BLOCK, c->t->signs_in, 0);
+            }
+            uint16_t *out_r_ptr = c->dst + (ptrdiff_t)out_r * c->dst_stride_u16;
+            if (c->kt->f32_to_f16_row) {
+                c->kt->f32_to_f16_row(tr_buf, out_r_ptr, c->out_cols);
+            } else {
+                for (uint32_t col = 0; col < c->out_cols; col++) out_r_ptr[col] = ftq_internal::fp32_to_fp16(tr_buf[col]);
+            }
+        }
+        return;
+    }
 
     for (uint32_t idx = begin; idx < end; idx++) {
         uint32_t tr = c->tr_begin + idx;
@@ -598,6 +684,7 @@ FTQ_API ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt,
         return FTQ_OK;
     }
     if (op == FTQ_OP_GEMV) {
+        if (fmt->flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
         size_t rc = 0, bytes = 0, need = 0;
         if (!ftq_internal::safe_add_size((size_t)pc, (size_t)pr, &rc) ||
             !ftq_internal::safe_mul_size(rc, sizeof(float), &bytes) ||
@@ -651,12 +738,14 @@ FTQ_API ftq_status ftq_decode_f32(const ftq_tensor *t, uint32_t tile_row_begin, 
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
-    uint32_t total_tr = pr / FTQ_TILE_DIM;
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    const uint32_t tr_step = row_tile ? 1u : FTQ_TILE_DIM;
+    uint32_t total_tr = pr / tr_step;
     if (tile_row_end == 0u) tile_row_end = total_tr;
     if (tile_row_begin >= tile_row_end || tile_row_end > total_tr) return FTQ_ERROR_INVALID_ARG;
 
-    uint32_t row0 = tile_row_begin * FTQ_TILE_DIM;
-    uint32_t row1 = tile_row_end * FTQ_TILE_DIM;
+    uint32_t row0 = tile_row_begin * tr_step;
+    uint32_t row1 = tile_row_end * tr_step;
     uint32_t out_rows = padded_out ? (row1 - row0)
                                    : ((row0 < t->fmt.rows) ? ((row1 < t->fmt.rows ? row1 : t->fmt.rows) - row0) : 0u);
     uint32_t out_cols = padded_out ? pc : t->fmt.cols;
@@ -681,7 +770,8 @@ FTQ_API ftq_status ftq_decode_f32(const ftq_tensor *t, uint32_t tile_row_begin, 
     ctx.tr_begin = tile_row_begin;
     ctx.pr = pr;
     ctx.pc = pc;
-    ctx.tiles_per_row = pc / FTQ_TILE_DIM;
+    ctx.tiles_per_row = pc / (row_tile ? FTQ_ROW_TILE_COLS : FTQ_TILE_DIM);
+    ctx.row_tile = row_tile;
 
     /* If padded_cols > cols (or padded_rows > rows) with input rotation, decode full tiles into temp buffer first */
     bool need_tmp = need_rot_in && (pc > t->fmt.cols || pr > t->fmt.rows);
@@ -689,7 +779,7 @@ FTQ_API ftq_status ftq_decode_f32(const ftq_tensor *t, uint32_t tile_row_begin, 
     bool own_tmp = false;
 
     if (need_tmp) {
-        uint32_t sub_rows = (tile_row_end - tile_row_begin) * FTQ_TILE_DIM;
+        uint32_t sub_rows = (tile_row_end - tile_row_begin) * tr_step;
         size_t sub_elems = 0, need_bytes = 0;
         if (!ftq_internal::safe_mul_size((size_t)sub_rows, (size_t)pc, &sub_elems) ||
             !ftq_internal::safe_mul_size(sub_elems, sizeof(float), &need_bytes))
@@ -744,12 +834,14 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *t, uint32_t tile_row_begin, 
 
     uint32_t pr = ftq_internal::padded_rows_for(t->fmt);
     uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
-    uint32_t total_tr = pr / FTQ_TILE_DIM;
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    const uint32_t tr_step = row_tile ? 1u : FTQ_TILE_DIM;
+    uint32_t total_tr = pr / tr_step;
     if (tile_row_end == 0u) tile_row_end = total_tr;
     if (tile_row_begin >= tile_row_end || tile_row_end > total_tr) return FTQ_ERROR_INVALID_ARG;
 
-    uint32_t row0 = tile_row_begin * FTQ_TILE_DIM;
-    uint32_t row1 = tile_row_end * FTQ_TILE_DIM;
+    uint32_t row0 = tile_row_begin * tr_step;
+    uint32_t row1 = tile_row_end * tr_step;
     uint32_t nrows = padded_out ? (row1 - row0)
                                 : ((row0 < t->fmt.rows) ? ((row1 < t->fmt.rows ? row1 : t->fmt.rows) - row0) : 0u);
     uint32_t ncols = padded_out ? pc : t->fmt.cols;
@@ -766,7 +858,7 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *t, uint32_t tile_row_begin, 
     if (!need_rot_out) {
         const uint32_t nw = (exec && exec->pfor && exec->n_workers > 1u) ? exec->n_workers : 1u;
         size_t per_worker_elems = 0, tot_elems = 0, need_bytes = 0;
-        if (!ftq_internal::safe_mul_size((size_t)FTQ_TILE_DIM, (size_t)pc, &per_worker_elems) ||
+        if (!ftq_internal::safe_mul_size((size_t)tr_step, (size_t)pc, &per_worker_elems) ||
             !ftq_internal::safe_mul_size((size_t)nw, per_worker_elems, &tot_elems) ||
             !ftq_internal::safe_mul_size(tot_elems, sizeof(float), &need_bytes)) {
             return FTQ_ERROR_BAD_SHAPE;
@@ -787,13 +879,14 @@ FTQ_API ftq_status ftq_decode_f16(const ftq_tensor *t, uint32_t tile_row_begin, 
         ftq_internal::resolve_lut_f32(t, ctx.lut);
         ctx.tr_begin = tile_row_begin;
         ctx.pc = pc;
-        ctx.tiles_per_row = pc / FTQ_TILE_DIM;
+        ctx.tiles_per_row = pc / (row_tile ? FTQ_ROW_TILE_COLS : FTQ_TILE_DIM);
         ctx.out_rows = nrows;
         ctx.out_cols = ncols;
         ctx.dst = dst;
         ctx.dst_stride_u16 = dstride_u16;
         ctx.unrotate_in = need_rot_in;
         ctx.decode_full_cols = need_rot_in || padded_out;
+        ctx.row_tile = row_tile;
         ctx.worker_scratch = scratch;
         ctx.n_workers = nw;
 
@@ -960,6 +1053,7 @@ FTQ_API ftq_status ftq_dequant_i8(const ftq_tensor *t, uint32_t tile_row_begin, 
                                   const ftq_exec *exec) {
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK) return st;
+    if (t->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (!dst_q8 || !dst_row_scales) return FTQ_ERROR_INVALID_ARG;
     if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
@@ -1130,6 +1224,7 @@ extern "C" {
 FTQ_API ftq_status ftq_gemv_f32(const ftq_tensor *t, const float *x, float *y, const ftq_exec *exec) {
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK) return st;
+    if (t->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
     ftq_internal::PairLutF32 lut{};
@@ -1143,6 +1238,7 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *t, uint32_t batch,
                                 const ftq_exec *exec) {
     ftq_status st = ftq_tensor_validate(t);
     if (st != FTQ_OK) return st;
+    if (t->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (batch == 0u) return FTQ_OK;
     if (!x || !y) return FTQ_ERROR_INVALID_ARG;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
@@ -1296,6 +1392,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
 
     ftq_status st = ftq_tensor_validate(w);
     if (st != FTQ_OK) return st;
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
 
     static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
@@ -1446,6 +1543,224 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     }
     std::free(tmp_wu);
     return st;
+}
+
+} // extern "C"
+
+namespace {
+struct GetRowsCtx {
+    const ftq_tensor *t;
+    const ftq_internal::KernelTable *kt;
+    ftq_internal::PairLutF32 lut;
+    const int32_t *row_ids;
+    float *dst_f32;
+    uint16_t *dst_u16;
+    ptrdiff_t dst_stride_elems;
+    uint32_t pc;
+    uint32_t tiles_per_row;
+    bool row_tile;
+    bool need_rot_in;
+    bool need_rot_out;
+    float *worker_scratch;
+    size_t per_worker_floats;
+    uint32_t n_workers;
+};
+
+static void get_rows_task(void *vctx, uint32_t begin, uint32_t end, uint32_t worker_id) {
+    auto *c = static_cast<GetRowsCtx *>(vctx);
+    const uint32_t wid = (c->n_workers > 0u) ? (worker_id % c->n_workers) : 0u;
+    float *wbuf = c->worker_scratch + (size_t)wid * c->per_worker_floats;
+    const uint32_t valid_cols = c->t->fmt.cols;
+    const uint32_t decode_cols = c->need_rot_in ? c->pc : valid_cols;
+
+    for (uint32_t idx = begin; idx < end; ++idx) {
+        const uint32_t row = (uint32_t)c->row_ids[idx];
+        const float *src_row = wbuf;
+        if (c->row_tile) {
+            TileRowInfo ri = get_tile_row_info(c->t, row, c->tiles_per_row);
+            float scale = ftq_internal::load_row_scale(c->t, row);
+            const uint8_t *tr_ptr = c->t->payload + ri.byte_offset;
+            for (uint32_t tc = 0; tc < c->tiles_per_row; ++tc) {
+                uint32_t col0 = tc * FTQ_ROW_TILE_COLS;
+                uint32_t vcols = (col0 < decode_cols)
+                    ? ((col0 + FTQ_ROW_TILE_COLS <= decode_cols) ? FTQ_ROW_TILE_COLS : (decode_cols - col0))
+                    : 0u;
+                if (vcols == 0u) continue;
+                decode_row128_tile_f32(tr_ptr + (size_t)tc * ri.tile_bytes, ri.nc, ri.fine_bits,
+                                       ri.fine_delta, c->lut, scale, wbuf + col0, vcols);
+            }
+            if (c->need_rot_in) {
+                c->kt->fwht128_f32(wbuf, c->pc / FTQ_FWHT_BLOCK, c->t->signs_in, 0);
+            }
+        } else if (!c->need_rot_out) {
+            const uint32_t tr = row / FTQ_TILE_DIM;
+            const uint32_t r_in_tile = row % FTQ_TILE_DIM;
+            const uint32_t row0 = tr * FTQ_TILE_DIM;
+            TileRowInfo ri = get_tile_row_info(c->t, tr, c->tiles_per_row);
+            float scales[16];
+            for (uint32_t r = 0; r <= r_in_tile; ++r) {
+                scales[r] = ftq_internal::load_row_scale(c->t, row0 + r);
+            }
+            const uint8_t *tr_ptr = c->t->payload + ri.byte_offset;
+            for (uint32_t tc = 0; tc < c->tiles_per_row; ++tc) {
+                uint32_t col0 = tc * FTQ_TILE_DIM;
+                uint32_t vcols = (col0 < decode_cols)
+                    ? ((col0 + FTQ_TILE_DIM <= decode_cols) ? FTQ_TILE_DIM : (decode_cols - col0))
+                    : 0u;
+                if (vcols == 0u) continue;
+                c->kt->decode_tile_f32(tr_ptr + (size_t)tc * ri.tile_bytes,
+                                       ri.nc, ri.fine_bits, ri.fine_delta, c->lut, scales,
+                                       wbuf + col0, (ptrdiff_t)c->pc, r_in_tile + 1u, vcols);
+            }
+            float *target_row = wbuf + (size_t)r_in_tile * c->pc;
+            if (c->need_rot_in) {
+                c->kt->fwht128_f32(target_row, c->pc / FTQ_FWHT_BLOCK, c->t->signs_in, 0);
+            }
+            src_row = target_row;
+        } else {
+            float *row_out = wbuf;
+            float *blk_buf = wbuf + c->pc;
+            const uint32_t rb = row / FTQ_FWHT_BLOCK;
+            const uint32_t r_in_blk = row % FTQ_FWHT_BLOCK;
+            const uint32_t tr_blk = rb * 8u;
+            const uint32_t n_cb = (c->tiles_per_row + 7u) / 8u;
+            float col_tmp[FTQ_FWHT_BLOCK];
+            for (uint32_t cb = 0; cb < n_cb; ++cb) {
+                const uint32_t tc_blk = cb * 8u;
+                const uint32_t n_tc = (c->tiles_per_row - tc_blk < 8u) ? (c->tiles_per_row - tc_blk) : 8u;
+                const uint32_t blk_cols = n_tc * FTQ_TILE_DIM;
+                for (uint32_t lt = 0; lt < 8u; ++lt) {
+                    const uint32_t tr = tr_blk + lt;
+                    const uint32_t row0 = tr * FTQ_TILE_DIM;
+                    const TileRowInfo ri = get_tile_row_info(c->t, tr, c->tiles_per_row);
+                    float scales[16];
+                    for (uint32_t r = 0; r < 16u; ++r) {
+                        scales[r] = ftq_internal::load_row_scale(c->t, row0 + r);
+                    }
+                    const uint8_t *tr_ptr = c->t->payload + ri.byte_offset;
+                    float *dst_tr = blk_buf + (size_t)lt * FTQ_TILE_DIM * blk_cols;
+                    for (uint32_t tc = 0; tc < n_tc; ++tc) {
+                        c->kt->decode_tile_f32(tr_ptr + (size_t)(tc_blk + tc) * ri.tile_bytes,
+                                               ri.nc, ri.fine_bits, ri.fine_delta, c->lut, scales,
+                                               dst_tr + (size_t)tc * FTQ_TILE_DIM, (ptrdiff_t)blk_cols, 16u, 16u);
+                    }
+                }
+                const uint8_t *s_out = c->t->signs_out ? (c->t->signs_out + rb * 16u) : nullptr;
+                for (uint32_t col = 0; col < blk_cols; ++col) {
+                    for (uint32_t r = 0; r < FTQ_FWHT_BLOCK; ++r) {
+                        col_tmp[r] = blk_buf[(size_t)r * blk_cols + col];
+                    }
+                    c->kt->fwht128_f32(col_tmp, 1u, s_out, 0);
+                    row_out[tc_blk * FTQ_TILE_DIM + col] = col_tmp[r_in_blk];
+                }
+            }
+            if (c->need_rot_in) {
+                c->kt->fwht128_f32(row_out, c->pc / FTQ_FWHT_BLOCK, c->t->signs_in, 0);
+            }
+            src_row = row_out;
+        }
+
+        if (c->dst_f32) {
+            float *out_row = c->dst_f32 + (ptrdiff_t)idx * c->dst_stride_elems;
+            std::memcpy(out_row, src_row, (size_t)valid_cols * sizeof(float));
+        } else {
+            uint16_t *out_row = c->dst_u16 + (ptrdiff_t)idx * c->dst_stride_elems;
+            if (c->kt->f32_to_f16_row) {
+                c->kt->f32_to_f16_row(src_row, out_row, valid_cols);
+            } else {
+                for (uint32_t col = 0; col < valid_cols; ++col) {
+                    out_row[col] = ftq_internal::fp32_to_fp16(src_row[col]);
+                }
+            }
+        }
+    }
+}
+
+static ftq_status get_rows_impl(const ftq_tensor *t, const int32_t *row_ids, uint32_t n_rows,
+                                float *dst_f32, uint16_t *dst_u16, ptrdiff_t dst_row_stride_bytes,
+                                const ftq_exec *exec) {
+    ftq_status st = ftq_tensor_validate(t);
+    if (st != FTQ_OK) return st;
+    if (exec && exec->pfor && exec->n_workers == 0u) return FTQ_ERROR_INVALID_ARG;
+    if (n_rows == 0u) return FTQ_OK;
+    if (!row_ids || (!dst_f32 && !dst_u16)) return FTQ_ERROR_INVALID_ARG;
+
+    const size_t elem_sz = dst_u16 ? sizeof(uint16_t) : sizeof(float);
+    const ptrdiff_t stride_b = (dst_row_stride_bytes == 0)
+        ? (ptrdiff_t)((size_t)t->fmt.cols * elem_sz)
+        : dst_row_stride_bytes;
+    st = ftq_internal::validate_row_stride_bytes(stride_b, elem_sz, t->fmt.cols, n_rows);
+    if (st != FTQ_OK) return st;
+
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        if (row_ids[i] < 0 || (uint32_t)row_ids[i] >= t->fmt.rows) return FTQ_ERROR_INVALID_ARG;
+    }
+
+    const uint32_t pc = ftq_internal::padded_cols_for(t->fmt);
+    const bool row_tile = (t->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u;
+    const bool need_rot_in = (t->fmt.flags & FTQ_FLAG_ROT_IN_128) != 0u;
+    const bool need_rot_out = !row_tile && ((t->fmt.flags & FTQ_FLAG_ROT_OUT_128) != 0u);
+    const uint32_t nw = (exec && exec->pfor && exec->n_workers > 1u) ? exec->n_workers : 1u;
+
+    size_t per_worker_floats = 0u;
+    if (row_tile) {
+        per_worker_floats = (size_t)pc;
+    } else if (!need_rot_out) {
+        if (!ftq_internal::safe_mul_size((size_t)FTQ_TILE_DIM, (size_t)pc, &per_worker_floats)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+    } else {
+        if (!ftq_internal::safe_add_size((size_t)pc, (size_t)FTQ_FWHT_BLOCK * FTQ_FWHT_BLOCK, &per_worker_floats)) {
+            return FTQ_ERROR_BAD_SHAPE;
+        }
+    }
+    size_t tot_floats = 0u, scratch_bytes = 0u;
+    if (!ftq_internal::safe_mul_size((size_t)nw, per_worker_floats, &tot_floats) ||
+        !ftq_internal::safe_mul_size(tot_floats, sizeof(float), &scratch_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+
+    float *scratch = static_cast<float *>(std::malloc(scratch_bytes));
+    if (!scratch) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    const auto &kt = ftq_internal::get_kernels();
+    GetRowsCtx ctx{};
+    ctx.t = t;
+    ctx.kt = &kt;
+    ftq_internal::resolve_lut_f32(t, ctx.lut);
+    ctx.row_ids = row_ids;
+    ctx.dst_f32 = dst_f32;
+    ctx.dst_u16 = dst_u16;
+    ctx.dst_stride_elems = stride_b / (ptrdiff_t)elem_sz;
+    ctx.pc = pc;
+    ctx.tiles_per_row = pc / (row_tile ? FTQ_ROW_TILE_COLS : FTQ_TILE_DIM);
+    ctx.row_tile = row_tile;
+    ctx.need_rot_in = need_rot_in;
+    ctx.need_rot_out = need_rot_out;
+    ctx.worker_scratch = scratch;
+    ctx.per_worker_floats = per_worker_floats;
+    ctx.n_workers = nw;
+
+    run_pfor(exec, get_rows_task, &ctx, n_rows);
+    std::free(scratch);
+    return FTQ_OK;
+}
+} // namespace
+
+extern "C" {
+
+FTQ_API ftq_status ftq_get_rows_f32(const ftq_tensor *tensor,
+                                    const int32_t *row_ids, uint32_t n_rows,
+                                    float *dst, ptrdiff_t dst_row_stride_bytes,
+                                    const ftq_exec *exec) {
+    return get_rows_impl(tensor, row_ids, n_rows, dst, nullptr, dst_row_stride_bytes, exec);
+}
+
+FTQ_API ftq_status ftq_get_rows_f16(const ftq_tensor *tensor,
+                                    const int32_t *row_ids, uint32_t n_rows,
+                                    uint16_t *dst, ptrdiff_t dst_row_stride_bytes,
+                                    const ftq_exec *exec) {
+    return get_rows_impl(tensor, row_ids, n_rows, nullptr, dst, dst_row_stride_bytes, exec);
 }
 
 } // extern "C"

@@ -591,14 +591,36 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     w->pr = ftq_internal::padded_rows_for(*fmt);
     w->pc = ftq_internal::padded_cols_for(*fmt);
     if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
-    unsigned nr = w->pr / 16;
+    const bool row_tile = (fmt->flags & FTQ_FLAG_ROW_TILE) != 0u;
+    unsigned nr = row_tile ? w->pr : (w->pr / 16u);
 
     const uint64_t need_scales = uint64_t(w->pr) * (fmt->scale_kind == FTQ_SCALE_FP32 ? 4u : 2u);
     if (sp->scales_bytes != need_scales) return FTQ_ERROR_CORRUPT;
 
     std::unique_ptr<TileRowRate[]> h_var_rows;
     w->may_have_i8_grid_overflow = false;
-    if (fmt->flags & FTQ_FLAG_VAR_RATE) {
+    if (row_tile) {
+        FTQ_RETURN_IF_ERROR(make_tile_row_rate(fmt->rate_q3, fmt->fine_delta, 0, w->fixed));
+        w->fixed.tile_bytes = 2u * uint32_t(fmt->rate_q3);
+        w->i8_grid_mode = i8_grid_none_eligible;
+        size_t row_w = 0, tight_bytes = 0, span_prev = 0, min_bytes = 0, stor_bytes = 0;
+        if (!ftq_internal::safe_mul_size(size_t(w->pc / FTQ_ROW_TILE_COLS), size_t(w->fixed.tile_bytes), &row_w) ||
+            !ftq_internal::safe_mul_size(size_t(nr), row_w, &tight_bytes))
+            return FTQ_ERROR_BAD_SHAPE;
+        if (sp->tile_row_pitch_bytes > SIZE_MAX) return FTQ_ERROR_BAD_SHAPE;
+        size_t pitch = sp->tile_row_pitch_bytes ? size_t(sp->tile_row_pitch_bytes) : row_w;
+        if (pitch < row_w || (pitch & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+        if (!ftq_internal::safe_mul_size(size_t(nr - 1), pitch, &span_prev) ||
+            !ftq_internal::safe_add_size(span_prev, row_w, &min_bytes) ||
+            !ftq_internal::safe_mul_size(size_t(nr), pitch, &stor_bytes))
+            return FTQ_ERROR_BAD_SHAPE;
+        if (sp->payload_bytes < min_bytes) return FTQ_ERROR_CORRUPT;
+        w->tile_row_width_bytes = row_w;
+        w->tile_row_pitch_bytes = pitch;
+        w->packed_payload_bytes = tight_bytes;
+        w->readable_payload_bytes = min_bytes;
+        w->payload_storage_bytes = stor_bytes;
+    } else if (fmt->flags & FTQ_FLAG_VAR_RATE) {
         if (sp->tile_row_pitch_bytes != 0u) return FTQ_ERROR_INVALID_ARG;
         uint64_t need_rm = uint64_t(nr) * sizeof(ftq_row_meta);
         if (!sp->d_row_meta || sp->row_meta_bytes != need_rm) return FTQ_ERROR_CORRUPT;
@@ -700,7 +722,7 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
     }
     ftq_internal::PairLutF32 precise;
     ftq_internal::resolve_lut_f32_from_raw(fmt->lut_kind, h_lut_ptr, precise);
-    w->fp16_mma_safe = check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
+    w->fp16_mma_safe = row_tile ? false : check_fp16_mma_safe(precise, h_var_rows.get(), nr, w->fixed, &w->max_abs_w);
     float2 pairs[FTQ_LUT_MAX_ENTRIES];
     for (unsigned i = 0; i < precise.entries; ++i) pairs[i] = {precise.a[i], precise.b[i]};
     FTQ_RETURN_IF_ERROR(w->precise.upload(pairs, precise.entries));
@@ -746,7 +768,9 @@ ftq_status ftq_cuda_tensor_from_device_ptrs(ftq_cuda_ctx *ctx, const ftq_format 
         w->signs_out_ptr = sp->d_signs_out;
     }
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
-    FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
+    if (!row_tile) {
+        FTQ_RETURN_IF_ERROR(probe_actual_i8_overflow(*w, &w->has_actual_i8_overflow));
+    }
 #endif
     FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
     *out = w.release();

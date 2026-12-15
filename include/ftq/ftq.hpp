@@ -109,6 +109,18 @@ struct OwnedTensor {
         t.row_meta = row_meta.empty() ? nullptr : row_meta.data();
         return t;
     }
+
+    std::vector<float> get_rows_f32(const int32_t *row_ids, uint32_t n_rows, ThreadPool *pool = nullptr) const {
+        std::vector<float> out(static_cast<size_t>(n_rows) * static_cast<size_t>(fmt.cols));
+        ftq_exec ex{};
+        ex.pfor = pool ? ftq_pool_parallel_for : nullptr;
+        ex.pfor_ctx = pool ? pool->raw() : nullptr;
+        ex.n_workers = pool ? pool->threads() : 1u;
+        ftq_tensor tv = view();
+        check(ftq_get_rows_f32(&tv, row_ids, n_rows, out.empty() ? nullptr : out.data(),
+                               static_cast<ptrdiff_t>(fmt.cols) * static_cast<ptrdiff_t>(sizeof(float)), &ex));
+        return out;
+    }
 };
 
 inline OwnedTensor encode_f32(

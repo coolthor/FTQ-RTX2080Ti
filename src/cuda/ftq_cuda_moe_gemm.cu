@@ -1074,16 +1074,17 @@ void launch_moe_grouped_f16_m(
     const ftq_cuda_moe_table *tbl, dim3 g_tiles,
     const MoeTileDesc *d_tiles, const uint32_t *d_bucket_begin, const uint32_t *d_bucket_count,
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
-    const uint16_t *d_x16, unsigned x16_stride, const float *d_f16_sc,
-    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream) {
+    const uint16_t *d_x16, unsigned x16_stride, unsigned eff_cols, const float *d_f16_sc,
+    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned eff_rows, cudaStream_t stream) {
     auto launch = [&](auto rate) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
         moe_grouped_f16_mma_kernel<NC, FB, M_TILE><<<g_tiles, gemv_threads, 0, stream>>>(
             tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p,
             d_tiles, d_bucket_begin, d_bucket_count, d_pair_ids, top_k, n_x_slots, x_is_sorted, tbl->all_f16_acc_safe,
-            d_x16, x16_stride, tbl->cols, d_f16_sc,
-            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows);
+            d_x16, x16_stride, eff_cols, d_f16_sc,
+            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows);
     };
     if (!tbl->uniform_fixed) {
         launch(RateTag<0, -1>{});
@@ -1097,16 +1098,17 @@ void launch_moe_grouped_f16(
     const ftq_cuda_moe_table *tbl, uint32_t mma_tile_m, dim3 g_tiles,
     const MoeTileDesc *d_tiles, const uint32_t *d_bucket_begin, const uint32_t *d_bucket_count,
     const uint32_t *d_pair_ids, uint32_t top_k, uint32_t n_x_slots, bool x_is_sorted,
-    const uint16_t *d_x16, unsigned x16_stride, const float *d_f16_sc,
-    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, cudaStream_t stream) {
+    const uint16_t *d_x16, unsigned x16_stride, unsigned eff_cols, const float *d_f16_sc,
+    float *d_y_rot, float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned eff_rows, cudaStream_t stream) {
     if (mma_tile_m <= 32u) {
         launch_moe_grouped_f16_m<32>(tbl, g_tiles, d_tiles, d_bucket_begin, d_bucket_count, d_pair_ids,
-                                     top_k, n_x_slots, x_is_sorted, d_x16, x16_stride, d_f16_sc,
-                                     d_y_rot, d_y, y_slot_stride, y_token_stride, stream);
+                                     top_k, n_x_slots, x_is_sorted, d_x16, x16_stride, eff_cols, d_f16_sc,
+                                     d_y_rot, d_y, y_slot_stride, y_token_stride, eff_rows, stream);
     } else {
         launch_moe_grouped_f16_m<64>(tbl, g_tiles, d_tiles, d_bucket_begin, d_bucket_count, d_pair_ids,
-                                     top_k, n_x_slots, x_is_sorted, d_x16, x16_stride, d_f16_sc,
-                                     d_y_rot, d_y, y_slot_stride, y_token_stride, stream);
+                                     top_k, n_x_slots, x_is_sorted, d_x16, x16_stride, eff_cols, d_f16_sc,
+                                     d_y_rot, d_y, y_slot_stride, y_token_stride, eff_rows, stream);
     }
 }
 
@@ -1229,7 +1231,8 @@ __global__ void moe_fwht_post_sorted_f32_kernel(
     const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     const uint8_t * const *d_signs_out,
     const float *d_y_rot, unsigned pr_max,
-    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride, unsigned rows) {
+    float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
+    unsigned rows, bool keep_rot_out) {
     uint32_t n_valid = *d_num_valid;
     size_t bpr = (size_t(pr_max) + 127u) / 128u;
     size_t total_blocks = size_t(n_valid) * bpr;
@@ -1240,7 +1243,7 @@ __global__ void moe_fwht_post_sorted_f32_kernel(
         size_t sb = b - size_t(pos) * bpr;
         size_t row_base = sb * 128u;
         uint32_t slot = d_pair_slots[pos];
-        const uint8_t *signs = d_signs_out[slot];
+        const uint8_t *signs = keep_rot_out ? nullptr : d_signs_out[slot];
         if (row_base >= rows && !signs) continue;
         uint32_t p = d_pair_ids[pos];
         float *y_slot = d_y + ptrdiff_t(p / top_k) * y_token_stride + ptrdiff_t(p % top_k) * y_slot_stride;
@@ -1286,7 +1289,7 @@ ftq_status run_moe_grouped_dispatch(
     ftq_cuda_ctx *ctx, const ftq_cuda_moe_table *tbl,
     uint32_t n_max_active, uint32_t max_tiles_bound, uint32_t mma_tile_m,
     uint32_t top_k, uint32_t n_x_slots,
-    uint32_t n_tokens, bool overlap,
+    uint32_t n_tokens, bool overlap, bool keep_rot_out, bool use_shared_rot_in,
     const float *d_x, ptrdiff_t x_slot_stride, ptrdiff_t x_token_stride,
     float *d_y, ptrdiff_t y_slot_stride, ptrdiff_t y_token_stride,
     bool want_w8a8, bool need_f16_mma, bool need_simt,
@@ -1305,10 +1308,18 @@ ftq_status run_moe_grouped_dispatch(
     float *d_f16_inv = f16_inv_aligned ? reinterpret_cast<float *>(work_cursor) : nullptr; work_cursor += f16_inv_aligned;
     float *d_y_rot = y_rot_aligned ? reinterpret_cast<float *>(work_cursor) : nullptr;
 
-    const bool write_rot_out = (tbl->has_rot_out || overlap);
-    const bool x_is_sorted = tbl->has_rot_in;
+    const bool write_rot_out = (tbl->has_rot_out && !keep_rot_out) || overlap;
+    const bool x_is_sorted = tbl->has_rot_in && !use_shared_rot_in;
+    const unsigned eff_cols = use_shared_rot_in ? tbl->pc_max : tbl->cols;
+    const unsigned eff_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
 
-    if (need_f16_mma && tbl->has_rot_in) {
+    if (use_shared_rot_in) {
+        launch_moe_fwht_pre_unique_f32(
+            tbl, n_tokens, n_x_slots, d_x, x_slot_stride, x_token_stride, d_x_rot_f32, stream);
+        FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+
+    if (need_f16_mma && x_is_sorted) {
         size_t n_x_rows = size_t(n_tokens) * size_t(n_x_slots);
         moe_compute_fp16_scales_kernel<<<grid(n_x_rows), gemv_threads, 0, stream>>>(
             d_bucket_count, n_tokens, n_x_slots, d_x, x_slot_stride, x_token_stride,
@@ -1316,7 +1327,7 @@ ftq_status run_moe_grouped_dispatch(
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
 
-    if (tbl->has_rot_in) {
+    if (x_is_sorted) {
         size_t total_blks = size_t(n_max_active) * size_t(tbl->pc_max / 128u);
         moe_prep_sorted_rot_in_kernel<<<grid((total_blks + 3u) / 4u), threads, 0, stream>>>(
             d_num_valid, d_bucket_count, d_slot_bucket, top_k, n_x_slots,
@@ -1332,16 +1343,20 @@ ftq_status run_moe_grouped_dispatch(
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
     } else {
+        const float *u_x = use_shared_rot_in ? d_x_rot_f32 : d_x;
+        const ptrdiff_t u_x_slot_s = use_shared_rot_in ? ptrdiff_t(tbl->pc_max) : x_slot_stride;
+        const ptrdiff_t u_x_tok_s = use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_token_stride;
         const uint64_t n_u64 = uint64_t(n_tokens) * uint64_t(n_x_slots);
         const unsigned u_blocks = unsigned(std::min<uint64_t>(n_u64, 262144ull));
         if (want_w8a8) {
             moe_prep_unique_i8_kernel<<<dim3(u_blocks), gemv_threads, 0, stream>>>(
-                d_bucket_count, n_tokens, n_x_slots, d_x, x_slot_stride, x_token_stride, tbl->cols, k_pad32, d_qx, d_xsc);
+                d_bucket_count, n_tokens, n_x_slots, u_x, u_x_slot_s, u_x_tok_s, eff_cols, k_pad32, d_qx, d_xsc);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
         if (need_f16_mma) {
             moe_prep_unique_f16_fused_kernel<<<dim3(u_blocks), gemv_threads, 0, stream>>>(
-                d_bucket_count, n_tokens, n_x_slots, d_x, x_slot_stride, x_token_stride, tbl->cols, 8.0f, d_f16_sc, d_x16);
+                d_bucket_count, n_tokens, n_x_slots, u_x, u_x_slot_s, u_x_tok_s, eff_cols,
+                use_shared_rot_in ? 5789.0f : 8.0f, d_f16_sc, d_x16);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
     }
@@ -1363,11 +1378,11 @@ ftq_status run_moe_grouped_dispatch(
         plan.want_w8a8 = want_w8a8;
         plan.need_f16_mma = need_f16_mma;
         plan.need_simt = need_simt;
-        const MoePrefillFastActs acts{d_qx, k_pad32, d_xsc, d_x16, x_is_sorted ? tbl->pc_max : tbl->cols, d_f16_sc};
+        const MoePrefillFastActs acts{d_qx, k_pad32, d_xsc, d_x16, tbl->has_rot_in ? tbl->pc_max : tbl->cols, d_f16_sc};
         return launch_moe_grouped_packed_glu_prefill(tbl, plan, acts, *glu, glu_handled, stream);
     }
 
-    const unsigned tr_out = (write_rot_out ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
+    const unsigned tr_out = ((write_rot_out || keep_rot_out) ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
     const unsigned gy_cap_simt = std::max<unsigned>(1u, uint32_t(ctx->sm_count) * 4u);
     const unsigned gy_tiles_simt = std::max(1u, std::min<unsigned>(max_tiles_bound, std::min<unsigned>(gy_cap_simt, 65535u)));
     const dim3 g_tiles_simt(tr_out, gy_tiles_simt);
@@ -1380,26 +1395,30 @@ ftq_status run_moe_grouped_dispatch(
         FTQ_RETURN_IF_ERROR(launch_moe_grouped_w8a8_fast(
             tbl, mma_tile_m, g_tiles_w8, d_tiles,
             d_bucket_begin, d_bucket_count, d_pair_ids, top_k, n_x_slots, x_is_sorted,
-            d_qx, k_pad32, d_xsc, d_y_rot, d_y, y_slot_stride, y_token_stride, stream));
+            d_qx, k_pad32, d_xsc, d_y_rot, d_y, y_slot_stride, y_token_stride, eff_rows, stream));
     }
     if (need_f16_mma) {
         launch_moe_grouped_f16(
             tbl, mma_tile_m, g_tiles_f16, d_tiles, d_bucket_begin, d_bucket_count,
             d_pair_ids, top_k, n_x_slots, x_is_sorted,
-            d_x16, x_is_sorted ? tbl->pc_max : tbl->cols, d_f16_sc,
-            d_y_rot, d_y, y_slot_stride, y_token_stride, stream);
+            d_x16, tbl->has_rot_in ? tbl->pc_max : tbl->cols, eff_cols, d_f16_sc,
+            d_y_rot, d_y, y_slot_stride, y_token_stride, eff_rows, stream);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
     if (need_simt) {
-        const float *simt_x = x_is_sorted ? d_x_rot_f32 : d_x;
-        ptrdiff_t simt_x_slot_s = x_is_sorted ? ptrdiff_t(tbl->pc_max) : x_slot_stride;
-        ptrdiff_t simt_x_tok_s = x_is_sorted ? ptrdiff_t(tbl->pc_max) : x_token_stride;
+        const float *simt_x = (x_is_sorted || use_shared_rot_in) ? d_x_rot_f32 : d_x;
+        ptrdiff_t simt_x_slot_s = x_is_sorted
+            ? ptrdiff_t(tbl->pc_max)
+            : (use_shared_rot_in ? ptrdiff_t(tbl->pc_max) : x_slot_stride);
+        ptrdiff_t simt_x_tok_s = x_is_sorted
+            ? ptrdiff_t(tbl->pc_max)
+            : (use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_token_stride);
         moe_grouped_simt_f32_kernel<<<g_tiles_simt, gemv_threads, 0, stream>>>(
             tbl->d_experts.p, tbl->d_expert_pr.p, tbl->d_signs_in.p,
             d_tiles, d_bucket_begin, d_bucket_count,
             d_pair_ids, top_k, n_x_slots, x_is_sorted,
-            simt_x, simt_x_slot_s, simt_x_tok_s, tbl->cols,
-            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows);
+            simt_x, simt_x_slot_s, simt_x_tok_s, eff_cols,
+            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
 
@@ -1408,7 +1427,7 @@ ftq_status run_moe_grouped_dispatch(
         moe_fwht_post_sorted_f32_kernel<<<grid((total_out_blks + 3u) / 4u), threads, 0, stream>>>(
             d_num_valid, top_k,
             d_pair_ids, d_pair_slots, tbl->d_signs_out.p,
-            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, tbl->rows);
+            d_y_rot, tbl->pr_max, d_y, y_slot_stride, y_token_stride, eff_rows, keep_rot_out);
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
     }
     return FTQ_OK;
@@ -1426,13 +1445,19 @@ ftq_status moe_grouped_prefill(
     const MoePrefillFastGlu *glu, bool *glu_handled, cudaStream_t stream) {
     *glu_handled = false;
     const uint32_t n_pairs = n_tokens * top_k;
+    const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
     const bool skip_missing = (flags & FTQ_MOE_SKIP_MISSING) != 0u;
+    const bool keep_rot_out = ((flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) && !glu;
+    const bool use_shared_rot_in = tbl->shared_rot_in && (size_t(n_pairs) > n_unique_x);
+    const bool need_sorted_rot_in = tbl->has_rot_in && !use_shared_rot_in;
+    const bool write_rot_out = (tbl->has_rot_out && !keep_rot_out) || overlap;
     /* Prefill Grouped Path (zero host sync): 3-tier W8A8 -> FP16 MMA -> F32 SIMT per slot */
     const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
     if (k_pad32 < tbl->pc_max) return FTQ_ERROR_BAD_SHAPE;
     const bool want_w8a8 = ((flags & FTQ_GEMM_ALLOW_W8A8) != 0u) && (tbl->sm_major >= 8) &&
                            (k_pad32 <= kMaxMoEW8A8KPad32) && tbl->any_w8a8_eligible && (n_pairs >= 16u);
-    const unsigned tr_out_check = tbl->has_rot_out ? tbl->pr_max : (tbl->rows / 16u * 16u + ((tbl->rows % 16u) != 0u ? 16u : 0u));
+    const unsigned tr_out_check =
+        (write_rot_out || keep_rot_out) ? tbl->pr_max : (tbl->rows / 16u * 16u + ((tbl->rows % 16u) != 0u ? 16u : 0u));
     const unsigned tr_out_divs = tr_out_check / 16u;
     const bool allow_f16_mma = ((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && (tbl->sm_major >= 8) &&
                                ((tr_out_divs / 8u + ((tr_out_divs % 8u) != 0u ? 1u : 0u)) <= 65535u) &&
@@ -1453,7 +1478,7 @@ ftq_status moe_grouped_prefill(
         return FTQ_OK; /* *glu_handled stays false: the caller runs its unfused route */
     }
 
-    const bool need_pair_slots = tbl->has_rot_in || tbl->has_rot_out || overlap;
+    const bool need_pair_slots = need_sorted_rot_in || write_rot_out;
     size_t meta_aligned = 0u, slot_bucket_aligned = 0u, pids_aligned = 0u, pslots_aligned = 0u, tiles_aligned = 0u, lg_aux_aligned = 0u;
     size_t x_pre_aligned = 0u, qx_aligned = 0u, xsc_aligned = 0u, x16_aligned = 0u;
     size_t f16_sc_aligned = 0u, f16_inv_aligned = 0u, y_rot_aligned = 0u;
@@ -1467,9 +1492,9 @@ ftq_status moe_grouped_prefill(
     if (large_slots && !align256_size(size_t(tbl->max_slots) * 3u * sizeof(uint32_t), &lg_aux_aligned)) {
         return FTQ_ERROR_BAD_SHAPE;
     }
-    const size_t x_rows_cap = tbl->has_rot_in ? size_t(n_pairs) : (size_t(n_tokens) * size_t(n_x_slots));
+    const size_t x_rows_cap = need_sorted_rot_in ? size_t(n_pairs) : n_unique_x;
     const unsigned x16_stride = tbl->has_rot_in ? tbl->pc_max : tbl->cols;
-    if (tbl->has_rot_in && (want_w8a8 || need_simt)) {
+    if (use_shared_rot_in || (need_sorted_rot_in && (want_w8a8 || need_simt))) {
         size_t xb = 0u;
         if (!ftq_internal::safe_mul_size(x_rows_cap, size_t(tbl->pc_max) * sizeof(float), &xb) ||
             !align256_size(xb, &x_pre_aligned)) return FTQ_ERROR_BAD_SHAPE;
@@ -1482,14 +1507,13 @@ ftq_status moe_grouped_prefill(
     }
     if (need_f16_mma) {
         size_t x16e = 0u, f16_sc_b = 0u;
-        const size_t n_x_rows_u = size_t(n_tokens) * size_t(n_x_slots);
         if (!ftq_internal::safe_mul_size(x_rows_cap, size_t(x16_stride) * sizeof(uint16_t), &x16e) ||
             !align256_size(x16e, &x16_aligned) ||
-            !ftq_internal::safe_mul_size(n_x_rows_u, sizeof(float), &f16_sc_b) ||
+            !ftq_internal::safe_mul_size(n_unique_x, sizeof(float), &f16_sc_b) ||
             !align256_size(f16_sc_b, &f16_sc_aligned)) return FTQ_ERROR_BAD_SHAPE;
-        f16_inv_aligned = f16_sc_aligned;
+        if (need_sorted_rot_in) f16_inv_aligned = f16_sc_aligned;
     }
-    if (tbl->has_rot_out || overlap) {
+    if (write_rot_out) {
         size_t yrb = 0u;
         if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pr_max) * sizeof(float), &yrb) ||
             !align256_size(yrb, &y_rot_aligned)) return FTQ_ERROR_BAD_SHAPE;
@@ -1540,7 +1564,7 @@ ftq_status moe_grouped_prefill(
         FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
         FTQ_RETURN_IF_ERROR(run_moe_grouped_dispatch(
-            ctx, tbl, n_pairs, max_tiles, mma_tile_m, top_k, n_x_slots, n_tokens, overlap,
+            ctx, tbl, n_pairs, max_tiles, mma_tile_m, top_k, n_x_slots, n_tokens, overlap, keep_rot_out, use_shared_rot_in,
             d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s,
             want_w8a8, need_f16_mma, need_simt, d_tiles, d_bucket_begin, d_bucket_count,
             d_num_valid, d_slot_bucket, d_pair_ids, d_pair_slots,
@@ -1552,7 +1576,7 @@ ftq_status moe_grouped_prefill(
             moe_zero_skipped_f32_kernel<<<z_blocks, threads, 0, stream>>>(
                 d_num_valid, n_pairs, top_k, tbl->max_slots, n_logical_experts,
                 d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
-                d_y, y_slot_s, y_tok_s, tbl->rows);
+                d_y, y_slot_s, y_tok_s, keep_rot_out ? tbl->pr_max : tbl->rows);
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
         }
         return FTQ_OK;
@@ -1601,11 +1625,13 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16 | FTQ_MOE_KEEP_ROT_OUT)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
+    const bool keep_rot_out = (flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
+    if (keep_rot_out && !tbl->shared_rot_out) return FTQ_ERROR_UNSUPPORTED;
 
     if ((d_expert_to_slot != nullptr) != (desc->n_logical_experts != 0u)) return FTQ_ERROR_INVALID_ARG;
     if ((desc->ids_slot_stride_bytes % sizeof(int32_t)) != 0ull ||
@@ -1639,7 +1665,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
     const uint64_t x_tok_b = desc->x_token_stride_bytes ? desc->x_token_stride_bytes : x_tok_min_b;
     if (x_tok_b < x_tok_min_b) return FTQ_ERROR_INVALID_ARG;
 
-    const uint64_t y_slot_min_b = uint64_t(tbl->rows) * sizeof(float);
+    const uint64_t y_slot_min_b = uint64_t(keep_rot_out ? tbl->pr_max : tbl->rows) * sizeof(float);
     const uint64_t y_slot_b = desc->y_slot_stride_bytes ? desc->y_slot_stride_bytes : y_slot_min_b;
     if (y_slot_b < y_slot_min_b) return FTQ_ERROR_INVALID_ARG;
     if (uint64_t(top_k) > UINT64_MAX / y_slot_b) return FTQ_ERROR_BAD_SHAPE;
@@ -1694,14 +1720,20 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
 
     /* Fast Decode Path (n_tokens <= 4, n_pairs <= 64, non-overlapping): pure-F32 direct fused GEMV. */
     if (n_tokens <= 4u && n_pairs <= 64u && !overlap) {
+        const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
+        const bool use_shared_rot_in = tbl->shared_rot_in && (size_t(n_pairs) > n_unique_x);
+        const bool need_y_rot_dec = tbl->has_rot_out && !keep_rot_out;
+        const unsigned eff_rows = keep_rot_out ? tbl->pr_max : tbl->rows;
+        const unsigned eff_cols = use_shared_rot_in ? tbl->pc_max : tbl->cols;
         size_t x_rot_aligned = 0u, y_rot_aligned = 0u;
         if (tbl->has_rot_in) {
+            size_t x_rows = use_shared_rot_in ? n_unique_x : size_t(n_pairs);
             size_t xe = 0u, xb = 0u;
-            if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pc_max), &xe) ||
+            if (!ftq_internal::safe_mul_size(x_rows, size_t(tbl->pc_max), &xe) ||
                 !ftq_internal::safe_mul_size(xe, sizeof(float), &xb) ||
                 !align256_size(xb, &x_rot_aligned)) return FTQ_ERROR_BAD_SHAPE;
         }
-        if (tbl->has_rot_out) {
+        if (need_y_rot_dec) {
             size_t ye = 0u, yb = 0u;
             if (!ftq_internal::safe_mul_size(size_t(n_pairs), size_t(tbl->pr_max), &ye) ||
                 !ftq_internal::safe_mul_size(ye, sizeof(float), &yb) ||
@@ -1711,35 +1743,43 @@ ftq_status ftq_cuda_moe_gemm_f32_device(
         if (!ftq_internal::safe_add_size(x_rot_aligned, y_rot_aligned, &total_b)) return FTQ_ERROR_BAD_SHAPE;
         void *tmp_raw = nullptr;
         if (total_b > 0u) FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_b, stream));
-        float *d_x_rot = x_rot_aligned ? static_cast<float *>(tmp_raw) : nullptr;
+        float *d_x_buf = x_rot_aligned ? static_cast<float *>(tmp_raw) : nullptr;
         float *d_y_rot = y_rot_aligned ? reinterpret_cast<float *>(static_cast<uint8_t *>(tmp_raw) + x_rot_aligned) : nullptr;
 
         auto enqueue_dec = [&]() -> ftq_status {
-            if (tbl->has_rot_in) {
+            if (use_shared_rot_in) {
+                launch_moe_fwht_pre_unique_f32(
+                    tbl, n_tokens, n_x_slots, d_x, x_slot_s, x_tok_s, d_x_buf, stream);
+                FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+            } else if (tbl->has_rot_in) {
                 launch_moe_fwht_pre_pairs_f32(
                     tbl, n_pairs, top_k, n_x_slots, n_logical_experts,
                     d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                    d_x, x_slot_s, x_tok_s, d_x_rot, stream);
+                    d_x, x_slot_s, x_tok_s, d_x_buf, stream);
                 FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
             }
-            unsigned tr_dec = (tbl->has_rot_out ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
+            const float *gemv_x = use_shared_rot_in ? d_x_buf : d_x;
+            const ptrdiff_t gemv_x_slot_s = use_shared_rot_in ? ptrdiff_t(tbl->pc_max) : x_slot_s;
+            const ptrdiff_t gemv_x_tok_s = use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_tok_s;
+            const float *gemv_x_rot = (tbl->has_rot_in && !use_shared_rot_in) ? d_x_buf : nullptr;
+            unsigned tr_dec = ((need_y_rot_dec || keep_rot_out) ? tbl->pr_max : ((tbl->rows + 15u) & ~15u)) / 16u;
             if (((flags & FTQ_GEMM_ALLOW_FP16) != 0u) && tbl->all_fp16_mma_safe) {
                 launch_moe_gemv_h2(
                     tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
                     d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                    d_x, x_slot_s, x_tok_s, d_x_rot,
+                    gemv_x, gemv_x_slot_s, gemv_x_tok_s, gemv_x_rot,
                     d_y, y_slot_s, y_tok_s, d_y_rot,
-                    skip_missing, uint32_t(ctx->sm_count), stream);
+                    eff_rows, eff_cols, skip_missing, uint32_t(ctx->sm_count), stream);
             } else {
                 launch_moe_gemv_f32(
                     tbl, tr_dec, n_pairs, top_k, n_x_slots, n_logical_experts,
                     d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,
-                    d_x, x_slot_s, x_tok_s, d_x_rot,
+                    gemv_x, gemv_x_slot_s, gemv_x_tok_s, gemv_x_rot,
                     d_y, y_slot_s, y_tok_s, d_y_rot,
-                    skip_missing, stream);
+                    eff_rows, eff_cols, skip_missing, stream);
             }
             FTQ_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-            if (tbl->has_rot_out) {
+            if (need_y_rot_dec) {
                 launch_moe_fwht_post_pairs_f32(
                     tbl, n_pairs, top_k, n_logical_experts,
                     d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot,

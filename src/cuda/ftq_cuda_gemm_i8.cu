@@ -845,6 +845,7 @@ ftq_status ftq_cuda_gemm_i8_device(
     float *d_y, ptrdiff_t y_row_stride_bytes, uint32_t gemm_flags, void *cuda_stream) {
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind(ctx, w, guard));
+    if (w->fmt.flags & FTQ_FLAG_ROW_TILE) return FTQ_ERROR_UNSUPPORTED;
     if (!act) return FTQ_ERROR_INVALID_ARG;
     if (act->struct_size < uint32_t(sizeof(ftq_act_i8_desc)) || act->struct_size > 4096u) {
         return FTQ_ERROR_ABI_MISMATCH;

@@ -2618,6 +2618,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
     }
     br::TensorView wa{}, wg{};
     if (!ctx || !mtl_cmd_buf || !br::tensor_view(ctx, w, &wa)) return FTQ_ERROR_INVALID_ARG;
+    if ((wa.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if ((gemm_flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     ftq_status vs = validate_epilogue_header(epilogue, false);
     if (vs != FTQ_OK) return vs;
@@ -2639,6 +2640,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
         out_rows = wa.fmt.rows / 2u;
     } else {
         if (!br::tensor_view(ctx, w_gate, &wg)) return FTQ_ERROR_INVALID_ARG;
+        if ((wg.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) return FTQ_ERROR_UNSUPPORTED;
         if (wg.fmt.rows != wa.fmt.rows || wg.fmt.cols != wa.fmt.cols) return FTQ_ERROR_BAD_SHAPE;
     }
 
@@ -3296,14 +3298,24 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             Pipeline p_hist = p_route ? nil : br::ctx_pipeline(ctx, br::CtxPipe::moe_hist_pairs);
             Pipeline p_scan = p_route ? nil : br::ctx_pipeline(ctx, br::CtxPipe::moe_scan_emit_tiles);
             Pipeline p_scatter = p_route ? nil : br::ctx_pipeline(ctx, br::CtxPipe::moe_scatter_pairs);
+            const size_t n_unique_x = size_t(n_tokens) * size_t(n_x_slots);
+            Pipeline p_pre_u = br::ctx_pipeline(ctx, br::CtxPipe::moe_fwht_pre_unique_f32);
+            Pipeline p_prep_norot = br::ctx_pipeline(
+                ctx, use_w8a8_grouped ? br::CtxPipe::moe_prep_sorted_i8_norot
+                                      : br::CtxPipe::moe_prep_sorted_f16_norot);
+            const bool use_shared_rot_pre =
+                ta.shared_rot_in && (n_pairs > n_unique_x) && (ta.pc_max <= 4096u) &&
+                (p_pre_u != nil) && (p_prep_norot != nil);
             const bool prep_norot = !ta.has_rot_in && ta.pc_max <= 4096u;
-            Pipeline p_prep = nil;
-            if (use_w8a8_grouped) {
-                if (prep_norot) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8_norot);
-                if (!p_prep) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8);
-            } else {
-                if (prep_norot) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16_norot);
-                if (!p_prep) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16);
+            Pipeline p_prep = use_shared_rot_pre ? p_prep_norot : nil;
+            if (!p_prep) {
+                if (use_w8a8_grouped) {
+                    if (prep_norot) p_prep = p_prep_norot;
+                    if (!p_prep) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8);
+                } else {
+                    if (prep_norot) p_prep = p_prep_norot;
+                    if (!p_prep) p_prep = br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_f16);
+                }
             }
             Pipeline p_zero_missing = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_missing_f32);
             if ((!p_route && (!p_zero || !p_hist || !p_scan || !p_scatter)) || !p_prep || !p_zero_missing) {
@@ -3333,6 +3345,15 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             Buffer work = br::checkout_scratch(ctx, cmd, work_bytes);
             Buffer x_sorted = br::checkout_scratch(ctx, cmd, xb_bytes);
             if (!work || !x_sorted) return FTQ_ERROR_OUT_OF_MEMORY;
+            Buffer x_unique_rot = nil;
+            if (use_shared_rot_pre) {
+                size_t ue = 0u, ub = 0u;
+                if (!ftq_internal::safe_mul_size(n_unique_x, size_t(ta.pc_max), &ue) ||
+                    !ftq_internal::safe_mul_size(ue, sizeof(float), &ub))
+                    return FTQ_ERROR_BAD_SHAPE;
+                x_unique_rot = br::checkout_scratch(ctx, cmd, ub);
+                if (!x_unique_rot) return FTQ_ERROR_OUT_OF_MEMORY;
+            }
 
             bool owned = true, conc = false;
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
@@ -3391,19 +3412,50 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 stage_barrier(e, conc, work);
             }
 
-            [e setComputePipelineState:p_prep];
-            [e setBuffer:work offset:off_sorted atIndex:0];
-            [e setBuffer:work offset:off_totals atIndex:1];
-            [e setBuffer:bids offset:off_ids atIndex:2];
-            [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
-            [e setBuffer:ta.slots offset:0 atIndex:4];
-            [e setBuffer:ta.blob offset:0 atIndex:5];
-            [e setBuffer:bx offset:off_x atIndex:6];
-            [e setBuffer:x_sorted offset:0 atIndex:7];
-            [e setBuffer:work offset:off_xscales atIndex:8];
-            [e setBytes:&ma length:sizeof(ma) atIndex:9];
-            [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-            stage_barrier(e, conc, work, x_sorted);
+            if (use_shared_rot_pre) {
+                const uint32_t nt_u32 = n_tokens;
+                [e setComputePipelineState:p_pre_u];
+                [e setBuffer:ta.blob offset:size_t(ta.shared_signs_in_off) atIndex:0];
+                [e setBuffer:bx offset:off_x atIndex:1];
+                [e setBuffer:x_unique_rot offset:0 atIndex:2];
+                [e setBytes:&ma length:sizeof(ma) atIndex:3];
+                [e setBytes:&nt_u32 length:sizeof(nt_u32) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(ta.pc_max / 128u, uint32_t((n_unique_x + 7u) / 8u), 1u)
+                  threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                stage_barrier(e, conc, x_unique_rot);
+
+                MoeArgsMirror ma_prep = ma;
+                ma_prep.valid_cols = ta.pc_max;
+                ma_prep.x_slot_s = uint64_t(ta.pc_max) * sizeof(float);
+                ma_prep.x_tok_s = uint64_t(n_x_slots) * ma_prep.x_slot_s;
+                [e setComputePipelineState:p_prep];
+                [e setBuffer:work offset:off_sorted atIndex:0];
+                [e setBuffer:work offset:off_totals atIndex:1];
+                [e setBuffer:bids offset:off_ids atIndex:2];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+                [e setBuffer:ta.slots offset:0 atIndex:4];
+                [e setBuffer:ta.blob offset:0 atIndex:5];
+                [e setBuffer:x_unique_rot offset:0 atIndex:6];
+                [e setBuffer:x_sorted offset:0 atIndex:7];
+                [e setBuffer:work offset:off_xscales atIndex:8];
+                [e setBytes:&ma_prep length:sizeof(ma_prep) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                stage_barrier(e, conc, work, x_sorted);
+            } else {
+                [e setComputePipelineState:p_prep];
+                [e setBuffer:work offset:off_sorted atIndex:0];
+                [e setBuffer:work offset:off_totals atIndex:1];
+                [e setBuffer:bids offset:off_ids atIndex:2];
+                [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
+                [e setBuffer:ta.slots offset:0 atIndex:4];
+                [e setBuffer:ta.blob offset:0 atIndex:5];
+                [e setBuffer:bx offset:off_x atIndex:6];
+                [e setBuffer:x_sorted offset:0 atIndex:7];
+                [e setBuffer:work offset:off_xscales atIndex:8];
+                [e setBytes:&ma length:sizeof(ma) atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(n_pairs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                stage_barrier(e, conc, work, x_sorted);
+            }
 
             if (!skip_missing) {
                 MoeArgsMirror mz = ma;
