@@ -18,6 +18,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+
+/* M=1 GEMV entry points are instantiated per split-K SG count: index 0 / 1 / 2 = 4 / 8 / 16 SGs. */
+struct FTQEpPipes {
+    id<MTLComputePipelineState> denseM1[3], denseM8, gemmMma, gemmTensor, gemmW8A8Tensor,
+        moeGemv[3], moeGroupedMma, moeGroupedTensor, moeGroupedW8A8Tensor;
+};
 
 __attribute__((visibility("hidden")))
 @interface FTQEpilogueState : NSObject {
@@ -30,7 +37,7 @@ __attribute__((visibility("hidden")))
     id<MTLLibrary> libFast;
     id<MTLLibrary> libTensor;
     id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs;
-    NSMutableDictionary<NSNumber *, NSArray *> *pipes; /* rate key -> specialised fused pipelines */
+    std::unordered_map<uint64_t, FTQEpPipes> pipeMap; /* rate key -> specialised fused pipelines */
 }
 @end
 @implementation FTQEpilogueState
@@ -504,7 +511,7 @@ inline void ep_states_from_raw(device const uint *tile, thread const EpRawTileWo
 }
 
 // Decode tile row r from preloaded EpRawTileWords and accumulate its 16 weights against xv pair by pair into hc
-// across tiles; factored fine planes accumulate pre-centered fine terms into hf with fine_delta folded after K-loop.
+// across tiles; factored 1-bit plane accumulates +/-1 sums into hf with fine_delta folded after K-loop.
 template <uint FBC, bool HasF2Tg, typename LutPtr>
 inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWords &raw, LutPtr lut2,
                              threadgroup const half2 *f2_tg, uint r, uint half_base,
@@ -512,8 +519,6 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
                              uint lmask, thread const float4 *xv, thread float2 &hc, thread float2 &hf) {
     const uint fb = (FBC == kEpFbAny) ? fb_rt
                   : ((FBC == kEpFbFactored1) ? 1u : (variable_rate ? fb_rt : uint(static_fine_bits)));
-    uint st[8];
-    ep_states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
     uint f4_lo = 0u, f4_hi = 0u, f2_w = raw.f2_w, f1_m = raw.f1_m;
     if (fb & 4u) {
         device const uint *plane = tile + (nc >> 1);
@@ -528,11 +533,12 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
             f1_m = ((device const ushort *)plane)[r];
         }
     }
-    const bool factored = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
+    uint st[8];
+    ep_states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
+    const bool factored = (FBC == kEpFbFactored1);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
     const float lo_off = -bias * delta;
     const float hi_off = (float(1u << ((fb - 1u) & 31u)) - bias) * delta;
-    float2 t_lo(0.0f), t_hi(0.0f);
     #pragma unroll
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
@@ -541,21 +547,24 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
         if (FBC == kEpFbFactored1) {
             hf += select(-xp, xp, bool2((f1_m & (1u << (2u * p))) != 0u, (f1_m & (2u << (2u * p))) != 0u));
         } else if (FBC == kEpFbFactored) {
+            float2 vf;
             if (fb & 4u) {
                 uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
-                t_lo = fma(ep_fine4_centered_f2(b), xp, t_lo);
-                if (fb == 5u) t_hi += ep_signed_bit_pair(f1_m >> (2u * p), xp);
+                vf = ep_fine4_centered_f2(b);
+                if (fb == 5u) vf += select(float2(-8.0f), float2(8.0f),
+                                           bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
                 if (fb == 6u) {
                     float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
                                         : ep_fine2_centered_f2(f2_w >> (4u * p));
-                    t_hi = fma(v2, xp, t_hi);
+                    vf = fma(16.0f, v2, vf);
                 }
             } else {
-                float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
-                                    : ep_fine2_centered_f2(f2_w >> (4u * p));
-                t_lo = fma(v2, xp, t_lo);
-                if (fb == 3u) t_hi += ep_signed_bit_pair(f1_m >> (2u * p), xp);
+                vf = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                             : ep_fine2_centered_f2(f2_w >> (4u * p));
+                if (fb == 3u) vf += select(float2(-2.0f), float2(2.0f),
+                                           bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
             }
+            v = fma(delta, vf, v);
         } else if (fb && !factored) {
             uint2 u(0u);
             if (fb & 4u) {
@@ -582,17 +591,6 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
             }
         }
         hc = fma(v, xp, hc);
-    }
-    if (FBC == kEpFbFactored) {
-        if (fb == 2u || fb == 4u) {
-            hf += t_lo;
-        } else if (fb == 3u) {
-            hf += t_lo + 2.0f * t_hi;
-        } else if (fb == 5u) {
-            hf += t_lo + 8.0f * t_hi;
-        } else {
-            hf += t_lo + 16.0f * t_hi;
-        }
     }
 }
 
@@ -654,7 +652,7 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_
                             uint r, uint half_base, uint prev_lane, uint k0, uint k_step,
                             thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
-    const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
+    const bool fac_any = (FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
     if (glu) {
         if (k0 < ea.a_k_tiles) {
@@ -1058,7 +1056,7 @@ inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_tg,
                        uint lsb, uint lmb, device const float *x_src, uint valid_cols, uint k_tiles, bool glu, uint r,
                        uint half_base, uint prev_lane, uint k0, uint k_step, thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
-    const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
+    const bool fac_any = (FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
     if (glu) {
         if (k0 < k_tiles) {
@@ -2312,6 +2310,10 @@ Pipeline make_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, NS
 }
 
 FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
+    if (id cached = br::ctx_get_epilogue_state(c)) {
+        FTQEpilogueState *st = (FTQEpilogueState *)cached;
+        return st->ok ? st : nil;
+    }
     id anchor = br::ctx_lifetime_anchor(c);
     id<MTLDevice> dev = br::ctx_device(c);
     if (!anchor || !dev) return nil;
@@ -2325,7 +2327,13 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         }
     }
     std::lock_guard<std::mutex> g(st->mu);
-    if (st->tried) return st->ok ? st : nil;
+    if (st->tried) {
+        if (st->ok) {
+            br::ctx_set_epilogue_state(c, st);
+            return st;
+        }
+        return nil;
+    }
     st->tried = true;
 
     const char *common = br::shader_source(br::ShaderPart::common);
@@ -2354,7 +2362,6 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         return nil;
     }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
-    st->pipes = [NSMutableDictionary new];
 
     if (br::ctx_has_tensor_ops(c) && st->mmaTgMemOk) {
         NSString *tsrc = [NSString stringWithFormat:@"%s\n%s\n%s", common, ep_shader_common, ep_shader_tensor];
@@ -2373,6 +2380,7 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         if (!st->libTensor && terr) NSLog(@"FTQ Metal epilogue tensor shader compilation: %@", terr);
     }
     st->ok = true;
+    br::ctx_set_epilogue_state(c, st);
     return st;
 }
 
@@ -2383,11 +2391,7 @@ struct SpecKey {
     uint32_t lut_entries = 0u;
 };
 
-/* M=1 GEMV entry points are instantiated per split-K SG count: index 0 / 1 / 2 = 4 / 8 / 16 SGs. */
-struct EpPipes {
-    Pipeline denseM1[3], denseM8, gemmMma, gemmTensor, gemmW8A8Tensor, moeGemv[3], moeGroupedMma, moeGroupedTensor,
-             moeGroupedW8A8Tensor;
-};
+using EpPipes = FTQEpPipes;
 
 Pipeline make_specialized(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *v) {
     if (!lib) return nil;
@@ -2401,12 +2405,12 @@ Pipeline make_specialized(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
     return (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 128) ? p : nil;
 }
 
-bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, EpPipes *out) {
+bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const EpPipes **out) {
     std::lock_guard<std::mutex> g(st->mu);
     const uint64_t key = k.generic ? 0ull
                                    : ((1ull << 48) | (uint64_t(k.lut_entries) << 16) | (uint64_t(k.nc) << 4) | k.fine_bits);
-    NSArray *arr = st->pipes[@(key)];
-    if (!arr) {
+    auto it = st->pipeMap.find(key);
+    if (it == st->pipeMap.end()) {
         ushort nc = k.generic ? 0u : k.nc, fb = k.generic ? 0u : k.fine_bits;
         bool var = k.generic;
         uint32_t shift = k.generic ? 0u : (k.lut_entries == 1024u ? 21u : 22u);
@@ -2419,40 +2423,24 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, EpPipe
         [v setConstantValue:&shift type:MTLDataTypeUInt atIndex:3];
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
-        id null = [NSNull null];
-        Pipeline p[13] = {
-            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v),
-            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v),
-            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s16", v),
-            make_specialized(dev, st->libFast, @"ep_dense_f32_m8", v),
-            st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_gemm_mma", v) : nil,
-            make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v),
-            make_specialized(dev, st->libFast, @"ep_moe_gemv_s4", v),
-            make_specialized(dev, st->libFast, @"ep_moe_gemv_s8", v),
-            make_specialized(dev, st->libFast, @"ep_moe_gemv_s16", v),
-            st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_moe_grouped_mma", v) : nil,
-            make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v),
-            make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v),
-            make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v),
-        };
-        if (!p[0] || !p[3] || !p[6]) return false;
-        NSMutableArray *list = [NSMutableArray arrayWithCapacity:13];
-        for (Pipeline q : p) [list addObject:(q ? (id)q : null)];
-        arr = list;
-        st->pipes[@(key)] = arr;
+        EpPipes ep{};
+        ep.denseM1[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v);
+        ep.denseM1[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v);
+        ep.denseM1[2] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s16", v);
+        ep.denseM8 = make_specialized(dev, st->libFast, @"ep_dense_f32_m8", v);
+        ep.gemmMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_gemm_mma", v) : nil;
+        ep.gemmTensor = make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v);
+        ep.moeGemv[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s4", v);
+        ep.moeGemv[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s8", v);
+        ep.moeGemv[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s16", v);
+        ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_moe_grouped_mma", v) : nil;
+        ep.moeGroupedTensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v);
+        ep.gemmW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v);
+        ep.moeGroupedW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v);
+        if (!ep.denseM1[0] || !ep.denseM8 || !ep.moeGemv[0]) return false;
+        it = st->pipeMap.emplace(key, std::move(ep)).first;
     }
-    auto at = [&](NSUInteger i) -> Pipeline { return (arr[i] != [NSNull null]) ? (Pipeline)arr[i] : nil; };
-    for (NSUInteger i = 0; i < 3u; ++i) {
-        out->denseM1[i] = at(i);
-        out->moeGemv[i] = at(6u + i);
-    }
-    out->denseM8 = at(3);
-    out->gemmMma = at(4);
-    out->gemmTensor = at(5);
-    out->moeGroupedMma = at(9);
-    out->moeGroupedTensor = at(10);
-    out->gemmW8A8Tensor = at(11);
-    out->moeGroupedW8A8Tensor = at(12);
+    *out = &it->second;
     return true;
 }
 
@@ -2866,16 +2854,16 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
                              (wa.pc <= br::kMaxW8A8K);
         const bool same_rot = !dual || same_in_rotation(wa, wg);
         const SpecKey dkey = dense_spec_key(wa, dual ? &wg : nullptr);
-        EpPipes pp{};
+        const EpPipes *pp = nullptr;
         if (fusable && !get_pipes(st, dev, dkey, &pp)) return FTQ_ERROR_BACKEND;
         const bool use_w8a8 =
-            w8_cand && (pp.gemmW8A8Tensor != nil) &&
+            w8_cand && pp && (pp->gemmW8A8Tensor != nil) &&
             (br::ctx_pipeline(ctx, br::CtxPipe::f32_strided_pad_fwht_scale_i8_batch) != nil);
         const bool use_fp16_mma =
             (!use_w8a8) && (batch > 8u) && ((gemm_flags & FTQ_GEMM_ALLOW_FP16) != 0u) && fp16_safe;
         const bool use_mma = use_w8a8 || use_fp16_mma;
-        const bool want_tensor = use_w8a8 || ((pp.gemmTensor != nil) && !force_simdgroup_mma());
-        const bool mma_avail = use_w8a8 || want_tensor || (pp.gemmMma != nil);
+        const bool want_tensor = use_w8a8 || (pp && (pp->gemmTensor != nil) && !force_simdgroup_mma());
+        const bool mma_avail = use_w8a8 || want_tensor || (pp && (pp->gemmMma != nil));
 
         EpDenseArgs ea{};
         ea.mode = glu ? 1u : 0u;
@@ -2896,11 +2884,16 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
         ea.b_k_tiles = wb.pc / 16u;
         ea.b_lshift = lut_shift_for(wb.lut_entries);
         ea.b_lmask = wb.lut_entries - 1u;
+        const bool builtin_same =
+            ((wa.fmt.flags & FTQ_FLAG_CUSTOM_LUT) == 0u) && ((wb.fmt.flags & FTQ_FLAG_CUSTOM_LUT) == 0u) &&
+            wa.fmt.lut_kind == wb.fmt.lut_kind && wa.fmt.lut_id == wb.fmt.lut_id &&
+            wa.fmt.lut_version == wb.fmt.lut_version;
         ea.b_lut_same = (wb.lut_entries == wa.lut_entries &&
-                         (use_w8a8
-                              ? same_lut_contents(wa.lut_i8, 0u, wb.lut_i8, 0u, size_t(wa.lut_entries) * sizeof(uint16_t))
-                              : same_lut_contents(wa.lut_half2, 0u, wb.lut_half2, 0u,
-                                                  size_t(wa.lut_entries) * sizeof(uint32_t))))
+                         (builtin_same ||
+                          (use_w8a8
+                               ? same_lut_contents(wa.lut_i8, 0u, wb.lut_i8, 0u, size_t(wa.lut_entries) * sizeof(uint16_t))
+                               : same_lut_contents(wa.lut_half2, 0u, wb.lut_half2, 0u,
+                                                   size_t(wa.lut_entries) * sizeof(uint32_t)))))
                             ? 1u : 0u;
         ea.a_tr_off = (is_packed && !is_swapped) ? out_rows / 16u : 0u;
         ea.b_tr_off = (is_packed && is_swapped) ? out_rows / 16u : 0u;
@@ -2945,7 +2938,7 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
             stage_barrier(e, conc, x_act, x_scales);
             const uint32_t tile_m = want_tensor ? 64u : 32u;
             const uint32_t rows_per_tg = glu ? 32u : 64u;
-            Pipeline gemm_pso = use_w8a8 ? pp.gemmW8A8Tensor : (want_tensor ? pp.gemmTensor : pp.gemmMma);
+            Pipeline gemm_pso = use_w8a8 ? pp->gemmW8A8Tensor : (want_tensor ? pp->gemmTensor : pp->gemmMma);
             [e setComputePipelineState:gemm_pso];
             bind_dense_weight(e, wa, 0u, use_w8a8);
             bind_dense_weight(e, wb, 4u, use_w8a8);
@@ -3019,9 +3012,9 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
             ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
             const uint32_t mb = (batch == 1u) ? 1u : 8u;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
-            const uint32_t vi = (mb == 1u) ? splitk_variant(pp.denseM1, n_tr, ea.a_k_tiles) : 0u;
+            const uint32_t vi = (mb == 1u) ? splitk_variant(pp->denseM1, n_tr, ea.a_k_tiles) : 0u;
             const uint32_t nsg = 4u << vi;
-            [e setComputePipelineState:(mb == 1u ? pp.denseM1[vi] : pp.denseM8)];
+            [e setComputePipelineState:(mb == 1u ? pp->denseM1[vi] : pp->denseM8)];
             bind_dense_weight(e, wa, 0u);
             bind_dense_weight(e, wb, 4u);
             [e setBuffer:xa_buf offset:xa_off atIndex:8];
@@ -3390,15 +3383,15 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
         /* Grouped MoE prefill prep (moe_prep_sorted_f16 / _i8) handles input rotation directly. */
         const bool grouped_fusable = !overlap && !any_rot_out && same_moe_rot && packed_ok && pc_ok;
         const SpecKey mkey = moe_spec_key(ta, dual ? &tg : nullptr);
-        EpPipes pp{};
+        const EpPipes *pp = nullptr;
         const bool try_grouped = can_w8a8 || can_fp16;
         if ((try_grouped ? grouped_fusable : gemv_fusable) && !get_pipes(st, dev, mkey, &pp)) return FTQ_ERROR_BACKEND;
-        const bool use_w8a8_grouped = can_w8a8 && (pp.moeGroupedW8A8Tensor != nil) &&
+        const bool use_w8a8_grouped = can_w8a8 && pp && (pp->moeGroupedW8A8Tensor != nil) &&
                                       (br::ctx_pipeline(ctx, br::CtxPipe::moe_prep_sorted_i8) != nil);
         const bool use_fp16_grouped = (!use_w8a8_grouped) && can_fp16;
         const bool use_grouped = use_w8a8_grouped || use_fp16_grouped;
-        const bool want_tensor = use_w8a8_grouped || ((pp.moeGroupedTensor != nil) && !force_simdgroup_mma());
-        const bool grouped_avail = use_w8a8_grouped || want_tensor || (pp.moeGroupedMma != nil);
+        const bool want_tensor = use_w8a8_grouped || (pp && (pp->moeGroupedTensor != nil) && !force_simdgroup_mma());
+        const bool grouped_avail = use_w8a8_grouped || want_tensor || (pp && (pp->moeGroupedMma != nil));
 
         const br::MoeTableView &tb = dual ? tg : ta;
         EpMoeArgs ep{};
@@ -3429,9 +3422,9 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_ERROR_BACKEND;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
-            const uint32_t vi = splitk_variant(pp.moeGemv, n_tr * n_pairs, ta.pc_max / 16u);
+            const uint32_t vi = splitk_variant(pp->moeGemv, n_tr * n_pairs, ta.pc_max / 16u);
             const uint32_t nsg = 4u << vi;
-            [e setComputePipelineState:pp.moeGemv[vi]];
+            [e setComputePipelineState:pp->moeGemv[vi]];
             bind_moe_table(e, ta, 0u);
             bind_moe_table(e, tb, 5u);
             [e setBuffer:bids offset:off_ids atIndex:10];
@@ -3633,8 +3626,8 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             }
 
             Pipeline grouped_pso =
-                use_w8a8_grouped ? pp.moeGroupedW8A8Tensor
-                                 : (want_tensor ? pp.moeGroupedTensor : pp.moeGroupedMma);
+                use_w8a8_grouped ? pp->moeGroupedW8A8Tensor
+                                 : (want_tensor ? pp->moeGroupedTensor : pp->moeGroupedMma);
             [e setComputePipelineState:grouped_pso];
             if (want_tensor) {
                 const NSUInteger tg_base =

@@ -782,6 +782,21 @@ id ctx_lifetime_anchor(const ftq_metal_ctx *c) {
     return c ? (id)c->cache : nil;
 }
 
+id ctx_get_epilogue_state(const ftq_metal_ctx *c) {
+    if (!c) return nil;
+    const void *p = c->epilogue_fast_ptr.load(std::memory_order_acquire);
+    return p ? (__bridge id)p : nil;
+}
+
+void ctx_set_epilogue_state(const ftq_metal_ctx *c, id state) {
+    if (!c || !state) return;
+    std::lock_guard<std::mutex> guard(const_cast<ftq_metal_ctx *>(c)->lock);
+    if (!c->epilogue_state_owner) {
+        c->epilogue_state_owner = state;
+        c->epilogue_fast_ptr.store((__bridge const void *)state, std::memory_order_release);
+    }
+}
+
 bool ctx_has_tensor_ops(const ftq_metal_ctx *c) {
     return c && c->hasTensor && c->libraryTensor != nil;
 }

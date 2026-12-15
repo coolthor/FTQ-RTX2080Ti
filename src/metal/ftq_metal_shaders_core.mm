@@ -775,7 +775,7 @@ inline GemvRowAcc gemv_row_acc_zero() {
 }
 
 inline bool gemv_fine_factored(uint fb, bool fb_static) {
-    return fb_static && (fb != 0u);
+    return fb_static && (fb == 1u);
 }
 
 inline float gemv_row_acc_finish(thread const GemvRowAcc &a, uint fb, bool fb_static, float fine_delta) {
@@ -854,8 +854,6 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
                                   uint lshift, uint lmask,
                                   threadgroup const half2 *f2_tg,
                                   thread const float4 *xv, thread GemvRowAcc &a) {
-    uint st[8];
-    states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
     uint f4_lo = 0u, f4_hi = 0u, f2_w = raw.f2_w, f1_m = raw.f1_m;
     if (fb & 4u) {
         device const uint *plane = tile + (nc >> 1);
@@ -870,32 +868,37 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
             f1_m = ((device const ushort *)plane)[r];
         }
     }
-    bool factored = gemv_fine_factored(fb, fb_static);
+    uint st[8];
+    states_from_raw(tile, raw, r, half_base, prev_lane, nc, rp, st);
+    bool factored1 = (fb_static && fb == 1u);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
-    float2 hc(0.0f), hf(0.0f), hf2(0.0f), hs(0.0f);
+    float2 hc(0.0f), hf(0.0f);
     #pragma unroll
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
         float2 w = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
         float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-        if (factored) {
-            if (fb == 1u) {
-                hs += signed_bit_pair(f1_m >> (2u * p), xp);
-            } else if (fb & 4u) {
+        if (factored1) {
+            hf += signed_bit_pair(f1_m >> (2u * p), xp);
+        } else if (fb_static && fb >= 2u) {
+            float2 vf;
+            if (fb & 4u) {
                 uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
-                hf = fma(fine4_centered_f2(b), xp, hf);
-                if (fb == 5u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+                vf = fine4_centered_f2(b);
+                if (fb == 5u) vf += select(float2(-8.0f), float2(8.0f),
+                                           bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
                 if (fb == 6u) {
                     float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
                                         : fine2_centered_f2(f2_w >> (4u * p));
-                    hf2 = fma(v2, xp, hf2);
+                    vf = fma(16.0f, v2, vf);
                 }
             } else {
-                float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
-                                    : fine2_centered_f2(f2_w >> (4u * p));
-                hf = fma(v2, xp, hf);
-                if (fb == 3u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+                vf = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
+                             : fine2_centered_f2(f2_w >> (4u * p));
+                if (fb == 3u) vf += select(float2(-2.0f), float2(2.0f),
+                                           bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
             }
+            w = fma(fine_delta, vf, w);
         } else if (fb) {
             uint2 u(0u);
             if (fb & 4u) {
@@ -915,20 +918,8 @@ inline void eval_tile_raw_acc_f32(device const uint *tile, thread const RawTileW
         hc = fma(w, xp, hc);
     }
     a.c += hc.x + hc.y;
-    if (factored) {
-        if (fb == 1u) {
-            a.f = fma(0.5f, hs.x + hs.y, a.f);
-        } else if (fb == 2u) {
-            a.f += hf.x + hf.y;
-        } else if (fb == 3u) {
-            a.f += (hf.x + hf.y) + 2.0f * (hs.x + hs.y);
-        } else if (fb == 4u) {
-            a.f += hf.x + hf.y;
-        } else if (fb == 5u) {
-            a.f += (hf.x + hf.y) + 8.0f * (hs.x + hs.y);
-        } else {
-            a.f += (hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
-        }
+    if (factored1) {
+        a.f = fma(0.5f, hf.x + hf.y, a.f);
     }
 }
 

@@ -256,6 +256,8 @@ struct ftq_metal_ctx {
     NSMutableDictionary<NSNumber *, NSArray *> *moeCache;
     std::mutex lock;
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
+    mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
+    mutable id epilogue_state_owner;
 };
 
 struct ftq_metal_tensor {
@@ -403,6 +405,8 @@ enum class ShaderPart : uint32_t { common = 0, core, gemm_moe, tensor };
 FTQ_METAL_BRIDGE_API id<MTLDevice> ctx_device(const ftq_metal_ctx *c);
 /* Ctx-owned object whose lifetime matches the context (anchor for lazily attached state). */
 FTQ_METAL_BRIDGE_API id ctx_lifetime_anchor(const ftq_metal_ctx *c);
+FTQ_METAL_BRIDGE_API id ctx_get_epilogue_state(const ftq_metal_ctx *c);
+FTQ_METAL_BRIDGE_API void ctx_set_epilogue_state(const ftq_metal_ctx *c, id state);
 FTQ_METAL_BRIDGE_API bool ctx_has_tensor_ops(const ftq_metal_ctx *c);
 FTQ_METAL_BRIDGE_API id<MTLComputePipelineState> ctx_pipeline(const ftq_metal_ctx *c, CtxPipe which);
 /* Returns false when w is NULL or not owned by c. */
