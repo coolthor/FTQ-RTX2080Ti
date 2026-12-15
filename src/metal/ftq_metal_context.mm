@@ -166,8 +166,8 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
         // Constant-address-space LUT measured faster for static fine_bits <= 1 (see gemv_f32_opt_const_lut).
         Pipeline gemv_f32_opt =
-            pipeline(c, c->librarySafe, (!var && fb <= 1u) ? @"gemv_f32_opt_const_lut" : @"gemv_f32_opt", v);
-        Pipeline gemv_f32_opt_rot_in = pipeline(c, c->librarySafe, @"gemv_f32_opt_rot_in", v);
+            pipeline(c, c->libraryFast, (!var && fb <= 1u) ? @"gemv_f32_opt_const_lut" : @"gemv_f32_opt", v);
+        Pipeline gemv_f32_opt_rot_in = pipeline(c, c->libraryFast, @"gemv_f32_opt_rot_in", v);
         Pipeline gemv_f32_precise_f32_to_f16 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f32_to_f16", v);
         Pipeline gemv_f32_precise_f16_to_f32 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_to_f32", v);
         Pipeline gemv_f32_precise_f16_io = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_io", v);
@@ -179,7 +179,7 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         Pipeline decode_f16_rot_in = pipeline(c, c->librarySafe, @"decode_f16_rot_in", v);
         Pipeline precompute_i8_row_params = pipeline(c, c->librarySafe, @"precompute_i8_row_params", v);
         Pipeline decode_i8_with_params = pipeline(c, c->librarySafe, @"decode_i8_with_params", v);
-        Pipeline gemm_f32_batch8 = pipeline(c, c->librarySafe, @"gemm_f32_batch8", v);
+        Pipeline gemm_f32_batch8 = pipeline(c, c->libraryFast, @"gemm_f32_batch8", v);
         Pipeline gemm_f16_mma = pipeline(c, c->libraryFast, @"gemm_f16_mma", v);
         Pipeline gemm_f16_tensor = (c->hasTensor && c->libraryTensor)
                                        ? pipeline(c, c->libraryTensor, @"gemm_f16_tensor", v)

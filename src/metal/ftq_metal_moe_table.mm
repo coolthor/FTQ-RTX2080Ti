@@ -26,9 +26,9 @@ ftq_status specialize_moe(ftq_metal_ctx *c, uint16_t nc, uint16_t fb, uint32_t l
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
         Pipeline moe_gemv_uniform =
-            pipeline(c, c->librarySafe, use_clut ? @"moe_gemv_f32_uniform_clut" : @"moe_gemv_f32_uniform", v);
+            pipeline(c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_clut" : @"moe_gemv_f32_uniform", v);
         Pipeline moe_gemv_uniform_norot = pipeline(
-            c, c->librarySafe, use_clut ? @"moe_gemv_f32_uniform_norot_clut" : @"moe_gemv_f32_uniform_norot", v);
+            c, c->libraryFast, use_clut ? @"moe_gemv_f32_uniform_norot_clut" : @"moe_gemv_f32_uniform_norot", v);
         Pipeline moe_mma_uniform  = pipeline(c, c->libraryFast, @"moe_grouped_f16_mma_uniform", v);
         Pipeline moe_tensor_uniform = (c->hasTensor && c->libraryTensor)
                                           ? pipeline(c, c->libraryTensor, @"moe_grouped_f16_tensor_uniform", v)

@@ -651,7 +651,14 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
     }
 
     const int n_warm = time_run ? 2 : 1;
-    for (int w = 0; w < n_warm; ++w) {
+    const auto warm_t0 = std::chrono::steady_clock::now();
+    for (int w = 0; w < 256; ++w) {
+        if (w >= n_warm) {
+            if (!time_run) break;
+            const double warm_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_t0).count();
+            if (warm_ms >= 60.0) break;
+        }
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
             std::fprintf(stderr, "ggml_backend_graph_compute failed during warmup\n");
             std::exit(1);
@@ -660,12 +667,6 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
     }
 
     BenchRunOutput out;
-    out.out0.resize(spec.hidden);
-    ggml_backend_tensor_get(outs[0], out.out0.data(), 0, size_t(spec.hidden) * sizeof(float));
-    if (y_ref0 != nullptr) {
-        out.err_pct = compute_rel_err_pct(y_ref0->data(), out.out0.data(), spec.hidden);
-    }
-
     if (time_run) {
         double best_us = 1e30;
         for (int it = 0; it < iters; ++it) {
@@ -680,6 +681,12 @@ BenchRunOutput run_layer_bench(ggml_backend_t backend, int gpu, const LayerSpec 
             best_us = std::min(best_us, total_us / double(n_copies));
         }
         out.us_per_layer = best_us;
+    }
+
+    out.out0.resize(spec.hidden);
+    ggml_backend_tensor_get(outs[0], out.out0.data(), 0, size_t(spec.hidden) * sizeof(float));
+    if (y_ref0 != nullptr) {
+        out.err_pct = compute_rel_err_pct(y_ref0->data(), out.out0.data(), spec.hidden);
     }
 
     ggml_backend_buffer_free(buf_c);

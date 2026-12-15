@@ -208,7 +208,15 @@ inline void load_tile_row_states_planned(device const uint *tile, uint r, uint h
         uint w2 = simd_shuffle(my_w0, half_base | uint(rp.w2_idx));
         ring_window_states(w0, w1, w2, rp.shift, nc, st);
     } else if (nc <= 48u) {
-        ring_window_states(tile[rp.w0_idx], tile[rp.w1_idx], tile[rp.w2_idx], rp.shift, nc, st);
+        uint words = nc >> 1;
+        uint my_w0 = tile[r];
+        uint my_w1 = (16u + r < words) ? tile[16u + r] : 0u;
+        auto pick = [&](uchar idx) -> uint {
+            uint lo = simd_shuffle(my_w0, half_base | (uint(idx) & 15u));
+            uint hi = simd_shuffle(my_w1, half_base | (uint(idx) & 15u));
+            return (idx < 16u) ? lo : hi;
+        };
+        ring_window_states(pick(rp.w0_idx), pick(rp.w1_idx), pick(rp.w2_idx), rp.shift, nc, st);
     } else {
         #pragma unroll
         for (uint p = 0; p < 8u; ++p) st[p] = ring_state(tile, r, p, nc);
@@ -235,14 +243,14 @@ inline void decode_tile_to_half_sm(device const uint *tile, uint r, uint half_ba
     if (fb & 1u) {
         f1_m = ((device const ushort *)plane)[r];
     }
-    float bias = float((1u << fb) - 1u) * 0.5f;
+    half2 h_bias = half2(half(float((1u << fb) - 1u) * 0.5f));
+    half2 h_delta = half2(half(delta));
     uint outw[8];
     #pragma unroll
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
         uint v_packed = lut_tg[(h >> lshift) & lmask] ^ (h & 0x80008000u);
         if (fb) {
-            float2 v = float2(as_type<half2>(v_packed));
             uint2 u(0u);
             if (fb & 4u) {
                 uint w = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
@@ -256,8 +264,8 @@ inline void decode_tile_to_half_sm(device const uint *tile, uint r, uint half_ba
                 uint w = f1_m >> (2u * p);
                 u |= (uint2(w, w >> 1u) & 1u) << (fb & 6u);
             }
-            v += (float2(u) - bias) * float2(delta);
-            outw[p] = as_type<uint>(half2(v));
+            half2 d = half2(ushort2(u)) - h_bias;
+            outw[p] = as_type<uint>(fma(d, h_delta, as_type<half2>(v_packed)));
         } else {
             outw[p] = v_packed;
         }

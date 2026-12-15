@@ -27,6 +27,7 @@ __attribute__((visibility("hidden")))
     bool ok;
     bool mmaTgMemOk;
     id<MTLLibrary> lib;
+    id<MTLLibrary> libFast;
     id<MTLLibrary> libTensor;
     id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs;
     NSMutableDictionary<NSNumber *, NSArray *> *pipes; /* rate key -> specialised fused pipelines */
@@ -1462,6 +1463,60 @@ constexpr char ep_shader_tensor[] = R"FTQ(
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
+template <int TK_DESC>
+inline void ep_dense_tensor_run(device const uint *tile_base, uint stride_words, bool valid_tr, float delta,
+                                uint nc, uint fb, thread const RingRowPlan &rp, threadgroup const uint *lut_tg,
+                                uint lshift, uint lmask, threadgroup half *W_sm0, threadgroup half *W_sm1,
+                                device half *x_ptr, uint pc, uint valid_m, uint k_tiles,
+                                uint sg, uint r, uint half_id, uint half_base, uint prev_lane,
+                                threadgroup float *C_sm) {
+    matmul2d<matmul2d_descriptor(64, 64, TK_DESC, false, true, true,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(valid_m)), array<int, 2>({1, int(pc)}));
+    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_tiles > 0u) {
+        threadgroup uint *w_tg0 = (threadgroup uint *)(W_sm0 + (16u * sg + r) * 32u + half_id * 16u);
+        if (valid_tr && half_id < k_tiles) {
+            decode_tile_to_half_sm(tile_base + ulong(half_id) * stride_words, r, half_base, prev_lane,
+                                   nc, fb, delta, rp, lut_tg, lshift, lmask, w_tg0);
+        } else {
+            #pragma unroll
+            for (uint p = 0u; p < 8u; ++p) w_tg0[p] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
+        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
+        threadgroup half *w_next = (buf == 0u) ? W_sm1 : W_sm0;
+        uint next_k0 = k0 + 2u;
+        if (next_k0 < k_tiles) {
+            uint k_next = next_k0 + half_id;
+            threadgroup uint *w_tg_next = (threadgroup uint *)(w_next + (16u * sg + r) * 32u + half_id * 16u);
+            if (valid_tr && k_next < k_tiles) {
+                decode_tile_to_half_sm(tile_base + ulong(k_next) * stride_words, r, half_base, prev_lane,
+                                       nc, fb, delta, rp, lut_tg, lshift, lmask, w_tg_next);
+            } else {
+                #pragma unroll
+                for (uint p = 0u; p < 8u; ++p) w_tg_next[p] = 0u;
+            }
+        }
+        uint k_rem = (TK_DESC == 32) ? 32u : min(32u, pc - k0 * 16u);
+        auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), int(valid_m)), array<int, 2>({1, int(pc)}));
+        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
+        mm.run(tX, tW, cT);
+        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC = tensor(C_sm, dextents<int32_t, 2>(64, int(valid_m)), array<int, 2>({1, 64}));
+    cT.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Metal 4 matmul2d dense GEMM + epilogue: TM=64 x TN=64 x TK=32, 128 threads (4 SGs).
 // GLU mode splits the 64 W rows into 32 up rows (SG0-1) and the matching 32 gate rows (SG2-3).
 kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
@@ -1519,53 +1574,15 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
     uint k_tiles = ea.a_k_tiles;
     device const uint *tile_base = pay + (valid_tr ? row.word_offset : 0ull);
     device half *x_ptr = (device half *)(x_f16 + ulong(m_base) * pc);
-
-    matmul2d<matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, true, true,
-                                 matmul2d_descriptor::mode::multiply_accumulate),
-             execution_simdgroups<4>> mm;
-    auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), int(valid_m)), array<int, 2>({1, int(pc)}));
-    auto tW_desc = tensor(W_sm0, dextents<int32_t, 2>(32, 64), array<int, 2>({1, 32}));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tX_desc), decltype(tW_desc), float>();
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k_tiles > 0u) {
-        threadgroup uint *w_tg0 = (threadgroup uint *)(W_sm0 + (16u * sg + r) * 32u + half_id * 16u);
-        if (valid_tr && half_id < k_tiles) {
-            decode_tile_to_half_sm(tile_base + ulong(half_id) * stride_words, r, half_base, prev_lane,
-                                   nc, fb, row.fine_delta, rp, lut_tg, lshift, lmask, w_tg0);
-        } else {
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) w_tg0[p] = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    for (uint k0 = 0u, buf = 0u; k0 < k_tiles; k0 += 2u, buf ^= 1u) {
-        threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
-        threadgroup half *w_next = (buf == 0u) ? W_sm1 : W_sm0;
-        uint next_k0 = k0 + 2u;
-        if (next_k0 < k_tiles) {
-            uint k_next = next_k0 + half_id;
-            threadgroup uint *w_tg_next = (threadgroup uint *)(w_next + (16u * sg + r) * 32u + half_id * 16u);
-            if (valid_tr && k_next < k_tiles) {
-                decode_tile_to_half_sm(tile_base + ulong(k_next) * stride_words, r, half_base, prev_lane,
-                                       nc, fb, row.fine_delta, rp, lut_tg, lshift, lmask, w_tg_next);
-            } else {
-                #pragma unroll
-                for (uint p = 0u; p < 8u; ++p) w_tg_next[p] = 0u;
-            }
-        }
-        uint k_rem = min(32u, pc - k0 * 16u);
-        auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), int(valid_m)), array<int, 2>({1, int(pc)}));
-        auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
-        mm.run(tX, tW, cT);
-        if (next_k0 < k_tiles) threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float *C_sm = (threadgroup float *)smem;
-    auto tC = tensor(C_sm, dextents<int32_t, 2>(64, int(valid_m)), array<int, 2>({1, 64}));
-    cT.store(tC);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((k_tiles & 1u) == 0u) {
+        ep_dense_tensor_run<32>(tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+                                W_sm0, W_sm1, x_ptr, pc, valid_m, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    } else {
+        ep_dense_tensor_run<static_cast<int>(dynamic_extent)>(
+            tile_base, stride_words, valid_tr, row.fine_delta, nc, fb, rp, lut_tg, lshift, lmask,
+            W_sm0, W_sm1, x_ptr, pc, valid_m, k_tiles, sg, r, half_id, half_base, prev_lane, C_sm);
+    }
 
     if (!glu) {
         uint total = valid_m * 64u;
@@ -1620,11 +1637,11 @@ inline void ep_decode_stage(thread const EpTileDecoder &d, uint k, uint k_tiles,
 
 // Grouped MoE main loop: C[m_len, 64] = X[m_len, pc] * W[64, pc]^T with a TM-row matmul2d (TM = 16 or 32) and
 // double-buffered W decode; stores C to C_sm (row stride 64). The caller must barrier before reading C_sm.
-template <int TM>
+template <int TM, int TK_DESC>
 inline void ep_moe_tensor_run(thread const EpTileDecoder &d, device half *x_ptr, uint ld_x, int m_len, uint pc,
                               uint k_tiles, threadgroup half *W_sm0, threadgroup half *W_sm1,
                               threadgroup float *C_sm) {
-    matmul2d<matmul2d_descriptor(TM, 64, static_cast<int>(dynamic_extent), false, true, true,
+    matmul2d<matmul2d_descriptor(TM, 64, TK_DESC, false, true, true,
                                  matmul2d_descriptor::mode::multiply_accumulate),
              execution_simdgroups<4>> mm;
     auto tX_desc = tensor(x_ptr, dextents<int32_t, 2>(int(pc), m_len), array<int, 2>({1, int(ld_x)}));
@@ -1639,7 +1656,7 @@ inline void ep_moe_tensor_run(thread const EpTileDecoder &d, device half *x_ptr,
         threadgroup half *w_cur = (buf == 0u) ? W_sm0 : W_sm1;
         uint next_k0 = k0 + 2u;
         if (next_k0 < k_tiles) ep_decode_stage(d, next_k0 + d.half_id, k_tiles, (buf == 0u) ? W_sm1 : W_sm0);
-        uint k_rem = min(32u, pc - k0 * 16u);
+        uint k_rem = (TK_DESC == 32) ? 32u : min(32u, pc - k0 * 16u);
         auto tW = tensor(w_cur, dextents<int32_t, 2>(int(k_rem), 64), array<int, 2>({1, 32}));
         auto tX = tensor(x_ptr + k0 * 16u, dextents<int32_t, 2>(int(k_rem), m_len), array<int, 2>({1, int(ld_x)}));
         mm.run(tX, tW, cT);
@@ -1735,12 +1752,23 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
     dec.lut_tg = lut_tg;
     dec.valid_tr = valid_tr;
     threadgroup float *C_sm = (threadgroup float *)smem;
-    if (mt.m_len > 32u) {
-        ep_moe_tensor_run<64>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
-    } else if (mt.m_len > 16u) {
-        ep_moe_tensor_run<32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+    if ((k_tiles & 1u) == 0u) {
+        if (mt.m_len > 32u) {
+            ep_moe_tensor_run<64, 32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        } else if (mt.m_len > 16u) {
+            ep_moe_tensor_run<32, 32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        } else {
+            ep_moe_tensor_run<16, 32>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        }
     } else {
-        ep_moe_tensor_run<16>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        constexpr int DYN = static_cast<int>(dynamic_extent);
+        if (mt.m_len > 32u) {
+            ep_moe_tensor_run<64, DYN>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        } else if (mt.m_len > 16u) {
+            ep_moe_tensor_run<32, DYN>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        } else {
+            ep_moe_tensor_run<16, DYN>(dec, x_ptr, ma.pc_max, int(mt.m_len), pc, k_tiles, W_sm0, W_sm1, C_sm);
+        }
     }
     const uint meta_off = (mt.m_len > 32u) ? 16384u : 8192u;
     threadgroup uint *tg_tok = (threadgroup uint *)(smem + meta_off);
@@ -2122,8 +2150,13 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         NSLog(@"FTQ Metal epilogue shader compilation: %@", error);
         return nil;
     }
-    st->applyDense = make_pipeline(dev, st->lib, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
-    st->applyMoe = make_pipeline(dev, st->lib, @"ep_apply_moe", 256u);
+    st->libFast = [dev newLibraryWithSource:src options:[MTLCompileOptions new] error:&error];
+    if (!st->libFast) {
+        NSLog(@"FTQ Metal epilogue fast shader compilation: %@", error);
+        return nil;
+    }
+    st->applyDense = make_pipeline(dev, st->libFast, @"ep_apply_dense", 256u); /* dispatched as 64 x 4 */
+    st->applyMoe = make_pipeline(dev, st->libFast, @"ep_apply_moe", 256u);
     st->applyFwhtDense = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
     st->applyFwhtMoeSorted = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
     st->applyFwhtMoePairs = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
@@ -2198,16 +2231,16 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, EpPipe
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
         id null = [NSNull null];
         Pipeline p[13] = {
-            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s4", v),
-            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s8", v),
-            make_specialized(dev, st->lib, @"ep_dense_f32_m1_s16", v),
-            make_specialized(dev, st->lib, @"ep_dense_f32_m8", v),
-            st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_gemm_mma", v) : nil,
+            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v),
+            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v),
+            make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s16", v),
+            make_specialized(dev, st->libFast, @"ep_dense_f32_m8", v),
+            st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_gemm_mma", v) : nil,
             make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v),
-            make_specialized(dev, st->lib, @"ep_moe_gemv_s4", v),
-            make_specialized(dev, st->lib, @"ep_moe_gemv_s8", v),
-            make_specialized(dev, st->lib, @"ep_moe_gemv_s16", v),
-            st->mmaTgMemOk ? make_specialized(dev, st->lib, @"ep_moe_grouped_mma", v) : nil,
+            make_specialized(dev, st->libFast, @"ep_moe_gemv_s4", v),
+            make_specialized(dev, st->libFast, @"ep_moe_gemv_s8", v),
+            make_specialized(dev, st->libFast, @"ep_moe_gemv_s16", v),
+            st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_moe_grouped_mma", v) : nil,
             make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v),
             make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v),
             make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v),
