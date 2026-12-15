@@ -14,13 +14,13 @@ Concise benchmark suite comparing FTQ against bpw-equivalent GGUF quantization f
 
 ## Recorded Baseline Snapshot (README Charts)
 
-Raw captures live in [`benchmarks/results/`](results/) (`FTQ @ 10b23c2`, `llama.cpp @ c733ea89f`, `GPU-EXACT`, Gaussian weights, Hadamard OFF, `--prefill 512 --cold-mb 256 --iters 5 --threads 4`):
+Raw captures live in [`benchmarks/results/`](results/) (`llama.cpp @ 227485738`, `GPU-EXACT`, Gaussian weights, Hadamard OFF, `--prefill 512 --cold-mb 256 --iters 10 --threads 4`, with `--iters 20` on M5 Ultra `qwen4`):
 - [`results/cuda_pro6000_qwen4.txt`](results/cuda_pro6000_qwen4.txt) & [`results/cuda_pro6000_inkling2.txt`](results/cuda_pro6000_inkling2.txt) — NVIDIA RTX PRO 6000 Blackwell (`sm_120`, CUDA 12.9, `GGML_CUDA_FTQ_W8A8=1`):
-  - `qwen4`: **`-53.8%` geomean weight MSE (`2.17×` lower MSE, `+3.36 dB` mean dSQNR)**, `-38.4%` geomean layer L2 error, `0.66x` Decode / `1.03x` Prefill geomean speedup.
-  - `inkling2-mini` (`K=1152`): **`-33.8%` geomean weight MSE (`1.51×` lower MSE, `+1.79 dB` mean dSQNR)**, `-37.8%` geomean layer L2 error, `0.59x` Decode / `0.98x` Prefill geomean speedup.
+  - `qwen4`: **`-53.8%` geomean weight MSE (`2.17×` lower MSE, `+3.36 dB` mean dSQNR)**, `-38.4%` geomean layer L2 error, `0.67x` Decode / `1.06x` Prefill geomean speedup.
+  - `inkling2-mini` (`K=1152`): **`-33.8%` geomean weight MSE (`1.51×` lower MSE, `+1.79 dB` mean dSQNR)**, `-37.8%` geomean layer L2 error, `0.60x` Decode / `1.02x` Prefill geomean speedup.
 - [`results/metal_m5ultra_qwen4.txt`](results/metal_m5ultra_qwen4.txt) & [`results/metal_m5ultra_inkling2.txt`](results/metal_m5ultra_inkling2.txt) — Apple M5 Ultra (Metal 4):
-  - `qwen4`: `-53.8%` geomean weight MSE, `0.82x` Decode / `0.95x` Prefill geomean speedup.
-  - `inkling2-mini`: `-33.8%` geomean weight MSE, `0.86x` Decode / `1.00x` Prefill geomean speedup.
+  - `qwen4`: `-53.8%` geomean weight MSE, `0.87x` Decode / `1.14x` Prefill geomean speedup.
+  - `inkling2-mini`: `-33.8%` geomean weight MSE, `0.92x` Decode / `1.04x` Prefill geomean speedup.
 - Charts are regenerated directly from `benchmarks/results/` via:
   ```bash
   python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets

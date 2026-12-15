@@ -10,6 +10,13 @@
 #include <limits>
 
 int ftq_test_metal_suite(void) {
+    if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
+        if (std::strcmp(sec, "15f") == 0) {
+            extern int ftq_test_metal_interop(void);
+            CHECK(ftq_test_metal_interop() == 0, "Metal fast section gate");
+            return 0;
+        }
+    }
     ftq::ThreadPool pool(4);
     const uint32_t R = 128, C = 256;
     std::vector<float> W, x;

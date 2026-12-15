@@ -130,7 +130,7 @@ struct PfRowW8 {
 
 template<int FB>
 __device__ __forceinline__ uint32_t pf_add_fine_sat127(
-    uint32_t c_i8x4, FineRowWords fr, unsigned t, const PfRowW8 &rd) {
+    uint32_t c_i8x4, FineRowWords fr, unsigned t, const PfRowW8 &rd, const uint32_t *sm_fine4 = nullptr) {
     static_assert(FB == 1 || FB == 2, "register fine-bit arithmetic covers FB 1 and 2");
     const unsigned bits = (FB == 1) ? ((fr.one >> (4u * t)) & 15u) : ((fr.two >> (8u * t)) & 0xFFu);
     if (rd.fine_i8_ok) {
@@ -138,6 +138,8 @@ __device__ __forceinline__ uint32_t pf_add_fine_sat127(
         if constexpr (FB == 1) {
             const uint32_t m = ((bits * 0x00204081u) & 0x01010101u) * 255u;
             fine = rd.f_neg1_4 ^ (m & rd.f_xor1_4);
+        } else if (sm_fine4 != nullptr) {
+            fine = sm_fine4[bits];
         } else {
             const uint32_t m0 = (((bits & 0x55u) * 0x00041041u) & 0x01010101u) * 255u;
             const uint32_t m1 = ((((bits >> 1) & 0x55u) * 0x00041041u) & 0x01010101u) * 255u;
@@ -206,7 +208,8 @@ __device__ __forceinline__ PfRowW8 pf_make_row_w8(const Weights &w, unsigned tr)
 template<int NC, int FB>
 __device__ __forceinline__ void pf_w8_rows(uint32_t w_lane, const PfRowW8 &rd, FineRowWords fr0, FineRowWords fr1,
                                            const uint16_t *lut, unsigned lut_shift, unsigned lut_mask,
-                                           unsigned gid, unsigned t, uint32_t &o0, uint32_t &o1) {
+                                           unsigned gid, unsigned t, uint32_t &o0, uint32_t &o1,
+                                           const uint32_t *sm_fine4 = nullptr) {
     unsigned s0_lo = 0u, s0_hi = 0u, s1_lo = 0u, s1_hi = 0u;
     extract_state_pair_warp_t<NC>(w_lane, rd.nc, rd.n_coarse, 8u * gid + 2u * t, s0_lo, s0_hi);
     extract_state_pair_warp_t<NC>(w_lane, rd.nc, rd.n_coarse, 8u * (gid + 8u) + 2u * t, s1_lo, s1_hi);
@@ -220,12 +223,12 @@ __device__ __forceinline__ void pf_w8_rows(uint32_t w_lane, const PfRowW8 &rd, F
         const uint32_t c0 = lk(s0_lo) | (lk(s0_hi) << 16);
         const uint32_t c1 = lk(s1_lo) | (lk(s1_hi) << 16);
         if constexpr (FB == 0) {
-            (void)fr0; (void)fr1;
+            (void)fr0; (void)fr1; (void)sm_fine4;
             o0 = c0;
             o1 = c1;
         } else {
-            o0 = pf_add_fine_sat127<FB>(c0, fr0, t, rd);
-            o1 = pf_add_fine_sat127<FB>(c1, fr1, t, rd);
+            o0 = pf_add_fine_sat127<FB>(c0, fr0, t, rd, sm_fine4);
+            o1 = pf_add_fine_sat127<FB>(c1, fr1, t, rd, sm_fine4);
         }
     } else {
         /* FB 3..6 and dynamic FB: already register-only in the shared helper. */
@@ -242,7 +245,8 @@ __device__ __forceinline__ void pf_w8_rows(uint32_t w_lane, const PfRowW8 &rd, F
 template<int NC, int FB>
 __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 &rd, const uint16_t *lut,
                                               unsigned lut_shift, unsigned lut_mask, unsigned lane, unsigned gid,
-                                              unsigned t, uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
+                                              unsigned t, uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3,
+                                              const uint32_t *sm_fine4 = nullptr) {
     constexpr unsigned N_C = unsigned(NC >> 1);
     constexpr unsigned TW = N_C + 8u * unsigned(FB);
     constexpr unsigned TW2 = TW * 2u;
@@ -296,11 +300,11 @@ __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 
                 fr1.one = (fetch_span(lo_tag, hi_tag, f + ((gid + 8u) >> 1)) >> sh) & 0xffffu;
             }
         }
-        pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1);
+        pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1, sm_fine4);
     };
     tile(std::integral_constant<unsigned, N_C>{}, std::integral_constant<unsigned, TW>{}, v0, N_C, a0, a1);
     const uint32_t w_lane1 = fetch_span(
-        std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW2>{}, min(TW + lane, TW2 - 1u));
+        std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N_C>{}, min(TW + lane, TW + N_C - 1u));
     tile(std::integral_constant<unsigned, TW + N_C>{}, std::integral_constant<unsigned, TW2>{}, w_lane1, TW + N_C, a2, a3);
 }
 
@@ -308,7 +312,7 @@ __device__ __forceinline__ void pf_w8_pair_2x(const uint32_t *w0, const PfRowW8 
 template<int NC, int FB>
 __device__ __forceinline__ void pf_w8_tile(const uint32_t *words, const PfRowW8 &rd, const uint16_t *lut,
                                            unsigned lut_shift, unsigned lut_mask, unsigned lane, unsigned gid,
-                                           unsigned t, uint32_t &o0, uint32_t &o1) {
+                                           unsigned t, uint32_t &o0, uint32_t &o1, const uint32_t *sm_fine4 = nullptr) {
     const uint32_t w_lane = load_coarse_word_warp_t<NC>(words, rd.n_coarse, lane);
     FineRowWords fr0{}, fr1{};
     if constexpr (FB != 0) {
@@ -318,14 +322,15 @@ __device__ __forceinline__ void pf_w8_tile(const uint32_t *words, const PfRowW8 
             fr1 = load_fine_row_warp_t<FB, false>(fw, rd.fb, gid + 8u, t >= 2u);
         }
     }
-    pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1);
+    pf_w8_rows<NC, FB>(w_lane, rd, fr0, fr1, lut, lut_shift, lut_mask, gid, t, o0, o1, sm_fine4);
 }
 
 /* One m16n8k32 A fragment = FTQ tiles (tc2, tc2 + 1) of a 16-row tile row. */
 template<int NC, int FB>
 __device__ __forceinline__ void pf_w8_k32(const PfRowW8 &rd, unsigned tc2, unsigned tiles, const uint16_t *lut,
                                           unsigned lut_shift, unsigned lut_mask, unsigned lane, unsigned gid,
-                                          unsigned t, uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
+                                          unsigned t, uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3,
+                                          const uint32_t *sm_fine4 = nullptr) {
     const uint32_t *w0 = rd.words + size_t(tc2) * rd.tw;
     const bool two = (tc2 + 1u < tiles);
     if constexpr (NC > 0 && FB >= 0 && (2 * (NC / 2 + 8 * FB)) <= 96) {
@@ -333,14 +338,14 @@ __device__ __forceinline__ void pf_w8_k32(const PfRowW8 &rd, unsigned tc2, unsig
             if constexpr (NC == 32 && FB == 0) {
                 decode_w8_tile_pair_2x_nc32_fb0(w0, lut, lut_shift, lut_mask, lane, gid, t, a0, a1, a2, a3);
             } else {
-                pf_w8_pair_2x<NC, FB>(w0, rd, lut, lut_shift, lut_mask, lane, gid, t, a0, a1, a2, a3);
+                pf_w8_pair_2x<NC, FB>(w0, rd, lut, lut_shift, lut_mask, lane, gid, t, a0, a1, a2, a3, sm_fine4);
             }
             return;
         }
     }
-    pf_w8_tile<NC, FB>(w0, rd, lut, lut_shift, lut_mask, lane, gid, t, a0, a1);
+    pf_w8_tile<NC, FB>(w0, rd, lut, lut_shift, lut_mask, lane, gid, t, a0, a1, sm_fine4);
     if (two) {
-        pf_w8_tile<NC, FB>(w0 + rd.tw, rd, lut, lut_shift, lut_mask, lane, gid, t, a2, a3);
+        pf_w8_tile<NC, FB>(w0 + rd.tw, rd, lut, lut_shift, lut_mask, lane, gid, t, a2, a3, sm_fine4);
     } else {
         a2 = 0u;
         a3 = 0u;
@@ -368,6 +373,7 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
     static_assert(M_TILE == 32 || M_TILE == 64, "M_TILE must be 32 or 64");
     constexpr int N_CHUNKS = M_TILE / 8;
     alignas(16) __shared__ uint16_t lut_signed[FTQ_LUT_MAX_ENTRIES * 4u];
+    alignas(16) __shared__ uint32_t sm_fine4[(NC > 0 && FB == 2) ? 256 : 1];
     alignas(16) __shared__ uint32_t sm_b[2][M_TILE][16];
     __shared__ float *sm_y_ptrs[M_TILE];
     __shared__ float sm_x_scales[M_TILE];
@@ -426,6 +432,17 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
             lut_signed[(m << 2) | 3u] = pack_i8x2(-qa, -qb);
         }
     }
+    if constexpr (NC > 0 && FB == 2) {
+        const int hs = __float2int_rn(w.fixed.fine_delta * 32.0f);
+        const int f0 = (-3 + 2 * int(tid & 3u)) * hs;
+        const int f1 = (-3 + 2 * int((tid >> 2) & 3u)) * hs;
+        const int f2 = (-3 + 2 * int((tid >> 4) & 3u)) * hs;
+        const int f3 = (-3 + 2 * int((tid >> 6) & 3u)) * hs;
+        sm_fine4[tid] = uint32_t(uint8_t(int8_t(f0))) |
+                        (uint32_t(uint8_t(int8_t(f1))) << 8) |
+                        (uint32_t(uint8_t(int8_t(f2))) << 16) |
+                        (uint32_t(uint8_t(int8_t(f3))) << 24);
+    }
     if (tid < td.count) {
         const uint32_t pos = td.pair_begin + tid;
         const uint32_t p = d_pair_ids[pos];
@@ -483,12 +500,13 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_w8a8_mma_fast_kernel(
             if (active_n) {
                 const unsigned tc_beg = k0 >> 4;
                 const unsigned tc_end = min(tiles, tc_beg + 4u);
+                const uint32_t *f4_ptr = (NC > 0 && FB == 2) ? sm_fine4 : nullptr;
                 for (unsigned tc2 = tc_beg; tc2 < tc_end; tc2 += 2u) {
                     uint32_t g0, g1, g2, g3;
-                    pf_w8_k32<NC, FB>(rg, tc2, tiles, lut_signed, w.lut_shift, w.lut_mask, lane, gid, t, g0, g1, g2, g3);
+                    pf_w8_k32<NC, FB>(rg, tc2, tiles, lut_signed, w.lut_shift, w.lut_mask, lane, gid, t, g0, g1, g2, g3, f4_ptr);
                     uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
                     if constexpr (PackedGlu) {
-                        pf_w8_k32<NC, FB>(ru, tc2, tiles, lut_signed, w.lut_shift, w.lut_mask, lane, gid, t, u0, u1, u2, u3);
+                        pf_w8_k32<NC, FB>(ru, tc2, tiles, lut_signed, w.lut_shift, w.lut_mask, lane, gid, t, u0, u1, u2, u3, f4_ptr);
                     }
                     const unsigned ck = tc2 - tc_beg; /* 0 or 2: chunk holding k 0..15 of this k32 step */
                     const unsigned c0 = ((ck ^ b_sw) << 2) + t;

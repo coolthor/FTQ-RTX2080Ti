@@ -156,7 +156,8 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
     double worst_dense = 0.0, worst_moe_f32 = 0.0, worst_moe_f16 = 0.0;
 
     const uint32_t R = 64u, K = 64u, TOPK = 2u;
-    for (uint16_t q3 : {(uint16_t)27u, (uint16_t)44u, (uint16_t)64u}) {
+    for (uint16_t q3 : {(uint16_t)16u, (uint16_t)27u, (uint16_t)32u, (uint16_t)36u,
+                        (uint16_t)44u, (uint16_t)52u, (uint16_t)60u, (uint16_t)64u}) {
         /* [0] up, [1] gate (same LUT kind -> own_b = false), [2] gate (other LUT kind -> own_b = true) */
         EpTensors set;
         if (ep_make_dense(ctx, pool, R, K, 0u, 70u + q3, q3, FTQ_LUT_DEFAULT, set) != 0 ||
@@ -170,8 +171,13 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                 auto tv = h.view();
                 MCHECK(tv.fmt.rate_q3 == q3 && (tv.fmt.flags & FTQ_FLAG_VAR_RATE) == 0u, "15f static-rate tensor");
             }
+            if (q3 == 16u) MCHECK(rs.nc == 32u && rs.fine_bits == 0u, "15f q3=16 -> nc=32, fb=0");
             if (q3 == 27u) MCHECK(rs.nc != 32u && rs.fine_bits == 1u, "15f q3=27 -> nc != 32, fine_bits = 1");
+            if (q3 == 32u) MCHECK(rs.nc == 32u && rs.fine_bits == 2u, "15f q3=32 -> nc=32, fb=2");
+            if (q3 == 36u) MCHECK(rs.nc == 40u && rs.fine_bits == 2u, "15f q3=36 -> nc=40, fb=2");
             if (q3 == 44u) MCHECK(rs.fine_bits == 3u, "15f q3=44 -> fine_bits = 3");
+            if (q3 == 52u) MCHECK(rs.fine_bits == 4u, "15f q3=52 -> fine_bits = 4");
+            if (q3 == 60u) MCHECK(rs.fine_bits == 5u, "15f q3=60 -> fine_bits = 5");
             if (q3 == 64u) MCHECK(rs.fine_bits == 6u, "15f q3=64 -> fine_bits = 6");
         }
 
@@ -229,7 +235,7 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         }
 
         /* ---- MoE: uniform 2-slot tables over the shared-LUT encodings (gate table = slots rotated by one) ---- */
-        if (q3 != 64u) {
+        {
             std::vector<ftq::OwnedTensor> slots = {set.host[0], set.host[1]};
             const uint32_t NS = (uint32_t)slots.size();
             std::vector<id<MTLBuffer>> keep;
@@ -247,6 +253,7 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
             };
             for (const MCase &cs : mcases) {
                 for (uint32_t T : {1u, 12u, 24u}) {
+                    if (q3 == 64u && T > 1u) continue;
                     for (uint32_t f16 : {0u, (uint32_t)FTQ_GEMM_ALLOW_FP16}) {
                         for (int force = 0; force < ((f16 && T > 1u) ? 2 : 1); ++force) {
                             /* k = 0 -> slot 0 and k = 1 -> slot 1 for every token (m_len = T per slot). */
@@ -313,8 +320,8 @@ int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
         }
         for (ftq_metal_tensor *t : set.dev) ftq_metal_tensor_destroy(t);
     }
-    std::printf("[INFO] 15f. q3=27/44/64 fused epilogue (nc!=32 const LUT, fb=3, fb=6): dense GLU own_b=0/1 + bias "
-                "M=1/6 max rel_err %.2e; MoE T=1/12/24 (m_len=12/24) F32 %.2e, FP16 grouped %.2e verified\n",
+    std::printf("[INFO] 15f. fb=0..6 (q3=16/27/32/36/44/52/60/64) fused epilogue: dense GLU own_b=0/1 + bias "
+                "M=1/6 max rel_err %.2e; MoE T=1/12/24 F32 %.2e, FP16 grouped %.2e verified\n",
                 worst_dense, worst_moe_f32, worst_moe_f16);
     return 0;
 }
@@ -2674,6 +2681,14 @@ int ftq_test_metal_interop(void) {
         MCHECK(ftq_metal_create_with_device((__bridge void *)dev, &ctx) == FTQ_OK && ctx != nullptr,
                "create_with_device valid MTLDevice");
         MCHECK(ftq_metal_device(ctx) == (__bridge void *)dev, "ftq_metal_device returns same MTLDevice");
+
+        if (const char *sec = std::getenv("FTQ_METAL_SECTION")) {
+            if (std::strcmp(sec, "15f") == 0) {
+                int rc = ep_run_section15f(dev, ctx);
+                ftq_metal_destroy(ctx);
+                return rc;
+            }
+        }
 
         /* Deterministic test weights and activations */
         const uint32_t R = 17u, C = 19u, PR = 128u, PC = 128u, B = 4u;

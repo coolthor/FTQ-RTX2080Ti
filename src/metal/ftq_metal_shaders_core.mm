@@ -208,15 +208,10 @@ inline void load_tile_row_states_planned(device const uint *tile, uint r, uint h
         uint w2 = simd_shuffle(my_w0, half_base | uint(rp.w2_idx));
         ring_window_states(w0, w1, w2, rp.shift, nc, st);
     } else if (nc <= 48u) {
-        uint words = nc >> 1;
-        uint my_w0 = tile[r];
-        uint my_w1 = (16u + r < words) ? tile[16u + r] : 0u;
-        auto pick = [&](uchar idx) -> uint {
-            uint lo = simd_shuffle(my_w0, half_base | (uint(idx) & 15u));
-            uint hi = simd_shuffle(my_w1, half_base | (uint(idx) & 15u));
-            return (idx < 16u) ? lo : hi;
-        };
-        ring_window_states(pick(rp.w0_idx), pick(rp.w1_idx), pick(rp.w2_idx), rp.shift, nc, st);
+        uint w0 = tile[rp.w0_idx];
+        uint w1 = tile[rp.w1_idx];
+        uint w2 = tile[rp.w2_idx];
+        ring_window_states(w0, w1, w2, rp.shift, nc, st);
     } else {
         #pragma unroll
         for (uint p = 0; p < 8u; ++p) st[p] = ring_state(tile, r, p, nc);
@@ -766,7 +761,7 @@ inline GemvRowAcc gemv_row_acc_zero() {
 }
 
 inline bool gemv_fine_factored(uint fb, bool fb_static) {
-    return fb_static && (fb == 1u || fb == 3u);
+    return fb_static && (fb != 0u && fb != 2u);
 }
 
 inline float gemv_row_acc_finish(thread const GemvRowAcc &a, uint fb, bool fb_static, float fine_delta) {
@@ -806,8 +801,7 @@ inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
     }
     bool factored = gemv_fine_factored(fb, fb_static);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
-    // hf: fb == 3 2-bit plane dot; hs: 1-bit plane signed dot.
-    float2 hc(0.0f), hf(0.0f), hs(0.0f);
+    float2 hc(0.0f), hf(0.0f), hf2(0.0f), hs(0.0f);
     #pragma unroll
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
@@ -838,17 +832,41 @@ inline void eval_tile_row_acc_f32(device const uint *tile, LutPtr lut2,
         if (fb == 1u) {
             a.f = fma(0.5f, hs.x + hs.y, a.f);
         } else {
-            // fb == 3 measured faster with its plane dots in a second pass (fb == 1 inside the coarse pass).
-            #pragma unroll
-            for (uint p = 0u; p < 8u; ++p) {
-                float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-                uint w2 = f2_w >> (4u * p);
-                hf = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf);
-                hs += signed_bit_pair(f1_m >> (2u * p), xp);
-            }
             float4 xs4 = (xv[0] + xv[1]) + (xv[2] + xv[3]);
             float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
-            a.f += fma(-1.5f, xs, hf.x + hf.y) + 2.0f * (hs.x + hs.y);
+            if (fb & 4u) {
+                #pragma unroll
+                for (uint p = 0u; p < 8u; ++p) {
+                    float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                    uint b = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                    hf = fma(float2(uint2(b, b >> 4u) & 15u), xp, hf);
+                    if (fb == 5u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+                    if (fb == 6u) {
+                        uint w2 = f2_w >> (4u * p);
+                        hf2 = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf2);
+                    }
+                }
+                if (fb == 4u) {
+                    a.f += fma(-7.5f, xs, hf.x + hf.y);
+                } else if (fb == 5u) {
+                    a.f += fma(-7.5f, xs, hf.x + hf.y) + 8.0f * (hs.x + hs.y);
+                } else {
+                    a.f += fma(-31.5f, xs, hf.x + hf.y) + 16.0f * (hf2.x + hf2.y);
+                }
+            } else {
+                #pragma unroll
+                for (uint p = 0u; p < 8u; ++p) {
+                    float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+                    uint w2 = f2_w >> (4u * p);
+                    hf = fma(float2(uint2(w2, w2 >> 2u) & 3u), xp, hf);
+                    if (fb == 3u) hs += signed_bit_pair(f1_m >> (2u * p), xp);
+                }
+                if (fb == 2u) {
+                    a.f += fma(-1.5f, xs, hf.x + hf.y);
+                } else {
+                    a.f += fma(-1.5f, xs, hf.x + hf.y) + 2.0f * (hs.x + hs.y);
+                }
+            }
         }
     }
 }

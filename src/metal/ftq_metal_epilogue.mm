@@ -310,29 +310,29 @@ inline float ep_erf(float x) {
     float t = 1.0f / fma(0.3275911f, ax, 1.0f);
     float poly = t * fma(t, fma(t, fma(t, fma(t, 1.061405429f, -1.453152027f), 1.421413741f), -0.284496736f),
                          0.254829592f);
-    float r = 1.0f - poly * exp(-ax * ax);
+    float r = 1.0f - poly * precise::exp(-ax * ax);
     return copysign(r, x);
 }
 
 inline float ep_glu(uint op, float g, float u, float alpha, float limit) {
     switch (op) {
         case 1u:
-            return (g / (1.0f + exp(-g))) * u;
+            return (g / (1.0f + precise::exp(-g))) * u;
         case 2u:
-            return 0.5f * g * (1.0f + tanh(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
+            return 0.5f * g * (1.0f + precise::tanh(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
         case 3u:
             return 0.5f * g * (1.0f + ep_erf(g * 0.70710678118654752440f)) * u;
         case 4u:
             g = fmin(g, limit);
             u = fmax(fmin(u, limit), -limit);
-            return (g / (1.0f + exp(-g * alpha))) * (1.0f + u);
+            return (g / (1.0f + precise::exp(-g * alpha))) * (1.0f + u);
         case 5u:
             g = fmin(g, limit);
             u = fmax(fmin(u, limit), -limit);
-            return (g / (1.0f + exp(-g))) * u;
+            return (g / (1.0f + precise::exp(-g))) * u;
         case 6u: {
-            float act = (alpha * tanh(g * (1.0f / alpha))) * (1.0f / (1.0f + exp(-g)));
-            float lin = (limit > 0.0f) ? (limit * tanh(u * (1.0f / limit))) : u;
+            float act = (alpha * precise::tanh(g * (1.0f / alpha))) * (1.0f / (1.0f + precise::exp(-g)));
+            float lin = (limit > 0.0f) ? (limit * precise::tanh(u * (1.0f / limit))) : u;
             return act * lin;
         }
         default:
@@ -433,6 +433,7 @@ inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut
 // K loop. MoE decode keeps 6-bit keys on the shared loop: there the copy ran 15% faster with warm caches but
 // 2-12% slower with experts streaming from DRAM, which is the real decode case.
 constant constexpr uint kEpFbAny = 0xFFu;
+constant constexpr uint kEpFbFactored1 = 1u;
 constant constexpr uint kEpFbFactored = 6u;
 // Static keys with a ring-window coarse rate (nc != 32) read the half2 LUT straight from the constant address space
 // in the M=1 loops (CLUT): measured up to 3-17% faster on M5 Ultra than the 4 KB threadgroup copy, which stays
@@ -440,12 +441,14 @@ constant constexpr uint kEpFbFactored = 6u;
 inline bool ep_clut_key() { return !variable_rate && static_nc != 32u; }
 
 // Decode tile row r and accumulate its 16 weights against xv pair by pair (no materialised weight array) into hc
-// across tiles; at FBC == kEpFbFactored the fine plane accumulates sum(u * x) into hf instead.
+// across tiles; at kEpFbFactored the fine plane accumulates unsigned fine sums into hf (sum_x deducted once after
+// K-loop); at kEpFbFactored1 the signed 1-bit plane accumulates into hf without sum_x.
 template <uint FBC, typename LutPtr>
 inline void ep_fma_row16(device const uint *tile, LutPtr lut2, uint r, uint half_base,
                          uint prev_lane, uint nc, uint fb_rt, float delta, thread const RingRowPlan &rp, uint lshift,
                          uint lmask, thread const float4 *xv, thread float2 &hc, thread float2 &hf) {
-    const uint fb = (FBC == kEpFbAny) ? fb_rt : FBC;
+    const uint fb = (FBC == kEpFbAny) ? fb_rt
+                  : ((FBC == kEpFbFactored1) ? 1u : (variable_rate ? fb_rt : uint(static_fine_bits)));
     uint st[8];
     load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
     uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
@@ -464,9 +467,8 @@ inline void ep_fma_row16(device const uint *tile, LutPtr lut2, uint r, uint half
             f1_m = ((device const ushort *)plane)[r];
         }
     }
+    const bool factored = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
     float bias = fb ? float((1u << fb) - 1u) * 0.5f : 0.0f;
-    // Static rates fold the fine offset into constants; odd rates select between two offsets for the 1-bit plane
-    // (w = coarse + delta * u_lo + (bit ? hi_off : lo_off)), skipping its shift / OR / convert.
     const float lo_off = -bias * delta;
     const float hi_off = (float(1u << ((fb - 1u) & 31u)) - bias) * delta;
     #pragma unroll
@@ -474,7 +476,9 @@ inline void ep_fma_row16(device const uint *tile, LutPtr lut2, uint r, uint half
         uint h = st[p] * 0x61C88647u;
         float2 v = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
         float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
-        if (fb) {
+        if (FBC == kEpFbFactored1) {
+            hf += select(-xp, xp, bool2((f1_m & (1u << (2u * p))) != 0u, (f1_m & (2u << (2u * p))) != 0u));
+        } else if (fb && !factored) {
             uint2 u(0u);
             if (fb & 4u) {
                 uint w4 = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
@@ -490,8 +494,6 @@ inline void ep_fma_row16(device const uint *tile, LutPtr lut2, uint r, uint half
                     u |= (uint2(w1, w1 >> 1u) & 1u) << (fb & 6u);
                 }
                 v = fma(float2(u) - bias, delta, v);
-            } else if (FBC == kEpFbFactored) {
-                hf = fma(float2(u), xp, hf);
             } else {
                 float2 off(lo_off);
                 if (fb & 1u) {
@@ -503,12 +505,32 @@ inline void ep_fma_row16(device const uint *tile, LutPtr lut2, uint r, uint half
         }
         hc = fma(v, xp, hc);
     }
+    if (FBC == kEpFbFactored) {
+        #pragma unroll
+        for (uint p = 0u; p < 8u; ++p) {
+            float2 xp = (p & 1u) ? xv[p >> 1].zw : xv[p >> 1].xy;
+            uint2 u(0u);
+            if (fb & 4u) {
+                uint w4 = (p < 4u ? f4_lo : f4_hi) >> (8u * (p & 3u));
+                u = uint2(w4, w4 >> 4u) & 15u;
+            }
+            if (fb & 2u) {
+                uint w2 = f2_w >> (4u * p);
+                u |= (uint2(w2, w2 >> 2u) & 3u) << (fb & 4u);
+            }
+            if (fb & 1u) {
+                uint w1 = f1_m >> (2u * p);
+                u |= (uint2(w1, w1 >> 1u) & 1u) << (fb & 6u);
+            }
+            hf = fma(float2(u), xp, hf);
+        }
+    }
 }
 
 // Per-lane share of a factored row total: both half-SG lanes of row r carry half of -delta * bias * sum(x),
 // so the later lane r / r + 16 combine yields delta * (sum(u * x) - bias * sum(x)) over the SG's tiles.
 inline float ep_factored_fine(float2 hf, uint fb, float delta, float sum_x) {
-    return delta * fma(-0.25f * float((1u << fb) - 1u), sum_x, hf.x + hf.y);
+    return (fb == 1u) ? (0.5f * delta * (hf.x + hf.y)) : (delta * fma(-0.25f * float((1u << fb) - 1u), sum_x, hf.x + hf.y));
 }
 
 // Column c0 + r of x: lane r's share of the per-SG x sum used by factored fine planes.
@@ -557,15 +579,16 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, device const uint *ta, devic
                             uint r, uint half_base, uint prev_lane, uint k0, uint k_step,
                             thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
-    const bool fac = FBC == kEpFbFactored;
-    const bool fac_xb = glu && ea.x_shared == 0u && fac;
+    const bool fac_xs = (FBC == kEpFbFactored);
+    const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
+    const bool fac_xb = glu && ea.x_shared == 0u && fac_xs;
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
     float xsa = 0.0f, xsb = 0.0f;
     for (uint k = k0; k < ea.a_k_tiles; k += k_step) {
         uint c0 = k * 16u;
         float4 xv[4];
         ep_load_x16(xra, c0, ea.xa_limit, xv);
-        if (fac) xsa += ep_x_col(xra, c0, r, ea.xa_limit);
+        if (fac_xs) xsa += ep_x_col(xra, c0, r, ea.xa_limit);
         ep_fma_row16<FBC>(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa,
                           ep_lshift(ea.a_lshift), ep_lmask(ea.a_lmask), xv, ha, fa);
         if (glu) {
@@ -579,8 +602,8 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, device const uint *ta, devic
     }
     acc_a = ha.x + ha.y;
     acc_b = hb.x + hb.y;
-    if (fac) {
-        xsa = simd_sum(xsa);
+    if (fac_any) {
+        if (fac_xs) xsa = simd_sum(xsa);
         acc_a += ep_factored_fine(fa, fba, ra.fine_delta, xsa);
         if (glu) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta, fac_xb ? simd_sum(xsb) : xsa);
     }
@@ -624,7 +647,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
     uint tr = group.x;
 
     TileRowRate ra = rr_a[ea.a_tr_off + tr];
-    uint nca = ep_nc(ra.nc), fba = (FBC == kEpFbAny) ? ep_fb(ra.fine_bits) : FBC, swa = nca / 2u + 8u * fba;
+    uint nca = ep_nc(ra.nc), fba = (FBC == kEpFbFactored1) ? 1u : ep_fb(ra.fine_bits), swa = nca / 2u + 8u * fba;
     RingRowPlan rpa{};
     if (nca != 32u && nca <= 48u) rpa = make_ring_row_plan(r, nca);
     TileRowRate rb{};
@@ -633,7 +656,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
     if (glu) {
         rb = rr_b[ea.b_tr_off + tr];
         ncb = ep_nc(rb.nc);
-        fbb = (FBC == kEpFbAny) ? ep_fb(rb.fine_bits) : FBC;
+        fbb = (FBC == kEpFbFactored1) ? 1u : ep_fb(rb.fine_bits);
         swb = ncb / 2u + 8u * fbb;
         if (ncb != nca && ncb != 32u && ncb <= 48u) rpb = make_ring_row_plan(r, ncb);
     }
@@ -738,27 +761,27 @@ kernel void ep_dense_f32_kernel(device const uint *pay_a [[buffer(0)]], device c
                                 uint2 group [[threadgroup_position_in_grid]],
                                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     if (MB == 1u && ep_clut_key()) {
-        if (static_fine_bits == 3u) {
-            ep_dense_f32_impl<MB, NSG, 3u, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb, bias,
-                                                 gbias, y, ea, tgm, group, sg, lane);
+        if (static_fine_bits == 1u) {
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored1, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                             xa, xb, bias, gbias, y, ea, tgm, group, sg, lane);
+        } else if (static_fine_bits >= 4u) {
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                            xa, xb, bias, gbias, y, ea, tgm, group, sg, lane);
         } else {
             ep_dense_f32_impl<MB, NSG, kEpFbAny, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
                                                        bias, gbias, y, ea, tgm, group, sg, lane);
         }
     } else {
-        switch ((MB == 1u && !variable_rate) ? uint(static_fine_bits) : kEpFbAny) {
-            case 3u:
-                ep_dense_f32_impl<MB, NSG, 3u, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
-                                                      bias, gbias, y, ea, tgm, group, sg, lane);
-                break;
-            case kEpFbFactored:
-                ep_dense_f32_impl<MB, NSG, kEpFbFactored, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
-                                                                 xa, xb, bias, gbias, y, ea, tgm, group, sg, lane);
-                break;
-            default:
-                ep_dense_f32_impl<MB, NSG, kEpFbAny, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
-                                                            bias, gbias, y, ea, tgm, group, sg, lane);
-                break;
+        const uint key_fb = (MB == 1u && !variable_rate) ? uint(static_fine_bits) : 0u;
+        if (key_fb == 1u) {
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored1, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                              xa, xb, bias, gbias, y, ea, tgm, group, sg, lane);
+        } else if (key_fb >= 4u) {
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                             xa, xb, bias, gbias, y, ea, tgm, group, sg, lane);
+        } else {
+            ep_dense_f32_impl<MB, NSG, kEpFbAny, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
+                                                        bias, gbias, y, ea, tgm, group, sg, lane);
         }
     }
 }
@@ -913,8 +936,7 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
     }
 }
 
-// MoE decode K loop: per-lane dots of the A and B (GLU only) tile rows of one routed pair over tiles k0, k0 + k_step,
-// ... (FBC is never kEpFbFactored here; see kEpFbAny).
+// MoE decode K loop: per-lane dots of the A and B (GLU only) tile rows of one routed pair over tiles k0, k0 + k_step.
 template <uint FBC, typename LutPtr>
 inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, device const uint *ta, device const uint *tb,
                        thread const TileRowRate &ra, thread const TileRowRate &rb, uint nca, uint ncb, uint fba,
@@ -922,19 +944,29 @@ inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, device const uint *ta, device con
                        uint lsb, uint lmb, device const float *x_src, uint valid_cols, uint k_tiles, bool glu, uint r,
                        uint half_base, uint prev_lane, uint k0, uint k_step, thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
-    float2 ha(0.0f), hb(0.0f), unused(0.0f);
+    const bool fac_xs = (FBC == kEpFbFactored);
+    const bool fac_any = (FBC == kEpFbFactored || FBC == kEpFbFactored1);
+    float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
+    float xsa = 0.0f;
     for (uint k = k0; k < k_tiles; k += k_step) {
+        uint c0 = k * 16u;
         float4 xv[4];
-        ep_load_x16(x_src, k * 16u, valid_cols, xv);
+        ep_load_x16(x_src, c0, valid_cols, xv);
+        if (fac_xs) xsa += ep_x_col(x_src, c0, r, valid_cols);
         ep_fma_row16<FBC>(ta + ulong(k) * swa, l2a, r, half_base, prev_lane, nca, fba, ra.fine_delta, rpa, lsa, lma,
-                          xv, ha, unused);
+                          xv, ha, fa);
         if (glu) {
             ep_fma_row16<FBC>(tb + ulong(k) * swb, l2b, r, half_base, prev_lane, ncb, fbb, rb.fine_delta, rpb, lsb,
-                              lmb, xv, hb, unused);
+                              lmb, xv, hb, fbs);
         }
     }
     acc_a = ha.x + ha.y;
     acc_b = hb.x + hb.y;
+    if (fac_any) {
+        if (fac_xs) xsa = simd_sum(xsa);
+        acc_a += ep_factored_fine(fa, fba, ra.fine_delta, xsa);
+        if (glu) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta, xsa);
+    }
 }
 
 // Fused MoE decode GEMV + epilogue (unrotated tables): 16 output rows per TG, one routed pair per TG row,
@@ -992,7 +1024,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     uint tra = ep.a_tr_off + group.x;
     TileRowRate ra = rr_a[sa.row_rates_off_elems + tra];
     uint nca = ep_nc(sa.is_var ? ra.nc : sa.nc);
-    uint fba = (FBC == kEpFbAny) ? ep_fb(sa.is_var ? ra.fine_bits : sa.fine_bits) : FBC;
+    uint fba = (FBC == kEpFbFactored1) ? 1u : ep_fb(sa.is_var ? ra.fine_bits : sa.fine_bits);
     RingRowPlan rpa{};
     if (nca != 32u && nca <= 48u) rpa = make_ring_row_plan(r, nca);
     TileRowRate rb{};
@@ -1002,7 +1034,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     if (glu) {
         rb = rr_b[sb.row_rates_off_elems + trb];
         ncb = ep_nc(sb.is_var ? rb.nc : sb.nc);
-        fbb = (FBC == kEpFbAny) ? ep_fb(sb.is_var ? rb.fine_bits : sb.fine_bits) : FBC;
+        fbb = (FBC == kEpFbFactored1) ? 1u : ep_fb(sb.is_var ? rb.fine_bits : sb.fine_bits);
         if (ncb != nca && ncb != 32u && ncb <= 48u) rpb = make_ring_row_plan(r, ncb);
     }
     device const uint *ta = blob_a + sa.payload_off_words + ra.word_offset;
@@ -1065,24 +1097,27 @@ kernel void ep_moe_gemv_kernel(device const uint *blob_a [[buffer(0)]], device c
                                uint2 group [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     if (ep_clut_key()) {
-        if (static_fine_bits == 3u) {
-            ep_moe_gemv_impl<NSG, 3u, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b, slots_b,
-                                            ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
+        if (static_fine_bits == 1u) {
+            ep_moe_gemv_impl<NSG, kEpFbFactored1, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                        slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
+        } else if (static_fine_bits >= 4u) {
+            ep_moe_gemv_impl<NSG, kEpFbFactored, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                       slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
         } else {
             ep_moe_gemv_impl<NSG, kEpFbAny, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
                                                   slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
         }
     } else {
-        switch (!variable_rate ? uint(static_fine_bits) : kEpFbAny) {
-            case 3u:
-                ep_moe_gemv_impl<NSG, 3u, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                 slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
-                break;
-            default:
-                ep_moe_gemv_impl<NSG, kEpFbAny, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                       slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg,
-                                                       lane);
-                break;
+        const uint key_fb = !variable_rate ? uint(static_fine_bits) : 0u;
+        if (key_fb == 1u) {
+            ep_moe_gemv_impl<NSG, kEpFbFactored1, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                         slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
+        } else if (key_fb >= 4u) {
+            ep_moe_gemv_impl<NSG, kEpFbFactored, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                        slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
+        } else {
+            ep_moe_gemv_impl<NSG, kEpFbAny, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                   slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm, group, sg, lane);
         }
     }
 }
@@ -2175,6 +2210,7 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
         NSError *terr = nil;
         st->libTensor = [dev newLibraryWithSource:tsrc options:topts error:&terr];
         if (!st->libTensor) {
+            NSLog(@"FTQ Metal epilogue tensor shader compilation with Safe math failed (%@), retrying with default math options", terr);
             MTLCompileOptions *fallback_opts = [MTLCompileOptions new];
             fallback_opts.languageVersion = (MTLLanguageVersion)(4u << 16);
             terr = nil;

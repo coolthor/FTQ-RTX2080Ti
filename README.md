@@ -45,9 +45,9 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
   <img alt="Decode and Prefill speedup vs GGUF on RTX PRO 6000 CUDA and Apple M5 Ultra Metal" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
 </picture>
 
-- **Competitive Low-Bit Prefill (`M=512`)**: On **RTX PRO 6000 Blackwell (`CUDA`, `W8A8=ON`)**, FTQ hits **`1.03×` 17-type geomean prefill speedup** (`1.04×–1.17×` across `IQ2_XXS`–`Q2_K`, `0.73×–0.90×` at `4.25–6.5 bpw`). On **Apple M5 Ultra (`Metal`)**, FTQ averages **`0.95×`** prefill (`1.43×` vs `IQ3_XXS`, `1.11×` vs `IQ2_XXS`).
-- **Decode Tradeoff (`M=1`)**: Stateful trellis decoding currently runs at **`0.82×` geomean on Apple M5 Ultra Metal** (up to `1.18×` vs `IQ3_S`) and **`0.66×` geomean on RTX PRO 6000 CUDA** relative to `ggml`'s per-format MMVQ kernels, trading modest decode ALU overhead for substantially higher rate-distortion accuracy and 0.125-bpw flexibility.
-- *Methodology*: Cold-VRAM latency (`256 MiB` flush, min of 5 iterations) over core-layer forward graphs scaled by model layer schedules (`FTQ @ 10b23c2`, `llama.cpp @ c733ea89f`). Full 17-type tables and commands live in [benchmarks/README.md](benchmarks/README.md).
+- **Fast Low-Bit & Competitive Prefill (`M=512`)**: On **Apple M5 Ultra (`Metal`)**, FTQ averages **`1.14×` 17-type geomean prefill speedup** on Qwen4 (`1.01×–1.52×` across all 17 formats) and **`1.04×`** on Inkling-2-Mini. On **RTX PRO 6000 Blackwell (`CUDA`, `W8A8=ON`)**, FTQ hits **`1.06×`** geomean prefill on Qwen4 (`1.03×–1.17×` across `IQ2_XXS`–`Q2_K`, `0.74×–0.95×` at `4.25–6.5 bpw`) and **`1.02×`** on Inkling-2-Mini.
+- **Decode Tradeoff (`M=1`)**: Stateful trellis decoding runs at **`0.87×` geomean on Apple M5 Ultra Metal (`qwen4`) / `0.92×` (`inkling2-mini`)** (up to `1.02×` on `qwen4` / `1.33×` on `inkling2-mini`) and **`0.67×` (`qwen4`) / `0.60×` (`inkling2-mini`) on RTX PRO 6000 CUDA** relative to `ggml`'s per-format MMVQ kernels, trading modest decode ALU overhead for substantially higher rate-distortion accuracy and 0.125-bpw flexibility.
+- *Methodology*: Cold-VRAM latency (`256 MiB` flush, min of 10 iterations; 20 on M5 Ultra `qwen4`) over core-layer forward graphs scaled by model layer schedules (`llama.cpp @ 227485738`). Full 17-type tables and commands live in [benchmarks/README.md](benchmarks/README.md).
 
 ---
 

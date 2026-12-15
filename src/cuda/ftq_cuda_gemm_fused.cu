@@ -195,12 +195,20 @@ static __device__ __forceinline__ void load_x2_tile(
     }
 }
 
+static __device__ __forceinline__ float tile_sum_x(const float2 (&x2)[8]) {
+    return ((x2[0].x + x2[0].y) + (x2[1].x + x2[1].y)) +
+           ((x2[2].x + x2[2].y) + (x2[3].x + x2[3].y)) +
+           ((x2[4].x + x2[4].y) + (x2[5].x + x2[5].y)) +
+           ((x2[6].x + x2[6].y) + (x2[7].x + x2[7].y));
+}
+
 template<int FB_STATIC>
 static __device__ __forceinline__ void dot_tile_x2(
     const float2 (&x2)[8], const uint32_t *lut_h2,
     const unsigned (&states)[8], Planes planes, unsigned fb,
     unsigned lut_shift, unsigned lut_mask,
-    float &coarse, float &low, float &high) {
+    float &coarse, float &low, float &high,
+    bool has_pre_sumx = false, float pre_sumx = 0.0f) {
     float c0 = 0.0f, c1 = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; i += 2) {
@@ -215,52 +223,57 @@ static __device__ __forceinline__ void dot_tile_x2(
     if constexpr (FB_STATIC != 0) {
         if (fb == 0u) return;
         if (fb == 3u) {
+            const float sum_x = has_pre_sumx ? pre_sumx : tile_sum_x(x2);
             float f3a = 0.0f, f3b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; i += 2) {
-                int ca0 = int(((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2)) * 2 - 7;
-                int cb0 = int(((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2)) * 2 - 7;
-                f3a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f3a));
-                int ca1 = int(((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2)) * 2 - 7;
-                int cb1 = int(((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2)) * 2 - 7;
-                f3b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f3b));
+                const unsigned c0a = ((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2);
+                const unsigned c0b = ((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2);
+                f3a = fmaf(float(c0a), x2[i].x, fmaf(float(c0b), x2[i].y, f3a));
+                const unsigned c1a = ((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2);
+                const unsigned c1b = ((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2);
+                f3b = fmaf(float(c1a), x2[i + 1].x, fmaf(float(c1b), x2[i + 1].y, f3b));
             }
-            low += f3a + f3b;
+            low += fmaf(-7.0f, sum_x, 2.0f * (f3a + f3b));
             return;
         }
+        const bool need_sumx = (fb >= 2u);
+        const float sum_x = need_sumx ? (has_pre_sumx ? pre_sumx : tile_sum_x(x2)) : 0.0f;
         if (fb & 4u) {
             float f4a = 0.0f, f4b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 unsigned id0 = (planes.lo >> (8 * i)) & 255u;
-                f4a = fmaf(float(int(id0 & 15u) * 2 - 15), x2[i].x, fmaf(float(int(id0 >> 4) * 2 - 15), x2[i].y, f4a));
+                f4a = fmaf(float(id0 & 15u), x2[i].x, fmaf(float(id0 >> 4), x2[i].y, f4a));
                 unsigned id1 = (planes.hi >> (8 * i)) & 255u;
-                f4b = fmaf(float(int(id1 & 15u) * 2 - 15), x2[i + 4].x, fmaf(float(int(id1 >> 4) * 2 - 15), x2[i + 4].y, f4b));
+                f4b = fmaf(float(id1 & 15u), x2[i + 4].x, fmaf(float(id1 >> 4), x2[i + 4].y, f4b));
             }
-            low += f4a + f4b;
+            low += fmaf(-15.0f, sum_x, 2.0f * (f4a + f4b));
         }
         if (fb & 2u) {
             float f2a = 0.0f, f2b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; i += 2) {
-                int ca0 = int((planes.two >> (4 * i)) & 3u) * 2 - 3;
-                int cb0 = int((planes.two >> (4 * i + 2)) & 3u) * 2 - 3;
-                f2a = fmaf(float(ca0), x2[i].x, fmaf(float(cb0), x2[i].y, f2a));
-                int ca1 = int((planes.two >> (4 * (i + 1))) & 3u) * 2 - 3;
-                int cb1 = int((planes.two >> (4 * (i + 1) + 2)) & 3u) * 2 - 3;
-                f2b = fmaf(float(ca1), x2[i + 1].x, fmaf(float(cb1), x2[i + 1].y, f2b));
+                f2a = fmaf(float((planes.two >> (4 * i)) & 3u), x2[i].x,
+                           fmaf(float((planes.two >> (4 * i + 2)) & 3u), x2[i].y, f2a));
+                f2b = fmaf(float((planes.two >> (4 * (i + 1))) & 3u), x2[i + 1].x,
+                           fmaf(float((planes.two >> (4 * (i + 1) + 2)) & 3u), x2[i + 1].y, f2b));
             }
-            if (fb >= 4u) high += f2a + f2b;
-            else low += f2a + f2b;
+            const float d2 = fmaf(-3.0f, sum_x, 2.0f * (f2a + f2b));
+            if (fb >= 4u) high += d2;
+            else low += d2;
         }
         if (fb & 1u) {
+            auto x_sign = [](float xv, unsigned bit) -> float {
+                return __uint_as_float(__float_as_uint(xv) ^ (((~bit) & 1u) << 31));
+            };
             float f1a = 0.0f, f1b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; i += 2) {
-                f1a += ((planes.one >> (2 * i)) & 1u) ? x2[i].x : -x2[i].x;
-                f1a += ((planes.one >> (2 * i + 1)) & 1u) ? x2[i].y : -x2[i].y;
-                f1b += ((planes.one >> (2 * (i + 1))) & 1u) ? x2[i + 1].x : -x2[i + 1].x;
-                f1b += ((planes.one >> (2 * (i + 1) + 1)) & 1u) ? x2[i + 1].y : -x2[i + 1].y;
+                f1a += x_sign(x2[i].x, planes.one >> (2 * i));
+                f1a += x_sign(x2[i].y, planes.one >> (2 * i + 1));
+                f1b += x_sign(x2[i + 1].x, planes.one >> (2 * (i + 1)));
+                f1b += x_sign(x2[i + 1].y, planes.one >> (2 * (i + 1) + 1));
             }
             if (fb == 1u) low += f1a + f1b;
             else high += f1a + f1b;
@@ -477,8 +490,10 @@ __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2_glu_kernel(
         if (FullTile || (tc < tiles && tc * 16u < nx)) {
             float2 x2[8];
             load_x2_tile<FullTile>(x + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
-            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, w_g.lut_shift, w_g.lut_mask, coarse_g, low_g, high_g);
-            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, w_u.lut_shift, w_u.lut_mask, coarse_u, low_u, high_u);
+            const bool use_sx = (SameRate && FB >= 2) || (!SameRate && (fb_g >= 2u || fb_u >= 2u));
+            const float sx = use_sx ? tile_sum_x(x2) : 0.0f;
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, w_g.lut_shift, w_g.lut_mask, coarse_g, low_g, high_g, use_sx, sx);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, w_u.lut_shift, w_u.lut_mask, coarse_u, low_u, high_u, use_sx, sx);
         }
     }
     if (fb_g) coarse_g += 0.5f * rate_g.fine_delta * (low_g + (fb_g >= 4u ? 16.0f : 4.0f) * high_g);
@@ -772,8 +787,10 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_glu_kernel(
         if (FullTile || (tc < tiles && tc * 16u < nx)) {
             float2 x2[8];
             load_x2_tile<FullTile>(sm_x_ptr + tc * 16u, FullTile ? 16u : (nx - tc * 16u), x2);
-            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, lshift_g, lmask_g, coarse_g, low_g, high_g);
-            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, lshift_u, lmask_u, coarse_u, low_u, high_u);
+            const bool use_sx = (SameRate && FB >= 2) || (!SameRate && (fb_g >= 2u || fb_u >= 2u));
+            const float sx = use_sx ? tile_sum_x(x2) : 0.0f;
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_g, states_g, planes_g, fb_g, lshift_g, lmask_g, coarse_g, low_g, high_g, use_sx, sx);
+            dot_tile_x2<SameRate ? FB : -1>(x2, lut_u, states_u, planes_u, fb_u, lshift_u, lmask_u, coarse_u, low_u, high_u, use_sx, sx);
         }
     }
     if (fb_g) coarse_g += 0.5f * rate_g.fine_delta * (low_g + (fb_g >= 4u ? 16.0f : 4.0f) * high_g);
