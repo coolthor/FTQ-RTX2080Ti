@@ -725,6 +725,27 @@ __device__ __forceinline__ void moe_write_y_f32(
     d_y[ptrdiff_t(t) * y_token_stride + ptrdiff_t(s) * y_slot_stride + row] = val;
 }
 
+__device__ __forceinline__ void f16_cp_async_cg_16(void *smem_dst, const void *gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<uint4 *>(smem_dst) = *reinterpret_cast<const uint4 *>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ void f16_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void f16_cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
 template<int NC, int FB, int M_TILE>
 __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_mma_kernel(
     const Weights *d_experts, const unsigned *d_expert_pr, const uint8_t * const *d_signs_in,
@@ -777,43 +798,52 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
     const unsigned nx_row = (x_is_sorted && d_signs_in[td.slot]) ? w.pc : cols;
     const bool fast_x16 = (nx_row == w.pc) && ((x16_stride & 7u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(d_x16) & 15u) == 0u);
-    auto load_x16_u4 = [&](size_t x_row_idx, unsigned col_off) -> uint4 {
-        if (col_off >= nx_row) return make_uint4(0u, 0u, 0u, 0u);
+    auto load_x16_to_smem = [&](uint32_t *dst, size_t x_row_idx, unsigned col_off) {
+        if (col_off >= nx_row) {
+            *reinterpret_cast<uint4 *>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            return;
+        }
         const uint16_t *xp = d_x16 + x_row_idx * x16_stride + col_off;
         if (fast_x16 || (col_off + 8u <= nx_row && (reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
-            return *reinterpret_cast<const uint4 *>(xp);
+            f16_cp_async_cg_16(dst, xp);
+            return;
         }
         uint16_t arr[8];
         #pragma unroll
         for (unsigned q = 0u; q < 8u; ++q) arr[q] = (col_off + q < nx_row) ? xp[q] : 0u;
-        return *reinterpret_cast<const uint4 *>(arr);
+        *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(arr);
     };
     auto load_b = [&](unsigned stage, unsigned k0) {
         if constexpr (M_TILE == 32) {
             const unsigned b_row = tid >> 3;
             const unsigned b_seg = tid & 7u;
-            const uint4 bv = (b_row < td.count)
-                ? load_x16_u4(sm_x_rows[b_row], k0 + b_seg * 8u)
-                : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][(b_seg ^ (b_row & 7u)) * 4u]) = bv;
+            uint32_t *dst = &sm_b[stage][b_row][(b_seg ^ (b_row & 7u)) * 4u];
+            if (b_row < td.count) {
+                load_x16_to_smem(dst, sm_x_rows[b_row], k0 + b_seg * 8u);
+            } else {
+                *reinterpret_cast<uint4 *>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
         } else {
             const unsigned b_row = tid >> 2;
             const unsigned b_seg = tid & 3u;
-            uint4 bv0 = make_uint4(0u, 0u, 0u, 0u);
-            uint4 bv1 = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t *dst0 = &sm_b[stage][b_row][((b_seg * 2u) ^ (b_row & 7u)) * 4u];
+            uint32_t *dst1 = &sm_b[stage][b_row][((b_seg * 2u + 1u) ^ (b_row & 7u)) * 4u];
             if (b_row < td.count) {
                 const size_t x_row_idx = sm_x_rows[b_row];
                 const unsigned col0 = k0 + b_seg * 16u;
-                bv0 = load_x16_u4(x_row_idx, col0);
-                bv1 = load_x16_u4(x_row_idx, col0 + 8u);
+                load_x16_to_smem(dst0, x_row_idx, col0);
+                load_x16_to_smem(dst1, x_row_idx, col0 + 8u);
+            } else {
+                *reinterpret_cast<uint4 *>(dst0) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(dst1) = make_uint4(0u, 0u, 0u, 0u);
             }
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u) ^ (b_row & 7u)) * 4u]) = bv0;
-            *reinterpret_cast<uint4 *>(&sm_b[stage][b_row][((b_seg * 2u + 1u) ^ (b_row & 7u)) * 4u]) = bv1;
         }
+        f16_cp_async_commit();
     };
 
     unsigned cur = 0u;
     load_b(0u, 0u);
+    f16_cp_async_wait_all();
     __syncthreads();
 
     const bool active_n = (tr * 16u < ny);
@@ -1048,6 +1078,7 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
                 }
             }
             if (k0 + 64u < w.pc) {
+                f16_cp_async_wait_all();
                 __syncthreads();
                 cur = next;
             }

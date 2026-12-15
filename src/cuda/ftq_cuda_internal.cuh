@@ -1628,7 +1628,7 @@ static __device__ __forceinline__ uint32_t decode_mma_a_pair_h2_fast(
         if (fb == 0u) return raw;
         unsigned ca = 0u, cb = 0u;
         unpack_fine_pair_from_row_t<FB_STATIC, true>(fr, fb, i, ca, cb);
-        __half2 c_h2 = __halves2half2(__int2half_rn(int(ca)), __int2half_rn(int(cb)));
+        __half2 c_h2 = __hsub2(as_half2(0x64006400u | ca | (cb << 16)), as_half2(0x64006400u));
         __half2 out = __hfma2(c_h2, delta_h2, __hadd2(as_half2(raw), bias_h2));
         return *reinterpret_cast<const uint32_t *>(&out);
     }
