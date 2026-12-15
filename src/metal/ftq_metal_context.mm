@@ -178,9 +178,17 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
         [v setConstantValue:&mask type:MTLDataTypeUInt atIndex:4];
         [v setConstantValue:&tiles type:MTLDataTypeUInt atIndex:5];
         Pipeline gemv_f32_precise = pipeline(c, c->librarySafe, @"gemv_f32_precise", v);
-        // Constant-address-space LUT avoids 4 KB TG copy + barrier on low-fine (fb <= 1) rates.
-        Pipeline gemv_f32_opt =
-            pipeline(c, c->libraryFast, (!var && fb <= 1u) ? @"gemv_f32_opt_const_lut" : @"gemv_f32_opt", v);
+        // Constant-address-space LUT avoids 4 KB TG copy + barriers: use it on all NSG for fb <= 1 or fb == 4,
+        // and on s4 (128 thr/TG) for fb == 2..3 (higher NSG on fb == 2..3 use TG LUT to avoid constant-cache saturation).
+        const bool opt_clut_s4 = (!var && fb <= 4u);
+        const bool opt_clut_s8_16 = (!var && (fb <= 1u || fb == 4u));
+        Pipeline gemv_f32_opt = pipeline(c, c->libraryFast, opt_clut_s4 ? @"gemv_f32_opt_const_lut_s4" : @"gemv_f32_opt_s4", v);
+        Pipeline gemv_f32_opt_s8 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s8" : @"gemv_f32_opt_s8", v);
+        Pipeline gemv_f32_opt_s16 = pipeline(c, c->libraryFast, opt_clut_s8_16 ? @"gemv_f32_opt_const_lut_s16" : @"gemv_f32_opt_s16", v);
+        if (gemv_f32_opt_s8 && (gemv_f32_opt_s8.threadExecutionWidth != 32 || gemv_f32_opt_s8.maxTotalThreadsPerThreadgroup < 256))
+            gemv_f32_opt_s8 = nil;
+        if (gemv_f32_opt_s16 && (gemv_f32_opt_s16.threadExecutionWidth != 32 || gemv_f32_opt_s16.maxTotalThreadsPerThreadgroup < 512))
+            gemv_f32_opt_s16 = nil;
         Pipeline gemv_f32_opt_rot_in = pipeline(c, c->libraryFast, @"gemv_f32_opt_rot_in", v);
         Pipeline gemv_f32_precise_f32_to_f16 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f32_to_f16", v);
         Pipeline gemv_f32_precise_f16_to_f32 = pipeline(c, c->librarySafe, @"gemv_f32_precise_f16_to_f32", v);
@@ -247,7 +255,9 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
                        (gemm_f16_tensor ? (id)gemm_f16_tensor : (id)[NSNull null]),
                        (gemv_f16_fast ? (id)gemv_f16_fast : (id)[NSNull null]),
                        gemv_f32_opt_rot_in,
-                       (gemm_w8a8_tensor ? (id)gemm_w8a8_tensor : (id)[NSNull null]) ];
+                       (gemm_w8a8_tensor ? (id)gemm_w8a8_tensor : (id)[NSNull null]),
+                       (gemv_f32_opt_s8 ? (id)gemv_f32_opt_s8 : (id)[NSNull null]),
+                       (gemv_f32_opt_s16 ? (id)gemv_f32_opt_s16 : (id)[NSNull null]) ];
         c->cache[key] = pipelines;
     }
     w->gemv_f32_precise = pipelines[0];
@@ -263,12 +273,14 @@ ftq_status specialize(ftq_metal_ctx *c, ftq_metal_tensor *w, uint16_t nc, uint16
     w->precompute_i8_row_params = pipelines[10];
     w->decode_i8_with_params = pipelines[11];
     w->gemm_f32_batch8 = pipelines[12];
-    w->gemv_f32_opt = pipelines[13];
+    w->gemv_f32_opt[0] = pipelines[13];
     w->gemm_f16_mma = pipelines[14];
     w->gemm_f16_tensor = (pipelines[15] != [NSNull null]) ? pipelines[15] : nil;
     w->gemv_f16_fast = (pipelines[16] != [NSNull null]) ? pipelines[16] : nil;
     w->gemv_f32_opt_rot_in = pipelines[17];
     w->gemm_w8a8_tensor = (pipelines[18] != [NSNull null]) ? pipelines[18] : nil;
+    w->gemv_f32_opt[1] = (pipelines[19] != [NSNull null]) ? pipelines[19] : nil;
+    w->gemv_f32_opt[2] = (pipelines[20] != [NSNull null]) ? pipelines[20] : nil;
     return FTQ_OK;
 }
 

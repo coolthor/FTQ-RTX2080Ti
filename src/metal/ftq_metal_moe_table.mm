@@ -358,7 +358,7 @@ ftq_status ftq_metal_moe_table_from_blob_buffer(
         tbl->shared_signs_in_off = shared_rot_in ? shared_sin_off : 0ull;
         tbl->shared_signs_out_off = shared_rot_out ? shared_sout_off : 0ull;
         if (uniform_rate) {
-            const bool use_clut = (u_nc < 32u || u_fb <= 1u) &&
+            const bool use_clut = (u_nc < 32u || u_fb <= 4u) &&
                                   (h_luts_h2.size() * sizeof(uint32_t) <= 65536u);
             Pipeline gemv_u = nil, gemv_u_norot = nil, gemv_u_norot_r4_s4 = nil, gemv_u_norot_r4_s8 = nil,
                      mma_u = nil, tensor_u = nil, w8a8_tensor_u = nil;

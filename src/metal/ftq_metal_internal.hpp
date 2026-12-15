@@ -289,7 +289,7 @@ struct ftq_metal_tensor {
     ftq_metal_internal::Buffer payload, tile_row_rates, tile_row_i8_grid_eligible, scales, lut32, lutHalf2, lutI8,
                                inSigns, outSigns;
     uint32_t lutEntries;
-    ftq_metal_internal::Pipeline gemv_f16_fast, gemv_f32_opt, gemv_f32_opt_rot_in, gemv_f32_precise,
+    ftq_metal_internal::Pipeline gemv_f16_fast, gemv_f32_opt[3], gemv_f32_opt_rot_in, gemv_f32_precise,
                                  gemv_f32_precise_f32_to_f16, gemv_f32_precise_f16_to_f32, gemv_f32_precise_f16_io,
                                  gemm_f32_batch8, gemm_f16_mma, gemm_f16_tensor, gemm_w8a8_tensor,
                                  decode_f32_stored, decode_f32_rot_in, decode_f32_stored_T, decode_f32_rot_in_T,

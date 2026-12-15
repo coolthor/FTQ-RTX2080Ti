@@ -22,8 +22,8 @@
 
 /* M=1 GEMV entry points are instantiated per split-K SG count: index 0 / 1 / 2 = 4 / 8 / 16 SGs. */
 struct FTQEpPipes {
-    id<MTLComputePipelineState> denseM1[3], denseM8, gemmMma, gemmTensor, gemmW8A8Tensor,
-        moeGemv[3], moeGroupedMma, moeGroupedTensor, moeGroupedW8A8Tensor;
+    id<MTLComputePipelineState> denseM1[3], denseM1Glu[3], denseM8, gemmMma, gemmTensor, gemmW8A8Tensor,
+        moeGemv[3], moeGemvGlu[3], moeGroupedMma, moeGroupedTensor, moeGroupedW8A8Tensor;
 };
 
 __attribute__((visibility("hidden")))
@@ -442,10 +442,18 @@ inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut
 constant constexpr uint kEpFbAny = 0xFFu;
 constant constexpr uint kEpFbFactored1 = 1u;
 constant constexpr uint kEpFbFactored = 6u;
-// Static keys with low fine bits (<= 1, covering 1.5-3.375 bpw) read the half2 LUT straight from the constant
-// address space in the M=1 loops (CLUT), skipping the 4 KB threadgroup copy and barriers. Higher-fine rates keep
-// the TG LUT copy to avoid constant-cache serialization during concurrent ALU work.
-inline bool ep_clut_key() { return !variable_rate && (static_nc < 32u || static_fine_bits <= 1u); }
+// Static keys read the half2 LUT from constant address space (CLUT) with register-ALU fine unpack:
+// - Dense M=1: all NSG for nc < 32, fb <= 1, or fb == 4; s4 only for fb == 2..3 (s8/s16 keep TG LUT to avoid
+//   constant-cache saturation under concurrent dispatch); fb >= 5 keeps TG LUT.
+// - MoE M=1: all NSG for nc < 32 or fb <= 4; fb >= 5 keeps TG LUT + kEpFbAny.
+inline bool ep_dense_clut_key(uint nsg) {
+    return !variable_rate &&
+           (static_nc < 32u || static_fine_bits <= 1u || static_fine_bits == 4u ||
+            (nsg <= 4u && static_fine_bits <= 3u));
+}
+inline bool ep_moe_clut_key() {
+    return !variable_rate && (static_nc < 32u || static_fine_bits <= 4u);
+}
 
 constant constexpr half2 kEpF2Lut[16] = {
     half2(-1.5h, -1.5h), half2(-0.5h, -1.5h), half2( 0.5h, -1.5h), half2( 1.5h, -1.5h),
@@ -477,9 +485,6 @@ inline void ep_load_tile_raw(device const uint *tile, uint r, uint nc, uint fb,
                              thread const RingRowPlan &rp, thread EpRawTileWords &raw) {
     if (nc == 32u) {
         raw.w0 = tile[r];
-    } else if (nc < 32u) {
-        uint words = nc >> 1;
-        raw.w0 = (r < words) ? tile[r] : 0u;
     } else if (nc <= 48u) {
         raw.w0 = tile[rp.w0_idx];
         raw.w1 = tile[rp.w1_idx];
@@ -504,11 +509,6 @@ inline void ep_states_from_raw(device const uint *tile, thread const EpRawTileWo
         uint prev = simd_shuffle(raw.w0, prev_lane);
         #pragma unroll
         for (uint p = 0u; p < 8u; ++p) st[p] = state32(raw.w0, prev, p);
-    } else if (nc < 32u) {
-        uint w0 = simd_shuffle(raw.w0, half_base | uint(rp.w0_idx));
-        uint w1 = simd_shuffle(raw.w0, half_base | uint(rp.w1_idx));
-        uint w2 = simd_shuffle(raw.w0, half_base | uint(rp.w2_idx));
-        ring_window_states(w0, w1, w2, rp.shift, nc, st);
     } else if (nc <= 48u) {
         ring_window_states(raw.w0, raw.w1, raw.w2, rp.shift, nc, st);
     } else {
@@ -562,7 +562,7 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
                                            bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
                 if (fb == 6u) {
                     float2 v2 = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
-                                        : float2(kEpF2Lut[(f2_w >> (4u * p)) & 15u]);
+                                        : ep_fine2_centered_f2(f2_w >> (4u * p));
                     vf = fma(16.0f, v2, vf);
                 }
             } else if (fb == 3u) {
@@ -570,13 +570,13 @@ inline void ep_eval_tile_raw(device const uint *tile, thread const EpRawTileWord
                     uint idx3 = ((f2_w >> (4u * p)) & 15u) | (((f1_m >> (2u * p)) & 3u) << 4u);
                     vf = float2(f3_tg[idx3]);
                 } else {
-                    vf = float2(kEpF2Lut[(f2_w >> (4u * p)) & 15u]) +
+                    vf = ep_fine2_centered_f2(f2_w >> (4u * p)) +
                          select(float2(-2.0f), float2(2.0f),
                                 bool2(((f1_m >> (2u * p)) & 1u) != 0u, ((f1_m >> (2u * p)) & 2u) != 0u));
                 }
             } else {
                 vf = HasF2Tg ? float2(f2_tg[(f2_w >> (4u * p)) & 15u])
-                             : float2(kEpF2Lut[(f2_w >> (4u * p)) & 15u]);
+                             : ep_fine2_centered_f2(f2_w >> (4u * p));
             }
             v = fma(delta, vf, v);
         } else if (fb && !factored) {
@@ -658,18 +658,18 @@ inline float ep_dot16(thread const float2 *w, thread const float4 *xv) {
 
 // M=1 dense K loop: per-lane dots of the up (A) and gate (B, GLU only) tile rows of one TG row; tiles k0,
 // k0 + k_step, ... Dual-branch GLU overlaps A and B DRAM loads; single-branch overlaps cur/nxt tiles (UF=2).
-template <uint FBC, bool HasF2Tg, typename LutPtr>
+template <uint FBC, bool HasF2Tg, bool GLU, typename LutPtr>
 inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
                             device const uint *ta, device const uint *tb,
                             thread const TileRowRate &ra, thread const TileRowRate &rb, uint nca, uint ncb,
                             uint fba, uint fbb, thread const RingRowPlan &rpa, thread const RingRowPlan &rpb,
-                            device const float *xra, device const float *xrb, constant EpDenseArgs &ea, bool glu,
+                            device const float *xra, device const float *xrb, constant EpDenseArgs &ea,
                             uint r, uint half_base, uint prev_lane, uint k0, uint k_step,
                             thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
     const bool fac_any = (FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
-    if (glu) {
+    if (GLU) {
         if (k0 < ea.a_k_tiles) {
             uint k = k0;
             device const uint *tak = ta + ulong(k) * swa;
@@ -682,16 +682,16 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_
                 device const uint *tak_n = ta + ulong(kn) * swa;
                 device const uint *tbk_n = tb + ulong(kn) * swb;
                 uint c0 = k * 16u;
-                float4 xva[4], xvb[4];
-                ep_load_x16(xra, c0, ea.xa_limit, xva);
-                if (ea.x_shared == 0u) ep_load_x16(xrb, c0, ea.xb_limit, xvb);
+                float4 xv[4];
+                ep_load_x16(xra, c0, ea.xa_limit, xv);
                 ep_eval_tile_raw<FBC, HasF2Tg>(tak, rawa, l2a, f2_tg, f3_tg, r, half_base, prev_lane, nca, fba,
-                                               ra.fine_delta, rpa, ep_lshift(ea.a_lshift), ep_lmask(ea.a_lmask), xva,
+                                               ra.fine_delta, rpa, ep_lshift(ea.a_lshift), ep_lmask(ea.a_lmask), xv,
                                                ha, fa);
                 if (kn < ea.a_k_tiles) ep_load_tile_raw(tak_n, r, nca, fba, rpa, rawa);
+                if (ea.x_shared == 0u) ep_load_x16(xrb, c0, ea.xb_limit, xv);
                 ep_eval_tile_raw<FBC, HasF2Tg>(tbk, rawb, l2b, f2_tg, f3_tg, r, half_base, prev_lane, ncb, fbb,
                                                rb.fine_delta, rpb, ep_lshift(ea.b_lshift), ep_lmask(ea.b_lmask),
-                                               (ea.x_shared == 0u) ? xvb : xva, hb, fbs);
+                                               xv, hb, fbs);
                 if (kn < ea.a_k_tiles) ep_load_tile_raw(tbk_n, r, ncb, fbb, rpb, rawb);
                 tak = tak_n;
                 tbk = tbk_n;
@@ -722,13 +722,13 @@ inline void ep_dense_m1_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_
     acc_b = hb.x + hb.y;
     if (fac_any) {
         acc_a += ep_factored_fine(fa, fba, ra.fine_delta);
-        if (glu) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta);
+        if (GLU) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta);
     }
 }
 
 // Fused F32 dense GEMV/GEMM + epilogue: 16 output rows x MB batch rows per TG, NSG SGs split K (tile pairs).
 // GLU mode decodes the up (A) and gate (B) tile rows for the same output rows and reads x once.
-template <uint MB, uint NSG, uint FBC, bool CLUT>
+template <uint MB, uint NSG, uint FBC, bool CLUT, bool GLU>
 inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate *rr_a,
                               constant uint4 *lut_a, device const float *sc_a,
                               device const uint *pay_b, device const TileRowRate *rr_b,
@@ -738,7 +738,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
                               device float *y, constant EpDenseArgs &ea,
                               threadgroup uint4 *tgm, threadgroup half2 *f2_tg, threadgroup half2 *f3_tg,
                               uint2 group, uint sg, uint lane) {
-    const bool glu = ea.mode != 0u;
+    const bool glu = (MB == 1u) ? GLU : (ea.mode != 0u);
     const bool own_b = glu && (ea.b_lut_same == 0u);
     const uint nthr = 32u * NSG;
     uint tid = 32u * sg + lane;
@@ -750,18 +750,6 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         for (uint i = tid; i <= ep_lmask(ea.a_lmask) / 4u; i += nthr) tab_a[i] = lut_a[i];
         if (own_b) {
             for (uint i = tid; i <= ep_lmask(ea.b_lmask) / 4u; i += nthr) tab_b[i] = lut_b[i];
-        }
-        if (FBC == kEpFbFactored) {
-            if (static_fine_bits == 3u) {
-                for (uint i = tid; i < 64u; i += nthr) {
-                    uint u0 = (i & 3u) | ((i >> 2u) & 4u);
-                    uint u1 = ((i >> 2u) & 3u) | ((i >> 3u) & 4u);
-                    f3_tg[i] = half2(u0, u1) - 3.5h;
-                }
-            }
-            if ((static_fine_bits == 2u || static_fine_bits == 6u) && tid < 16u) {
-                f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
-            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -805,13 +793,13 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
         device const float *xrb = xb + ulong(m_base) * ea.ld_xb;
         if (CLUT) {
             constant const uint *c2a = (constant const uint *)lut_a;
-            ep_dense_m1_dot<FBC, false>(c2a, own_b ? (constant const uint *)lut_b : c2a, nullptr, nullptr,
-                                        ta, tb, ra, rb, nca, ncb, fba, fbb, rpa, rpb, xra, xrb, ea, glu, r, half_base,
-                                        prev_lane, 2u * sg + (lane >> 4), k_step, acc_a[0], acc_b[0]);
+            ep_dense_m1_dot<FBC, false, GLU>(c2a, own_b ? (constant const uint *)lut_b : c2a, nullptr, nullptr,
+                                             ta, tb, ra, rb, nca, ncb, fba, fbb, rpa, rpb, xra, xrb, ea, r, half_base,
+                                             prev_lane, 2u * sg + (lane >> 4), k_step, acc_a[0], acc_b[0]);
         } else {
-            ep_dense_m1_dot<FBC, (FBC == kEpFbFactored)>(l2a, l2b, f2_tg, f3_tg, ta, tb, ra, rb, nca, ncb,
-                                                          fba, fbb, rpa, rpb, xra, xrb, ea, glu, r, half_base,
-                                                          prev_lane, 2u * sg + (lane >> 4), k_step, acc_a[0], acc_b[0]);
+            ep_dense_m1_dot<FBC, false, GLU>(l2a, l2b, nullptr, nullptr, ta, tb, ra, rb, nca, ncb,
+                                             fba, fbb, rpa, rpb, xra, xrb, ea, r, half_base,
+                                             prev_lane, 2u * sg + (lane >> 4), k_step, acc_a[0], acc_b[0]);
         }
     } else {
         for (uint k = 2u * sg + (lane >> 4); k < ea.a_k_tiles; k += k_step) {
@@ -879,7 +867,7 @@ inline void ep_dense_f32_impl(device const uint *pay_a, device const TileRowRate
 
 // Host-sized threadgroup memory: tab_a[256] | tab_b[256] (own_b only) | part_a[NSG*MB*16] | part_b (GLU only).
 // Dispatched with exactly 32 * NSG threads; a compile-time SG count keeps the K loop and reduction static.
-template <uint MB, uint NSG>
+template <uint MB, uint NSG, bool GLU>
 kernel void ep_dense_f32_kernel(device const uint *pay_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
                                 constant uint4 *lut_a [[buffer(2)]], device const float *sc_a [[buffer(3)]],
                                 device const uint *pay_b [[buffer(4)]], device const TileRowRate *rr_b [[buffer(5)]],
@@ -890,43 +878,38 @@ kernel void ep_dense_f32_kernel(device const uint *pay_a [[buffer(0)]], device c
                                 threadgroup uint4 *tgm [[threadgroup(0)]],
                                 uint2 group [[threadgroup_position_in_grid]],
                                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 f2_tg[16];
-    threadgroup half2 f3_tg[64];
-    if (MB == 1u && ep_clut_key()) {
+    if (MB == 1u && ep_dense_clut_key(NSG)) {
         if (static_fine_bits == 1u) {
-            ep_dense_f32_impl<MB, NSG, kEpFbFactored1, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
-                                                             xa, xb, bias, gbias, y, ea, tgm, nullptr, nullptr,
-                                                             group, sg, lane);
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored1, true, GLU>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                                  xa, xb, bias, gbias, y, ea, tgm, nullptr, nullptr,
+                                                                  group, sg, lane);
         } else if (static_fine_bits >= 2u) {
-            ep_dense_f32_impl<MB, NSG, kEpFbFactored, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
-                                                            xa, xb, bias, gbias, y, ea, tgm, nullptr, nullptr,
-                                                            group, sg, lane);
+            ep_dense_f32_impl<MB, NSG, kEpFbFactored, true, GLU>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+                                                                 xa, xb, bias, gbias, y, ea, tgm, nullptr, nullptr,
+                                                                 group, sg, lane);
         } else {
-            ep_dense_f32_impl<MB, NSG, kEpFbAny, true>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
-                                                       bias, gbias, y, ea, tgm, nullptr, nullptr, group, sg, lane);
+            ep_dense_f32_impl<MB, NSG, kEpFbAny, true, GLU>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
+                                                            bias, gbias, y, ea, tgm, nullptr, nullptr, group, sg, lane);
         }
-    } else {
-        const uint key_fb = (MB == 1u && !variable_rate) ? uint(static_fine_bits) : 0u;
-        if (key_fb == 1u) {
-            ep_dense_f32_impl<MB, NSG, kEpFbFactored1, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
+    } else if (MB == 1u && !variable_rate && static_fine_bits >= 2u) {
+        ep_dense_f32_impl<MB, NSG, kEpFbFactored, false, GLU>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
                                                               xa, xb, bias, gbias, y, ea, tgm, nullptr, nullptr,
                                                               group, sg, lane);
-        } else if (key_fb >= 2u) {
-            ep_dense_f32_impl<MB, NSG, kEpFbFactored, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b,
-                                                             xa, xb, bias, gbias, y, ea, tgm, f2_tg, f3_tg,
-                                                             group, sg, lane);
-        } else {
-            ep_dense_f32_impl<MB, NSG, kEpFbAny, false>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
-                                                        bias, gbias, y, ea, tgm, nullptr, nullptr, group, sg, lane);
-        }
+    } else {
+        ep_dense_f32_impl<MB, NSG, kEpFbAny, false, GLU>(pay_a, rr_a, lut_a, sc_a, pay_b, rr_b, lut_b, sc_b, xa, xb,
+                                                         bias, gbias, y, ea, tgm, nullptr, nullptr, group, sg, lane);
     }
 }
 
-typedef decltype(ep_dense_f32_kernel<1u, 4u>) ep_dense_f32_fn_t;
-template [[host_name("ep_dense_f32_m1_s4")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 4u>;
-template [[host_name("ep_dense_f32_m1_s8")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 8u>;
-template [[host_name("ep_dense_f32_m1_s16")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 16u>;
-template [[host_name("ep_dense_f32_m8")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<8u, 4u>;
+typedef decltype(ep_dense_f32_kernel<1u, 4u, false>) ep_dense_f32_fn_t;
+template [[host_name("ep_dense_f32_m1_s4")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 4u, false>;
+template [[host_name("ep_dense_f32_m1_s8")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 8u, false>;
+template [[host_name("ep_dense_f32_m1_s16")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<1u, 16u, false>;
+typedef decltype(ep_dense_f32_kernel<1u, 4u, true>) ep_dense_f32_glu_fn_t;
+template [[host_name("ep_dense_f32_m1_glu_s4")]] kernel ep_dense_f32_glu_fn_t ep_dense_f32_kernel<1u, 4u, true>;
+template [[host_name("ep_dense_f32_m1_glu_s8")]] kernel ep_dense_f32_glu_fn_t ep_dense_f32_kernel<1u, 8u, true>;
+template [[host_name("ep_dense_f32_m1_glu_s16")]] kernel ep_dense_f32_glu_fn_t ep_dense_f32_kernel<1u, 16u, true>;
+template [[host_name("ep_dense_f32_m8")]] kernel ep_dense_f32_fn_t ep_dense_f32_kernel<8u, 4u, false>;
 
 // Simdgroup MMA dense GEMM + epilogue: TM=32 x TN=64 x TK=32, 128 threads (4 SGs).
 // Single mode: 64 output rows of A per TG. GLU mode: SG0-1 decode 32 up rows, SG2-3 the matching gate rows.
@@ -1074,17 +1057,17 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
 
 // MoE decode K loop: per-lane dots of the A and B (GLU only) tile rows of one routed pair over tiles k0, k0 + k_step.
 // MoE decode K loop: dual-branch GLU overlaps A and B DRAM loads; single-branch pipelines cur/nxt tiles (UF=2).
-template <uint FBC, bool HasF2Tg, typename LutPtr>
+template <uint FBC, bool HasF2Tg, bool GLU, typename LutPtr>
 inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_tg, threadgroup const half2 *f3_tg,
                        device const uint *ta, device const uint *tb,
                        thread const TileRowRate &ra, thread const TileRowRate &rb, uint nca, uint ncb, uint fba,
                        uint fbb, thread const RingRowPlan &rpa, thread const RingRowPlan &rpb, uint lsa, uint lma,
-                       uint lsb, uint lmb, device const float *x_src, uint valid_cols, uint k_tiles, bool glu, uint r,
+                       uint lsb, uint lmb, device const float *x_src, uint valid_cols, uint k_tiles, uint r,
                        uint half_base, uint prev_lane, uint k0, uint k_step, thread float &acc_a, thread float &acc_b) {
     const uint swa = nca / 2u + 8u * fba, swb = ncb / 2u + 8u * fbb;
     const bool fac_any = (FBC == kEpFbFactored1);
     float2 ha(0.0f), hb(0.0f), fa(0.0f), fbs(0.0f);
-    if (glu) {
+    if (GLU) {
         if (k0 < k_tiles) {
             uint k = k0;
             device const uint *tak = ta + ulong(k) * swa;
@@ -1132,13 +1115,13 @@ inline void ep_moe_dot(LutPtr l2a, LutPtr l2b, threadgroup const half2 *f2_tg, t
     acc_b = hb.x + hb.y;
     if (fac_any) {
         acc_a += ep_factored_fine(fa, fba, ra.fine_delta);
-        if (glu) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta);
+        if (GLU) acc_b += ep_factored_fine(fbs, fbb, rb.fine_delta);
     }
 }
 
 // Fused MoE decode GEMV + epilogue (unrotated tables): 16 output rows per TG, one routed pair per TG row,
 // NSG (4 / 8 / 16) SGs split K by tile pairs (dispatched with exactly 32 * NSG threads).
-template <uint NSG, uint FBC, bool CLUT>
+template <uint NSG, uint FBC, bool CLUT, bool GLU>
 inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate *rr_a, device const float *sc_a,
                              constant uint *lut_a, device const MetalMoeSlot *slots_a,
                              device const uint *blob_b, device const TileRowRate *rr_b, device const float *sc_b,
@@ -1165,7 +1148,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
         return;
     }
 
-    const bool glu = ep.mode != 0u;
+    const bool glu = GLU;
     const bool own_b = glu && (ep.b_lut_same == 0u);
     threadgroup uint4 *tab_a = tgm;
     threadgroup uint4 *tab_b = tgm + 256u;
@@ -1177,22 +1160,12 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     const uint nthr = 32u * nsg;
     constant const uint *la = lut_a + sa.lut_half2_off_elems;
     constant const uint *lb = own_b ? lut_b + sb.lut_half2_off_elems : la;
+    (void)f2_tg;
+    (void)f3_tg;
     if (!CLUT) {
         for (uint i = tid; i <= ep_lmask(sa.lut_mask) / 4u; i += nthr) tab_a[i] = ((constant const uint4 *)la)[i];
         if (own_b) {
             for (uint i = tid; i <= ep_lmask(sb.lut_mask) / 4u; i += nthr) tab_b[i] = ((constant const uint4 *)lb)[i];
-        }
-        if (FBC == kEpFbFactored) {
-            if (static_fine_bits == 3u) {
-                for (uint i = tid; i < 64u; i += nthr) {
-                    uint u0 = (i & 3u) | ((i >> 2u) & 4u);
-                    uint u1 = ((i >> 2u) & 3u) | ((i >> 3u) & 4u);
-                    f3_tg[i] = half2(u0, u1) - 3.5h;
-                }
-            }
-            if ((static_fine_bits == 2u || static_fine_bits == 6u) && tid < 16u) {
-                f2_tg[tid] = half2(uint2(tid, tid >> 2u) & 3u) - 1.5h;
-            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1226,13 +1199,13 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     const uint lsa = ep_lshift(sa.lut_shift), lma = ep_lmask(sa.lut_mask);
     const uint lsb = ep_lshift(sb.lut_shift), lmb = ep_lmask(sb.lut_mask);
     if (CLUT) {
-        ep_moe_dot<FBC, false>(la, lb, nullptr, nullptr, ta, tb, ra, rb, nca, ncb, fba, fbb, rpa, rpb,
-                               lsa, lma, lsb, lmb, x_src, ma.valid_cols, k_tiles, glu, r, half_base, prev_lane,
-                               2u * sg + (lane >> 4), 2u * nsg, acc_a, acc_b);
+        ep_moe_dot<FBC, false, GLU>(la, lb, nullptr, nullptr, ta, tb, ra, rb, nca, ncb, fba, fbb, rpa, rpb,
+                                    lsa, lma, lsb, lmb, x_src, ma.valid_cols, k_tiles, r, half_base, prev_lane,
+                                    2u * sg + (lane >> 4), 2u * nsg, acc_a, acc_b);
     } else {
-        ep_moe_dot<FBC, (FBC == kEpFbFactored)>(l2a, l2b, f2_tg, f3_tg, ta, tb, ra, rb, nca, ncb, fba, fbb,
-                                                rpa, rpb, lsa, lma, lsb, lmb, x_src, ma.valid_cols, k_tiles, glu, r,
-                                                half_base, prev_lane, 2u * sg + (lane >> 4), 2u * nsg, acc_a, acc_b);
+        ep_moe_dot<FBC, false, GLU>(l2a, l2b, nullptr, nullptr, ta, tb, ra, rb, nca, ncb, fba, fbb,
+                                    rpa, rpb, lsa, lma, lsb, lmb, x_src, ma.valid_cols, k_tiles, r,
+                                    half_base, prev_lane, 2u * sg + (lane >> 4), 2u * nsg, acc_a, acc_b);
     }
     acc_a += simd_shuffle_xor(acc_a, 16u);
     if (glu) acc_b += simd_shuffle_xor(acc_b, 16u);
@@ -1261,7 +1234,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
 }
 
 // Keep 6-bit MoE keys on the shared kEpFbAny loop (the specialised copy was 2-12% slower under DRAM streaming).
-template <uint NSG>
+template <uint NSG, bool GLU>
 kernel void ep_moe_gemv_kernel(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
                                device const float *sc_a [[buffer(2)]], constant uint *lut_a [[buffer(3)]],
                                device const MetalMoeSlot *slots_a [[buffer(4)]],
@@ -1276,44 +1249,35 @@ kernel void ep_moe_gemv_kernel(device const uint *blob_a [[buffer(0)]], device c
                                threadgroup uint4 *tgm [[threadgroup(0)]],
                                uint2 group [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup half2 f2_tg[16];
-    threadgroup half2 f3_tg[64];
-    if (ep_clut_key()) {
+    if (ep_moe_clut_key()) {
         if (static_fine_bits == 1u) {
-            ep_moe_gemv_impl<NSG, kEpFbFactored1, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                        slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
-                                                        nullptr, nullptr, group, sg, lane);
+            ep_moe_gemv_impl<NSG, kEpFbFactored1, true, GLU>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                             slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
+                                                             nullptr, nullptr, group, sg, lane);
         } else if (static_fine_bits >= 2u) {
-            ep_moe_gemv_impl<NSG, kEpFbFactored, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+            ep_moe_gemv_impl<NSG, kEpFbFactored, true, GLU>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                            slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
+                                                            nullptr, nullptr, group, sg, lane);
+        } else {
+            ep_moe_gemv_impl<NSG, kEpFbAny, true, GLU>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
                                                        slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
                                                        nullptr, nullptr, group, sg, lane);
-        } else {
-            ep_moe_gemv_impl<NSG, kEpFbAny, true>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                  slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
-                                                  nullptr, nullptr, group, sg, lane);
         }
     } else {
-        const uint key_fb = !variable_rate ? uint(static_fine_bits) : 0u;
-        if (key_fb == 1u) {
-            ep_moe_gemv_impl<NSG, kEpFbFactored1, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                         slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
-                                                         nullptr, nullptr, group, sg, lane);
-        } else if (key_fb >= 2u) {
-            ep_moe_gemv_impl<NSG, kEpFbFactored, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                        slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
-                                                        f2_tg, f3_tg, group, sg, lane);
-        } else {
-            ep_moe_gemv_impl<NSG, kEpFbAny, false>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
-                                                   slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
-                                                   nullptr, nullptr, group, sg, lane);
-        }
+        ep_moe_gemv_impl<NSG, kEpFbAny, false, GLU>(blob_a, rr_a, sc_a, lut_a, slots_a, blob_b, rr_b, sc_b, lut_b,
+                                                    slots_b, ids, e2s, x, bias, gbias, y, ma, ep, tgm,
+                                                    nullptr, nullptr, group, sg, lane);
     }
 }
 
-typedef decltype(ep_moe_gemv_kernel<4u>) ep_moe_gemv_fn_t;
-template [[host_name("ep_moe_gemv_s4")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<4u>;
-template [[host_name("ep_moe_gemv_s8")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<8u>;
-template [[host_name("ep_moe_gemv_s16")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<16u>;
+typedef decltype(ep_moe_gemv_kernel<4u, false>) ep_moe_gemv_fn_t;
+template [[host_name("ep_moe_gemv_s4")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<4u, false>;
+template [[host_name("ep_moe_gemv_s8")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<8u, false>;
+template [[host_name("ep_moe_gemv_s16")]] kernel ep_moe_gemv_fn_t ep_moe_gemv_kernel<16u, false>;
+typedef decltype(ep_moe_gemv_kernel<4u, true>) ep_moe_gemv_glu_fn_t;
+template [[host_name("ep_moe_gemv_glu_s4")]] kernel ep_moe_gemv_glu_fn_t ep_moe_gemv_kernel<4u, true>;
+template [[host_name("ep_moe_gemv_glu_s8")]] kernel ep_moe_gemv_glu_fn_t ep_moe_gemv_kernel<8u, true>;
+template [[host_name("ep_moe_gemv_glu_s16")]] kernel ep_moe_gemv_glu_fn_t ep_moe_gemv_kernel<16u, true>;
 
 // Grouped MoE simdgroup MMA + epilogue over sorted 32-pair tiles (shared routing and x_sorted_f16).
 kernel void ep_moe_grouped_mma(device const uint *blob_a [[buffer(0)]], device const TileRowRate *rr_a [[buffer(1)]],
@@ -2463,17 +2427,23 @@ bool get_pipes(FTQEpilogueState *st, id<MTLDevice> dev, const SpecKey &k, const 
         ep.denseM1[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s4", v);
         ep.denseM1[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s8", v);
         ep.denseM1[2] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_s16", v);
+        ep.denseM1Glu[0] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s4", v);
+        ep.denseM1Glu[1] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s8", v);
+        ep.denseM1Glu[2] = make_specialized(dev, st->libFast, @"ep_dense_f32_m1_glu_s16", v);
         ep.denseM8 = make_specialized(dev, st->libFast, @"ep_dense_f32_m8", v);
         ep.gemmMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_gemm_mma", v) : nil;
         ep.gemmTensor = make_specialized(dev, st->libTensor, @"ep_gemm_tensor", v);
         ep.moeGemv[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s4", v);
         ep.moeGemv[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s8", v);
         ep.moeGemv[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_s16", v);
+        ep.moeGemvGlu[0] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s4", v);
+        ep.moeGemvGlu[1] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s8", v);
+        ep.moeGemvGlu[2] = make_specialized(dev, st->libFast, @"ep_moe_gemv_glu_s16", v);
         ep.moeGroupedMma = st->mmaTgMemOk ? make_specialized(dev, st->libFast, @"ep_moe_grouped_mma", v) : nil;
         ep.moeGroupedTensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_tensor", v);
         ep.gemmW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_gemm_w8a8_tensor", v);
         ep.moeGroupedW8A8Tensor = make_specialized(dev, st->libTensor, @"ep_moe_grouped_w8a8_tensor", v);
-        if (!ep.denseM1[0] || !ep.denseM8 || !ep.moeGemv[0]) return false;
+        if (!ep.denseM1[0] || !ep.denseM1Glu[0] || !ep.denseM8 || !ep.moeGemv[0] || !ep.moeGemvGlu[0]) return false;
         it = st->pipeMap.emplace(key, std::move(ep)).first;
     }
     *out = &it->second;
@@ -3049,9 +3019,10 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
             ea.x_shared = (xb_buf == xa_buf && xb_off == xa_off && ea.ld_xb == ea.ld_xa && ea.xb_limit == ea.xa_limit) ? 1u : 0u;
             const uint32_t mb = (batch == 1u) ? 1u : 8u;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
-            const uint32_t vi = (mb == 1u) ? splitk_variant(pp->denseM1, n_tr, ea.a_k_tiles) : 0u;
+            const auto &m1_pipes = glu ? pp->denseM1Glu : pp->denseM1;
+            const uint32_t vi = (mb == 1u) ? splitk_variant(m1_pipes, n_tr, ea.a_k_tiles) : 0u;
             const uint32_t nsg = 4u << vi;
-            [e setComputePipelineState:(mb == 1u ? pp->denseM1[vi] : pp->denseM8)];
+            [e setComputePipelineState:(mb == 1u ? m1_pipes[vi] : pp->denseM8)];
             bind_dense_weight(e, wa, 0u);
             bind_dense_weight(e, wb, 4u);
             [e setBuffer:xa_buf offset:xa_off atIndex:8];
@@ -3060,7 +3031,9 @@ ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
             [e setBuffer:(bgb ? bgb : by) offset:(bgb ? off_gate_bias : off_y) atIndex:11];
             [e setBuffer:by offset:off_y atIndex:12];
             [e setBytes:&ea length:sizeof(ea) atIndex:13];
-            const bool clut = (mb == 1u) && !dkey.generic && (dkey.nc < 32u || dkey.fine_bits <= 1u);
+            const bool clut = (mb == 1u) && !dkey.generic &&
+                              (dkey.nc < 32u || dkey.fine_bits <= 1u || dkey.fine_bits == 4u ||
+                               (nsg <= 4u && dkey.fine_bits <= 3u));
             [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ea.b_lut_same == 0u, clut, nsg, mb) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(n_tr, size_t((uint64_t(batch) + mb - 1u) / mb), 1u)
               threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];
@@ -3459,9 +3432,10 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_ERROR_BACKEND;
             const uint32_t n_tr = uint32_t((uint64_t(out_rows) + 15u) / 16u);
-            const uint32_t vi = splitk_variant(pp->moeGemv, n_tr * n_pairs, ta.pc_max / 16u);
+            const auto &moe_pipes = glu ? pp->moeGemvGlu : pp->moeGemv;
+            const uint32_t vi = splitk_variant(moe_pipes, n_tr * n_pairs, ta.pc_max / 16u);
             const uint32_t nsg = 4u << vi;
-            [e setComputePipelineState:pp->moeGemv[vi]];
+            [e setComputePipelineState:moe_pipes[vi]];
             bind_moe_table(e, ta, 0u);
             bind_moe_table(e, tb, 5u);
             [e setBuffer:bids offset:off_ids atIndex:10];
@@ -3472,7 +3446,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             [e setBuffer:by offset:off_y atIndex:15];
             [e setBytes:&ma length:sizeof(ma) atIndex:16];
             [e setBytes:&ep length:sizeof(ep) atIndex:17];
-            const bool clut = !mkey.generic && (mkey.nc < 32u || mkey.fine_bits <= 1u);
+            const bool clut = !mkey.generic && (mkey.nc < 32u || mkey.fine_bits <= 4u);
             [e setThreadgroupMemoryLength:gemv_tg_bytes(glu, glu && ep.b_lut_same == 0u, clut, nsg, 1u) atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(n_tr, n_pairs, 1u)
               threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1u, 1u)];

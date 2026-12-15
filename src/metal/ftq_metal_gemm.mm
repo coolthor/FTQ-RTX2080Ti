@@ -61,7 +61,7 @@ bool gemv(ftq_metal_ctx *c, Command cmd, const ftq_metal_tensor *w, const GemvWo
         return false;
     uint32_t cfg[2] = {w->pc / 16, w->pr};
     const uint32_t gemv_groups = w->pr / 16u;
-    [e setComputePipelineState:w->gemv_f32_opt];
+    [e setComputePipelineState:w->gemv_f32_opt[0]];
     [e setBuffer:payload offset:offset atIndex:0];
     [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
     [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
@@ -248,6 +248,24 @@ static void encode_dense_mma_prep(Encoder e, const ftq_metal_ctx *c, const ftq_m
     [e dispatchThreadgroups:MTLSizeMake(batch, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 }
 
+static uint32_t gemv_opt_variant(const ftq_metal_tensor *w, uint32_t k_tiles, uint32_t groups, uint32_t target_sgs) {
+    const double tgs = double(std::max(groups, 1u));
+    uint32_t best = 0u;
+    double best_fit = 0.0;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t sgs = 4u << i;
+        Pipeline p = w->gemv_f32_opt[i];
+        if (i > 0u && (k_tiles / 4u < sgs || !p || p.maxTotalThreadsPerThreadgroup < 32u * sgs)) continue;
+        const double total = tgs * double(sgs);
+        const double fit = std::min(total, double(target_sgs)) / std::max(total, double(target_sgs));
+        if (fit > best_fit) {
+            best_fit = fit;
+            best = i;
+        }
+    }
+    return best;
+}
+
 static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor *w,
                                        void *mtl_cmd_buf,
                                        void *mtl_buf_x, size_t off_x,
@@ -289,7 +307,8 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             bool enc_owned = true, enc_conc = false;
             Encoder e = acquire_encoder(c, cmd, &enc_owned, &enc_conc);
             if (!e) return FTQ_ERROR_BACKEND;
-            [e setComputePipelineState:w->gemv_f32_opt];
+            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, 2048u);
+            [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
             [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
@@ -298,7 +317,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:5];
             [e setBytes:cfg length:sizeof(cfg) atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
-              threadsPerThreadgroup:MTLSizeMake(gemv_split_threads(w->gemv_f32_opt, cfg[0], gemv_groups), 1u, 1u)];
+              threadsPerThreadgroup:MTLSizeMake(32u * (4u << vi), 1u, 1u)];
             if (do_post_fwht) {
                 stage_barrier(e, enc_conc, yf);
                 uint32_t ocfg[2] = {w->fmt.rows, w->pr};
@@ -375,7 +394,8 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
         }
         stage_barrier(e, enc_conc, xf);
         {
-            [e setComputePipelineState:w->gemv_f32_opt];
+            const uint32_t vi = gemv_opt_variant(w, cfg[0], gemv_groups, 2048u);
+            [e setComputePipelineState:w->gemv_f32_opt[vi]];
             [e setBuffer:w->payload offset:w->payload_offset_bytes atIndex:0];
             [e setBuffer:w->tile_row_rates offset:0 atIndex:1];
             [e setBuffer:w->lutHalf2 offset:0 atIndex:2];
@@ -384,7 +404,7 @@ static ftq_status encode_gemv_f32_impl(ftq_metal_ctx *c, const ftq_metal_tensor 
             [e setBuffer:(do_post_fwht ? yf : by) offset:(do_post_fwht ? 0u : off_y) atIndex:5];
             [e setBytes:cfg length:sizeof(cfg) atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake(gemv_groups, 1u, 1u)
-              threadsPerThreadgroup:MTLSizeMake(gemv_split_threads(w->gemv_f32_opt, cfg[0], gemv_groups), 1u, 1u)];
+              threadsPerThreadgroup:MTLSizeMake(32u * (4u << vi), 1u, 1u)];
         }
         if (do_post_fwht) {
             stage_barrier(e, enc_conc, yf);
