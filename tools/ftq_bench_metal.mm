@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "ftq_bench.hpp"
+#include "ftq/ftq_metal.h"
+
+#include <chrono>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+const char *kBenchMetalSource = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bench_flush_u32(
+    device uint *buf [[buffer(0)]],
+    constant uint &n_words [[buffer(1)]],
+    constant uint &seed [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    uint stride = 262144u;
+    for (uint idx = gid; idx < n_words; idx += stride) {
+        buf[idx] = (idx ^ seed) + 1u;
+    }
+}
+
+kernel void bench_gather_f16_to_f32(
+    device const half *table [[buffer(0)]],
+    device const int *row_ids [[buffer(1)]],
+    device float *dst [[buffer(2)]],
+    constant uint &vocab [[buffer(3)]],
+    constant uint &dim [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tg_size [[threads_per_threadgroup]]) {
+    int rid = row_ids[tg];
+    device float4 *out4 = reinterpret_cast<device float4 *>(dst + size_t(tg) * size_t(dim));
+    uint dim4 = dim / 4u;
+    if (rid < 0 || uint(rid) >= vocab) {
+        for (uint c4 = tid; c4 < dim4; c4 += tg_size) out4[c4] = float4(0.0f);
+        for (uint c = dim4 * 4u + tid; c < dim; c += tg_size) dst[size_t(tg) * dim + c] = 0.0f;
+        return;
+    }
+    device const half *src = table + size_t(rid) * size_t(dim);
+    device const half4 *src4 = reinterpret_cast<device const half4 *>(src);
+    for (uint c4 = tid; c4 < dim4; c4 += tg_size) {
+        out4[c4] = float4(src4[c4]);
+    }
+    for (uint c = dim4 * 4u + tid; c < dim; c += tg_size) {
+        dst[size_t(tg) * size_t(dim) + c] = float(src[c]);
+    }
+}
+)";
+
+struct MetalBenchEnv {
+    ftq_metal_ctx *ctx = nullptr;
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> flush_pso = nil;
+    id<MTLComputePipelineState> gather_f16_pso = nil;
+    id<MTLBuffer> flush_buf = nil;
+    uint32_t flush_words = 0u;
+
+    ~MetalBenchEnv() {
+        if (ctx) ftq_metal_destroy(ctx);
+    }
+};
+
+bool init_metal_env(const ftq_bench::BenchConfig &cfg, MetalBenchEnv &env) {
+    ftq_status st = ftq_metal_create(&env.ctx);
+    if (st != FTQ_OK || !env.ctx) {
+        std::fprintf(stderr, "ftq_metal_create failed: %s\n", ftq_strerror(st));
+        return false;
+    }
+    env.dev = (__bridge id<MTLDevice>)ftq_metal_device(env.ctx);
+    env.queue = [env.dev newCommandQueue];
+    if (!env.dev || !env.queue) {
+        std::fprintf(stderr, "Failed to create Metal command queue\n");
+        return false;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [env.dev newLibraryWithSource:[NSString stringWithUTF8String:kBenchMetalSource]
+                                               options:nil
+                                                 error:&err];
+    if (!lib) {
+        std::fprintf(stderr, "Metal library compile failed: %s\n",
+                     err ? err.localizedDescription.UTF8String : "unknown");
+        return false;
+    }
+    id<MTLFunction> fn_flush = [lib newFunctionWithName:@"bench_flush_u32"];
+    id<MTLFunction> fn_gather = [lib newFunctionWithName:@"bench_gather_f16_to_f32"];
+    env.flush_pso = [env.dev newComputePipelineStateWithFunction:fn_flush error:&err];
+    if (!env.flush_pso) {
+        std::fprintf(stderr, "Metal flush PSO failed\n");
+        return false;
+    }
+    env.gather_f16_pso = [env.dev newComputePipelineStateWithFunction:fn_gather error:&err];
+    if (!env.gather_f16_pso) {
+        std::fprintf(stderr, "Metal gather_f16 PSO failed\n");
+        return false;
+    }
+    if (cfg.cold_mb > 0u) {
+        const size_t bytes = size_t(cfg.cold_mb) * 1024u * 1024u;
+        env.flush_words = uint32_t(bytes / sizeof(uint32_t));
+        env.flush_buf = [env.dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!env.flush_buf) {
+            std::fprintf(stderr, "Failed to allocate %u MiB Metal flush buffer\n", cfg.cold_mb);
+            return false;
+        }
+    }
+    return true;
+}
+
+void flush_metal_cache(MetalBenchEnv &env, uint32_t iter_seed) {
+    if (!env.flush_buf || env.flush_words == 0u) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:env.flush_pso];
+        [enc setBuffer:env.flush_buf offset:0 atIndex:0];
+        [enc setBytes:&env.flush_words length:sizeof(env.flush_words) atIndex:1];
+        [enc setBytes:&iter_seed length:sizeof(iter_seed) atIndex:2];
+        const NSUInteger tg_w = 256u;
+        const NSUInteger n_threads = std::min<NSUInteger>(env.flush_words, 262144u);
+        [enc dispatchThreads:MTLSizeMake(n_threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_w, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+}
+
+template <typename EncodeFn>
+ftq_bench::TimingStats bench_metal_cb(
+    MetalBenchEnv &env, uint32_t warmup, uint32_t iters, EncodeFn &&encode_fn) {
+    for (uint32_t i = 0; i < warmup; ++i) {
+        flush_metal_cache(env, 0x100u + i);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            const ftq_status st = encode_fn(cb);
+            if (st != FTQ_OK) {
+                std::fprintf(stderr, "Metal encode failed: %s\n", ftq_strerror(st));
+                std::exit(2);
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "Metal command buffer failed during warmup\n");
+                std::exit(2);
+            }
+        }
+    }
+
+    std::vector<double> samples;
+    samples.reserve(iters);
+    for (uint32_t i = 0; i < iters; ++i) {
+        flush_metal_cache(env, 0x1000u + i);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [env.queue commandBuffer];
+            const ftq_status st = encode_fn(cb);
+            if (st != FTQ_OK) {
+                std::fprintf(stderr, "Metal encode failed: %s\n", ftq_strerror(st));
+                std::exit(2);
+            }
+            const auto t0 = Clock::now();
+            [cb commit];
+            [cb waitUntilCompleted];
+            const auto t1 = Clock::now();
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "Metal command buffer failed\n");
+                std::exit(2);
+            }
+            const CFTimeInterval gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+            const double us = (gpu_dt > 0.0)
+                ? (gpu_dt * 1e6)
+                : std::chrono::duration<double, std::micro>(t1 - t0).count();
+            samples.push_back(us);
+        }
+    }
+    return ftq_bench::summarize_timings(samples);
+}
+
+int run_metal_row_tile(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
+    const uint64_t fp16_bytes = uint64_t(cfg.vocab) * cfg.dim * sizeof(uint16_t);
+    id<MTLBuffer> buf_fp16 = [env.dev newBufferWithLength:size_t(fp16_bytes) options:MTLResourceStorageModeShared];
+    if (!buf_fp16) {
+        std::fprintf(stderr, "Failed to allocate Metal FP16 embedding table\n");
+        return 1;
+    }
+    {
+        uint16_t *p = static_cast<uint16_t *>([buf_fp16 contents]);
+        const size_t n_elems = size_t(cfg.vocab) * cfg.dim;
+        for (size_t i = 0; i < n_elems; ++i) {
+            p[i] = ftq_bench::f32_to_f16_bits(float((i % 29u) - 14) * 0.03125f);
+        }
+    }
+
+    const uint32_t max_batch = *std::max_element(cfg.batches.begin(), cfg.batches.end());
+    id<MTLBuffer> buf_dst = [env.dev newBufferWithLength:size_t(max_batch) * cfg.dim * sizeof(float)
+                                                options:MTLResourceStorageModeShared];
+    std::vector<id<MTLBuffer>> buf_ids_vec;
+    for (uint32_t b : cfg.batches) {
+        auto ids = ftq_bench::make_row_ids(cfg.vocab, b, 0xCAFE0000ULL + b);
+        id<MTLBuffer> bid = [env.dev newBufferWithBytes:ids.data()
+                                                 length:ids.size() * sizeof(int32_t)
+                                                options:MTLResourceStorageModeShared];
+        buf_ids_vec.push_back(bid);
+    }
+
+    std::printf("\n================================================================================\n");
+    std::printf("[Metal Row-Tile Gather] device=\"%s\" vocab=%u dim=%u cold_flush=%uMB iters=%u\n",
+                ftq_metal_device_name(env.ctx), cfg.vocab, cfg.dim, cfg.cold_mb, cfg.iters);
+    std::printf("  FP16 table footprint: %.2f MiB\n", ftq_bench::payload_mib(fp16_bytes));
+
+    for (uint16_t q3 : cfg.rates_q3) {
+        auto h16 = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, 0u, 0x1000u + q3, 0u, 0u);
+        auto hrt = ftq_bench::make_synth_ftq_tensor(cfg.vocab, cfg.dim, q3, FTQ_FLAG_ROW_TILE, 0x2000u + q3, 0u, 0u);
+        ftq_metal_tensor *w16 = nullptr;
+        ftq_metal_tensor *wrt = nullptr;
+        ftq_status st = ftq_metal_tensor_create(env.ctx, &h16.view, &w16);
+        if (st != FTQ_OK) {
+            std::fprintf(stderr, "ftq_metal_tensor_create(16x16) failed: %s\n", ftq_strerror(st));
+            return 1;
+        }
+        st = ftq_metal_tensor_create(env.ctx, &hrt.view, &wrt);
+        if (st != FTQ_OK) {
+            std::fprintf(stderr, "ftq_metal_tensor_create(row_tile) failed: %s\n", ftq_strerror(st));
+            ftq_metal_tensor_destroy(w16);
+            return 1;
+        }
+
+        const uint64_t b16 = h16.payload.size() + h16.scales_f16.size() * 2u;
+        const uint64_t brt = hrt.payload.size() + hrt.scales_f16.size() * 2u;
+        std::printf("\n--- rate_q3=%u (%.3f bpw) | 16x16=%.2f MiB | row-tile=%.2f MiB (%.2fx vs FP16) ---\n",
+                    q3, double(q3) / 8.0, ftq_bench::payload_mib(b16), ftq_bench::payload_mib(brt),
+                    double(fp16_bytes) / double(brt));
+        std::printf("  %7s | %10s | %10s | %10s | %9s | %9s | %10s\n",
+                    "n_rows", "FP16(us)", "16x16(us)", "RowT(us)", "vs 16x16", "vs FP16", "RT GB/s");
+
+        for (size_t bi = 0; bi < cfg.batches.size(); ++bi) {
+            const uint32_t n_rows = cfg.batches[bi];
+            id<MTLBuffer> bid = buf_ids_vec[bi];
+            const auto s_fp16 = bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:env.gather_f16_pso];
+                [enc setBuffer:buf_fp16 offset:0 atIndex:0];
+                [enc setBuffer:bid offset:0 atIndex:1];
+                [enc setBuffer:buf_dst offset:0 atIndex:2];
+                const uint32_t v = cfg.vocab;
+                const uint32_t d = cfg.dim;
+                [enc setBytes:&v length:sizeof(v) atIndex:3];
+                [enc setBytes:&d length:sizeof(d) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                return FTQ_OK;
+            });
+            const auto s_16 = bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
+                return ftq_metal_encode_get_rows_f32(
+                    env.ctx, w16, (__bridge void *)cb, (__bridge void *)bid, 0, n_rows, (__bridge void *)buf_dst, 0, 0);
+            });
+            const auto s_rt = bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
+                return ftq_metal_encode_get_rows_f32(
+                    env.ctx, wrt, (__bridge void *)cb, (__bridge void *)bid, 0, n_rows, (__bridge void *)buf_dst, 0, 0);
+            });
+            const uint64_t row_bytes = uint64_t(n_rows) * ((uint64_t(cfg.dim) * q3) / 8u + sizeof(uint16_t) + uint64_t(cfg.dim) * sizeof(float));
+            std::printf("  %7u | %10.1f | %10.1f | %10.1f | %8.2fx | %8.2fx | %9.1f\n",
+                        n_rows, s_fp16.min_us, s_16.min_us, s_rt.min_us,
+                        s_16.min_us / std::max(1e-6, s_rt.min_us),
+                        s_fp16.min_us / std::max(1e-6, s_rt.min_us),
+                        ftq_bench::effective_gbps(row_bytes, s_rt.min_us));
+        }
+        ftq_metal_tensor_destroy(wrt);
+        ftq_metal_tensor_destroy(w16);
+    }
+    return 0;
+}
+
+int run_metal_moe_rot(MetalBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
+    const uint32_t max_tok = *std::max_element(cfg.tokens.begin(), cfg.tokens.end());
+    const uint32_t gemm_flags = ftq_bench::gemm_flags_for_mode(cfg.mode);
+
+    auto run_subsuite = [&](const char *title, uint32_t rows, uint32_t cols, uint32_t n_x_slots, bool is_out_side) -> int {
+        std::printf("\n================================================================================\n");
+        std::printf("[Metal MoE %s] device=\"%s\" E=%u top_k=%u shape=[%u,%u] n_x_slots=%u mode=%s cold=%uMB iters=%u\n",
+                    title, ftq_metal_device_name(env.ctx), cfg.experts, cfg.top_k, rows, cols,
+                    n_x_slots, ftq_bench::mode_name(cfg.mode), cfg.cold_mb, cfg.iters);
+
+        const uint32_t pr_max = ((rows + 127u) / 128u) * 128u;
+        const size_t x_bytes = size_t(max_tok) * n_x_slots * cols * sizeof(float);
+        const size_t y_bytes = size_t(max_tok) * cfg.top_k * std::max(rows, pr_max) * sizeof(float);
+        auto x_host = ftq_bench::make_f32_vec(x_bytes / sizeof(float), is_out_side ? 0xBEEF2u : 0xBEEF1u);
+        id<MTLBuffer> buf_x = [env.dev newBufferWithBytes:x_host.data() length:x_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_y = [env.dev newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
+
+        std::vector<id<MTLBuffer>> buf_ids_vec;
+        for (uint32_t nt : cfg.tokens) {
+            auto ids = ftq_bench::make_moe_ids(nt, cfg.top_k, cfg.experts, 0xFACE0000ULL + nt);
+            buf_ids_vec.push_back([env.dev newBufferWithBytes:ids.data()
+                                                       length:ids.size() * sizeof(int32_t)
+                                                      options:MTLResourceStorageModeShared]);
+        }
+
+        const uint32_t rot_flag = is_out_side ? FTQ_FLAG_ROT_OUT_128 : FTQ_FLAG_ROT_IN_128;
+
+        for (uint16_t q3 : cfg.moe_rates_q3) {
+            auto pack_unrot = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, 0u, false, 0x3000u + q3);
+            auto pack_per   = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, false, 0x4000u + q3);
+            auto pack_share = ftq_bench::build_moe_blob_pack(cfg.experts, rows, cols, q3, rot_flag, true,  0x5000u + q3);
+
+            auto create_tbl = [&](const ftq_bench::MoeBlobPack &pk, id<MTLBuffer> __strong &out_buf, ftq_metal_moe_table **out_tbl) -> bool {
+                out_buf = [env.dev newBufferWithBytes:pk.blobs.data() length:pk.blobs.size() options:MTLResourceStorageModeShared];
+                if (!out_buf) return false;
+                const ftq_status st = ftq_metal_moe_table_from_blob_buffer(
+                    env.ctx, cfg.experts, pk.headers64.data(), (__bridge void *)out_buf, 0, 0, out_tbl);
+                if (st != FTQ_OK) {
+                    std::fprintf(stderr, "ftq_metal_moe_table_from_blob_buffer failed: %s\n", ftq_strerror(st));
+                    return false;
+                }
+                return true;
+            };
+
+            id<MTLBuffer> b_unrot = nil, b_per = nil, b_share = nil;
+            ftq_metal_moe_table *t_unrot = nullptr, *t_per = nullptr, *t_share = nullptr;
+            if (!create_tbl(pack_unrot, b_unrot, &t_unrot) ||
+                !create_tbl(pack_per, b_per, &t_per) ||
+                !create_tbl(pack_share, b_share, &t_share)) {
+                return 1;
+            }
+
+            if (is_out_side) {
+                if (ftq_metal_moe_table_has_shared_rot_out(t_per) != 0 ||
+                    ftq_metal_moe_table_has_shared_rot_out(t_share) != 1) {
+                    std::fprintf(stderr, "Metal shared_rot_out introspection mismatch\n");
+                    return 1;
+                }
+            } else {
+                if (ftq_metal_moe_table_has_shared_rot_in(t_per) != 0 ||
+                    ftq_metal_moe_table_has_shared_rot_in(t_share) != 1) {
+                    std::fprintf(stderr, "Metal shared_rot_in introspection mismatch\n");
+                    return 1;
+                }
+            }
+
+            std::printf("\n--- rate_q3=%u (%.3f bpw) | w8a8_eligible=%d ---\n",
+                        q3, double(q3) / 8.0, ftq_metal_moe_table_is_w8a8_eligible(t_share));
+            std::printf("  %6s | %10s | %10s | %10s | %10s | %9s | %10s\n",
+                        "tokens", "unrot(us)", "perExp(us)",
+                        is_out_side ? "keepRO(us)" : "shared(us)",
+                        "vs perExp", "vs unrot", "RotSaved%");
+
+            for (size_t ti = 0; ti < cfg.tokens.size(); ++ti) {
+                const uint32_t nt = cfg.tokens[ti];
+                id<MTLBuffer> bid = buf_ids_vec[ti];
+
+                auto run_tbl = [&](const ftq_metal_moe_table *tbl, uint32_t extra_flags) {
+                    ftq_moe_gemm_desc d{};
+                    ftq_moe_gemm_desc_init(&d);
+                    d.flags = gemm_flags | extra_flags;
+                    d.n_tokens = nt;
+                    d.top_k = cfg.top_k;
+                    d.n_x_slots = n_x_slots;
+                    if ((extra_flags & FTQ_MOE_KEEP_ROT_OUT) != 0u) {
+                        d.y_slot_stride_bytes = uint64_t(pr_max) * sizeof(float);
+                    }
+                    return bench_metal_cb(env, cfg.warmup, cfg.iters, [&](id<MTLCommandBuffer> cb) -> ftq_status {
+                        return ftq_metal_encode_moe_gemm_f32(
+                            env.ctx, tbl, (__bridge void *)cb, &d,
+                            (__bridge void *)bid, 0, nullptr, 0,
+                            (__bridge void *)buf_x, 0, (__bridge void *)buf_y, 0);
+                    });
+                };
+
+                const auto s_unrot = run_tbl(t_unrot, 0u);
+                const auto s_per   = run_tbl(t_per, 0u);
+                const auto s_share = run_tbl(t_share, is_out_side ? FTQ_MOE_KEEP_ROT_OUT : 0u);
+
+                const double ov_per = s_per.min_us - s_unrot.min_us;
+                const double saved_pct = (ov_per > 1.0)
+                    ? (100.0 * (s_per.min_us - s_share.min_us) / ov_per)
+                    : 0.0;
+                const double vs_unrot_pct = 100.0 * (s_share.min_us - s_unrot.min_us) / std::max(1e-6, s_unrot.min_us);
+                std::printf("  %6u | %10.1f | %10.1f | %10.1f | %9.2fx | %+8.1f%% | %9.1f%%\n",
+                            nt, s_unrot.min_us, s_per.min_us, s_share.min_us,
+                            s_per.min_us / std::max(1e-6, s_share.min_us),
+                            vs_unrot_pct, saved_pct);
+            }
+
+            ftq_metal_moe_table_destroy(t_share);
+            ftq_metal_moe_table_destroy(t_per);
+            ftq_metal_moe_table_destroy(t_unrot);
+        }
+        return 0;
+    };
+
+    if (run_subsuite("Shared ROT_IN (gate/up-like)", cfg.moe_rows, cfg.moe_cols, 1u, false) != 0) return 1;
+    const uint32_t out_r = cfg.custom_moe_shape ? cfg.moe_rows : cfg.moe_cols;
+    const uint32_t out_c = cfg.custom_moe_shape ? cfg.moe_cols : cfg.moe_rows;
+    if (run_subsuite("Shared ROT_OUT + KEEP_ROT_OUT (down-like)", out_r, out_c, cfg.top_k, true) != 0) return 1;
+    return 0;
+}
+
+} // namespace
+
+namespace ftq_bench {
+
+int run_metal_benchmarks(const BenchConfig &cfg) {
+    MetalBenchEnv env;
+    if (!init_metal_env(cfg, env)) return 1;
+    if (cfg.suite == SuiteKind::All || cfg.suite == SuiteKind::RowTile) {
+        if (run_metal_row_tile(env, cfg) != 0) return 1;
+    }
+    if (cfg.suite == SuiteKind::All || cfg.suite == SuiteKind::MoeRot) {
+        if (run_metal_moe_rot(env, cfg) != 0) return 1;
+    }
+    return 0;
+}
+
+} // namespace ftq_bench
