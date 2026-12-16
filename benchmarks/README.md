@@ -4,18 +4,17 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 
 ## Metric Definitions
 
-- **Weight NMSE** is the sum of squared reconstruction errors divided by the sum of squared reference weights, weighted by the schedule. The left chart uses the recorded **weight SQNR** in dB, equivalent to `-10 log10(NMSE)`.
+- **Weight NMSE** is the sum of squared reconstruction errors divided by the sum of squared reference weights, weighted by the schedule. The chart converts the logged weight SQNR to `NMSE = 10^(-SQNR/10)` and plots the ratio on a logarithmic scale.
 - **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative $L_2$ error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU ($\|\hat{y} - y\|_2 / \|y\|_2 \times 100\%$).
-- **Decode output SNR** in dB is `20 log10(100 / L2%)` using the relative L2 percentage in the benchmark log. Both plots use the same dB scale. A negative value is retained when relative L2 exceeds 100%.
 - **Schedule-scaled core-layer latency (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: synthetic graph time in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
 
 ## Recorded Baseline Snapshot (README Charts)
 
 **Eligibility.** Only native GGUF types are measured. A type must fit every projection without substitution. All 17 types fit Qwen4. Inkling accepts four (`Q4_0`, `IQ4_NL`, `Q5_0`, `Q8_0`). The 13 FTQ rates are measured independently on both models. Archived timing logs have paired columns. The chart reader retains the independent FTQ measurements, discards substituted GGUF values and ignores archived ratios and aggregates.
 
-**Rate coverage.** The coverage plot counts distinct storage costs among the 17 baseline types. GGUF rates are rounded back to bytes per 256 weights from the printed G-BPW. FTQ rates come from `ftq-cli info` plus 16/K bits per weight for one FP16 scale per row, using unrotated 16×16 tiles and a built-in codebook. Container headers are excluded for both. Capability counts do not imply 57 quality measurements.
+**Rate coverage.** The top row shows the 57 nominal FTQ payload rates from `ftq-cli info`. The other rows show measured effective bpw for the 17 native GGUF types on Qwen4. Types sharing a cost within a row share a marker.
 
-**Quality and compression.** [Qwen4 on RTX 4090](results/quality32_4090_qwen4.txt) and [Inkling on RTX 4090](results/quality32_4090_inkling2.txt) use 32 refinement passes, Gaussian weights, seed 42, and no Hadamard rotation. The snapshots contain independent native rows extracted from the original measurements. Columns give format, effective bpw, SQNR in dB, M=1 L2 error in percent and diagnostic timings. Qwen4 blobs were encoded on RTX 4090 and Inkling blobs on RTX PRO 6000. Both quality evaluations ran on RTX 4090 with one timing iteration, without requiring an idle GPU. Their timings are excluded from the performance charts.
+**Quality and compression.** The README plots Qwen4 only. The FTQ and GGUF points both include quantization metadata in their effective bpw. [Qwen4 on RTX 4090](results/quality32_4090_qwen4.txt) and [Inkling on RTX 4090](results/quality32_4090_inkling2.txt) use 32 refinement passes, Gaussian weights, seed 42, and no Hadamard rotation. The snapshots contain independent native rows extracted from the original measurements. Columns give format, effective bpw, SQNR in dB, M=1 L2 error in percent and diagnostic timings. Qwen4 blobs were encoded on RTX 4090 and Inkling blobs on RTX PRO 6000. Both quality evaluations ran on RTX 4090 with one timing iteration, without requiring an idle GPU. Their timings are excluded from the performance charts.
 
 **Inference performance (2 refinement passes).** The charts report milliseconds for each format at its effective bpw. The links below point to historical logs before filtering.
 

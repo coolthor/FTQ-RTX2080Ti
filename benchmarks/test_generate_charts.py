@@ -15,9 +15,11 @@ class NativeComparisonTests(unittest.TestCase):
         rates = charts.parse_ftq_cli_info(self.results / "ftq_cli_info.txt")
         for theme in charts.THEMES.values():
             svg = charts.build_bitrates_svg(rates, qwen["gguf"], theme)
-            self.assertEqual(svg.count("<circle "), 17 + 4)
-            self.assertIn("17 native types at 13 distinct rates", svg)
-            self.assertIn("4 native types at 3 distinct rates", svg)
+            markers = ET.fromstring(svg).findall(".//{*}circle")
+            self.assertEqual(len(markers), 57)
+            self.assertTrue(all(m.get("fill") == "#00E7B0" for m in markers))
+            for row in qwen["gguf"]:
+                self.assertIn(row["name"], svg)
             with self.assertRaises(ValueError):
                 charts.build_bitrates_svg(rates[:-1], qwen["gguf"], theme)
 
@@ -53,12 +55,23 @@ class NativeComparisonTests(unittest.TestCase):
         qwen, ink = [charts.parse_bench_file(self.results / f"quality32_4090_{m}.txt")
                      for m in ("qwen4", "inkling2")]
         for theme in charts.THEMES.values():
-            quality = charts.build_quality_svg(qwen, ink, theme)
+            quality = charts.build_quality_svg(qwen, theme)
             speed = charts.build_latency_svg("Inkling-2-Mini", [("CUDA", ink)], theme)
-            self.assertEqual(quality.count("<title>"), 2*(13+17+13+4))
-            self.assertIn("IQ1_M · 1.750 bpw · 4.70 dB", quality)
-            self.assertIn("IQ1_M · 1.750 bpw · -1.21 dB", quality)
-            self.assertNotIn("%", quality)
+            root = ET.fromstring(quality)
+            labels = [el.text for el in root.findall(".//{*}text")]
+            self.assertIn("Normalized mean squared error (NMSE)", labels)
+            self.assertIn("Effective bits per weight (bpw)", labels)
+            self.assertNotIn("Inkling", quality)
+            self.assertNotIn("dB", quality)
+            for row in qwen["gguf"]:
+                self.assertEqual(labels.count(row["name"]), 1)
+            points = root.findall(".//{*}circle")[1:]  # Skip the legend.
+            self.assertEqual(len(points), 13)
+            for point, row in zip(points, qwen["ftq"]):
+                self.assertEqual(point.get("fill"), "#00E7B0")
+                self.assertAlmostEqual((float(point.get("cx")) - 100) / 120 + 1, row["bpw"])
+                nmse = 10 ** ((110 - float(point.get("cy"))) / 80)
+                self.assertAlmostEqual(nmse, 10 ** (-row["sqnr"] / 10))
             for name in charts.INKLING_FALLBACKS:
                 self.assertNotIn(f">{name}</text>", speed)
             for chart in (quality, speed):

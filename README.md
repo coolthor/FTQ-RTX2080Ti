@@ -30,7 +30,7 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bitrates-coverage-dark.svg">
-  <img alt="FTQ retains 57 rates at K=2048 and K=1152. The 17 tested GGUF types provide 13 and 3 distinct native rates respectively." src="docs/assets/bitrates-coverage-light.svg" width="100%">
+  <img alt="57 FTQ payload rates from 1 to 8 bpw and measured storage costs for GGUF IQ, K and legacy types on Qwen4." src="docs/assets/bitrates-coverage-light.svg" width="100%">
 </picture>
 
 ---
@@ -39,19 +39,14 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
-  <img alt="Weight SQNR and decode output SNR in decibels at measured effective bpw for each native format" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
+  <img alt="Qwen4-35B-A3B weight NMSE versus effective bits per weight for FTQ and 17 native GGUF types" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
 </picture>
 
-The [quality benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) uses synthetic Gaussian weights, **32 refinement passes** and no Hadamard rotation. Each point shows one format at its measured storage cost. The horizontal axis shows effective bits per weight. **Higher dB means less relative error** on both plots.
-
-**Native support only.** The 13 GGUF types [unsupported at K=1152](#native-support-for-irregular-tensor-shapes) have no Inkling points. FTQ measurements remain visible throughout the tested range. Different effective bitrates are never treated as equal budgets.
-
 <!-- quality-summary -->
-- **Qwen4-35B-A3B** · 13 FTQ rates and 17 native GGUF types measured.
-- **Inkling-2-Mini** · 13 FTQ rates and 4 native GGUF types measured.
+The [Qwen4-35B-A3B benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) measures **13 FTQ rates and 17 native GGUF types** on synthetic Gaussian weights using an RTX 4090, 32 refinement passes and no Hadamard rotation.
 <!-- /quality-summary -->
 
-Weight SQNR measures how closely the reconstructed weights match the original weights. Decode output SNR measures how closely one decode step (M=1) matches the FP32 layer output. At 0 dB, error energy equals reference energy. Negative values indicate greater error energy. Neither metric measures downstream perplexity.
+The horizontal axis includes scales and block metadata. The vertical axis shows **normalized mean squared error (NMSE)** on a logarithmic scale. Lower values mean less weight reconstruction error. The green line connects measured FTQ points. Each GGUF marker shows a native type at its own storage cost.
 
 ---
 
