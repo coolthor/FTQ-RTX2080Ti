@@ -41,6 +41,14 @@ class NativeComparisonTests(unittest.TestCase):
             p.write_text("\n".join(lines))
             self.assertEqual(charts.parse_bench_file(p), expected)
 
+    def test_rejects_native_label_with_upgraded_storage(self):
+        raw = (self.results / "quality32_4090_inkling2.txt").read_text()
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mislabeled.txt"
+            p.write_text(raw.replace("Q4_0 | 4.500", "Q4_0 | 5.500"))
+            with self.assertRaisesRegex(ValueError, "Q4_0 storage cost"):
+                charts.parse_bench_file(p)
+
     def test_independent_series(self):
         qwen, ink = [charts.parse_bench_file(self.results / f"quality32_4090_{m}.txt")
                      for m in ("qwen4", "inkling2")]

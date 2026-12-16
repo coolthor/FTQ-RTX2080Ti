@@ -77,6 +77,16 @@ def parse_ftq_cli_info(path: Path) -> List[Tuple[float, int, int, int]]:
     return rows
 
 
+# Bytes per 256 weights, including per-block metadata. A mixture of types
+# must never be published under the label of a single native format.
+NATIVE_BYTES_256 = {
+    "IQ1_S": 50, "IQ1_M": 56, "IQ2_XXS": 66, "IQ2_XS": 74, "IQ2_S": 82,
+    "Q2_K": 84, "IQ3_XXS": 98, "IQ3_S": 110, "Q3_K": 110, "IQ4_XS": 136,
+    "Q4_0": 144, "IQ4_NL": 144, "Q4_K": 144, "Q5_0": 176, "Q5_K": 176,
+    "Q6_K": 210, "Q8_0": 272,
+}
+
+
 def parse_bench_file(path: Path) -> Dict:
     """Split archived paired logs into independent series before plotting."""
     series = {"ftq": {}, "gguf": {}}
@@ -107,6 +117,10 @@ def parse_bench_file(path: Path) -> Dict:
     expected = INKLING_NATIVE if "Inkling" in header else INKLING_NATIVE | set(INKLING_FALLBACKS)
     if not header or set(series["gguf"]) != expected or len(series["ftq"]) != 13:
         raise ValueError(f"Unexpected native format list in {path}")
+    for name, row in series["gguf"].items():
+        # BPW is printed to three decimal places in the logs.
+        if not abs(row["bpw"] - NATIVE_BYTES_256[name] / 32) <= 0.00050001:
+            raise ValueError(f"{path}: {name} storage cost does not match the native type")
     return {k: sorted(v.values(), key=lambda r: r["bpw"]) for k, v in series.items()}
 
 
