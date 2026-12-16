@@ -34,6 +34,15 @@ class TorchEncodeTests(unittest.TestCase):
         err = float(np.sum((ref.astype(np.float64) - rec.astype(np.float64)) ** 2))
         return 10.0 * np.log10(sig / (err + 1e-30))
 
+    def test_refinement_default(self):
+        w = torch.from_numpy(np.random.default_rng(42).standard_normal((16, 16), dtype=np.float32))
+        default = ftq.encode_torch(w, bpw=2, device=self.device).to_bytes()
+        for passes in (0, 32):
+            explicit = ftq.encode_torch(w, bpw=2, device=self.device, refine_iters=passes)
+            self.assertEqual(default, explicit.to_bytes())
+        short = ftq.encode_torch(w, bpw=2, device=self.device, refine_iters=2)
+        self.assertNotEqual(default, short.to_bytes())
+
     def test_triton_import_failure_is_visible(self):
         import builtins
         from unittest.mock import Mock, patch

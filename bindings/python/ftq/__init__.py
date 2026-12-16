@@ -48,6 +48,7 @@ FTQ_LUT_INT8_512 = 1
 FTQ_LUT_FP16_1024 = 2
 FTQ_LUT_FP16_512 = 3
 FTQ_LUT_DEFAULT = 0xFF
+FTQ_DEFAULT_REFINE_ITERS = 32
 FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 = 44  # >= 5.500 bpw defaults to FTQ_LUT_FP16_1024
 
 
@@ -1027,6 +1028,12 @@ def fwht128_rows(
     return out
 
 
+def _refine_passes(value: int) -> int:
+    if not isinstance(value, (int, np.integer)) or isinstance(value, bool) or not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError("refine_iters must be a non-negative uint32 integer")
+    return int(value) or FTQ_DEFAULT_REFINE_ITERS
+
+
 def encode(
     weights: np.ndarray,
     bpw: Optional[float] = None,
@@ -1038,6 +1045,7 @@ def encode(
     rot_out: Optional[bool] = None,
     row_tile: bool = False,
     quality: int = FTQ_QUALITY_EXACT,
+    refine_iters: int = FTQ_DEFAULT_REFINE_ITERS,
     closure_budget: int = 0,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
@@ -1097,6 +1105,7 @@ def encode(
 
     opts = FtqEncodeOpts()
     _lib().ftq_encode_opts_init(ctypes.byref(opts))
+    opts.refine_iters = _refine_passes(refine_iters)
     opts.quality = quality
     opts.fit_custom_lut = 1 if fit_custom_lut else 0
     opts.sign_seed = sign_seed
@@ -1188,6 +1197,7 @@ __all__ = [
     "FTQ_LUT_FP16_1024",
     "FTQ_LUT_FP16_512",
     "FTQ_LUT_DEFAULT",
+    "FTQ_DEFAULT_REFINE_ITERS",
     "FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3",
     "default_lut_kind",
     "FTQ_LUT_ID_CUSTOM",

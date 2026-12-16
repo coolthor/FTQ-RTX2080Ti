@@ -920,7 +920,7 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
     uint32_t wid = (worker_id < c->n_workers) ? worker_id : (worker_id % c->n_workers);
     WorkerScratch ws = bind_worker_scratch(c->worker_ws_base + (size_t)wid * c->per_worker_bytes,
                                            c->opts->quality, c->beam, c->pc, c->U_ldlq != nullptr);
-    const uint32_t iters = c->opts->refine_iters ? c->opts->refine_iters : 2u;
+    const uint32_t iters = c->opts->refine_iters ? c->opts->refine_iters : FTQ_DEFAULT_REFINE_ITERS;
     const uint32_t tile_rows_block = c->row_tile ? 1u : FTQ_TILE_DIM;
     const uint32_t tile_cols_block = c->row_tile ? FTQ_ROW_TILE_COLS : FTQ_TILE_DIM;
 

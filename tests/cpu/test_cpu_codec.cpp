@@ -7,6 +7,26 @@
 #include <cstring>
 
 namespace {
+int check_refinement_default() {
+    ftq_test::Rng rng;
+    std::vector<float> w(16 * 16);
+    for (float &v : w) v = rng.grand();
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    CHECK(opts.refine_iters == 32u, "expected 32 refinement passes");
+    auto encode = [&]() {
+        return ftq::encode_f32(w.data(), 16, 16, 16, 0, FTQ_QUALITY_EXACT, nullptr, &opts);
+    };
+    const auto ref = encode();
+    opts.refine_iters = 0;
+    const auto automatic = encode();
+    CHECK(ref.payload == automatic.payload && ref.scales == automatic.scales, "zero selects default refinement");
+    opts.refine_iters = 1;
+    const auto short_fit = encode();
+    CHECK(ref.payload != short_fit.payload || ref.scales != short_fit.scales, "explicit refinement ignored");
+    return 0;
+}
+
 int check_importance_scale() {
     ftq_test::Rng rng;
     std::vector<float> w(16 * 16), importance(16, 1.0f);
@@ -203,7 +223,8 @@ int check_external_up() {
 } // namespace
 
 int ftq_test_cpu_codec(void) {
-    int errors = check_importance_scale();
+    int errors = check_refinement_default();
+    errors += check_importance_scale();
     errors += check_variable_size_bound();
     errors += check_external_up();
     errors += check_exact_fixed_boundary();

@@ -23,6 +23,8 @@ import numpy as np
 import torch
 
 from . import (
+    FTQ_DEFAULT_REFINE_ITERS,
+    _refine_passes,
     FTQ_FLAG_CUSTOM_LUT,
     FTQ_LUT_ID_CUSTOM,
     FTQ_LUT_ID_GAUSS_FIB,
@@ -506,7 +508,7 @@ def encode_torch(
     fit_custom_lut: bool = False,
     custom_lut: Optional[Union[np.ndarray, torch.Tensor]] = None,
     importance: Optional[torch.Tensor] = None,
-    refine_iters: int = 2,
+    refine_iters: int = FTQ_DEFAULT_REFINE_ITERS,
     sign_seed: int = 0x243F6A8885A308D3,
     input_scale: Optional[torch.Tensor] = None,
     input_format: Optional[str] = None,
@@ -521,6 +523,7 @@ def encode_torch(
     Automatically uses fused Triton CUDA kernels on NVIDIA GPUs when Triton is installed,
     and vectorized PyTorch GPU kernels on Apple Silicon MPS (or CPU fallback).
     """
+    iters = _refine_passes(refine_iters)
     if device is None:
         if weights.device.type in ("cuda", "mps"):
             dev = weights.device
@@ -745,7 +748,6 @@ def encode_torch(
             recon, u_codes = coarse, None
         return all_states, coarse, recon, u_codes
 
-    iters = max(1, int(refine_iters))
     final_states = None
     final_u = None
 

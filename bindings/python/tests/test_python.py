@@ -44,6 +44,15 @@ class BindingSafetyTests(unittest.TestCase):
         cls.tensor = ftq.encode(cls.w, rate_q3=32, row_rates_q3=[8, 16] * 4,
                                 hadamard=True, fit_custom_lut=True, quality=ftq.FTQ_QUALITY_FAST)
 
+    def test_refinement_default(self):
+        default = ftq.encode(self.w, bpw=2).to_bytes()
+        for passes in (0, 32):
+            self.assertEqual(default, ftq.encode(self.w, bpw=2, refine_iters=passes).to_bytes())
+        self.assertNotEqual(default, ftq.encode(self.w, bpw=2, refine_iters=2).to_bytes())
+        for invalid in (-1, 2**32, 1.5, True):
+            with self.assertRaises(ValueError):
+                ftq.encode(self.w, bpw=2, refine_iters=invalid)
+
     def test_rate_validation(self):
         for kwargs in ({"bpw": 8193}, {"bpw": -8191}, {"bpw": 1.01},
                        {"bpw": float("inf")}, {"bpw": float("nan")},

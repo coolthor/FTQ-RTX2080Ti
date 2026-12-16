@@ -105,7 +105,7 @@ impl Default for EncodeOptions {
             scale_kind: sys::FTQ_SCALE_FP16,
             quality: sys::FTQ_QUALITY_EXACT,
             fit_custom_lut: false,
-            refine_iters: 2,
+            refine_iters: sys::FTQ_DEFAULT_REFINE_ITERS,
         }
     }
 }
@@ -639,6 +639,7 @@ mod tests {
     fn owned_blob_accepts_any_alignment_and_outlives_input() {
         let w = gen_normal(17 * 16, 123);
         let default_opts = EncodeOptions::default();
+        assert_eq!(default_opts.refine_iters, 32);
         assert!(!default_opts.rot_in && !default_opts.rot_out);
         let t_default = OwnedTensor::encode_f32(&w, 17, 16, &default_opts, None).unwrap();
         assert_eq!(t_default.fmt().flags & sys::FTQ_FLAG_ROT_BOTH_128, 0);

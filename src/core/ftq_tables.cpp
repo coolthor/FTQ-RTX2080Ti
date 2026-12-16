@@ -274,7 +274,7 @@ FTQ_API void ftq_encode_opts_init(ftq_encode_opts *opts) {
     opts->weight_kind = FTQ_WEIGHT_NONE;
     opts->fit_custom_lut = 0u;
     opts->sign_seed = 0x243F6A8885A308D3ull;
-    opts->refine_iters = 2u;
+    opts->refine_iters = FTQ_DEFAULT_REFINE_ITERS;
 }
 
 FTQ_API ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec) {

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -4370,15 +4371,30 @@ int ftq_test_metal_interop(void) {
                                 std::vector<float> cy(MR, 0.0f);
                                 MCHECK(ftq_gemv_f32(&stv, xp, cy.data(), nullptr) == FTQ_OK, "moe cpu ref");
                                 for (uint32_t r = 0; r < MR; ++r) {
-                                    MCHECK(std::isfinite(yp[r]) && yp[r] == yp_ov[r],
+                                    MCHECK(std::isfinite(yp[r]) && std::isfinite(cy[r]) && yp[r] == yp_ov[r],
                                            "moe d_x==d_y overlap matches separate");
                                     if (t == 2u) {
                                         /* Underflow isolation check: 2^-42 stays non-zero proportional to CPU ref */
                                         MCHECK(std::fabs(yp[r] - cy[r]) <= 1e-4f * std::fabs(cy[r]) + 1e-18f,
                                                "moe 2^-42 underflow isolation");
-                                    } else {
-                                        MCHECK(std::fabs(yp[r] - cy[r]) <= 1e-3f * (1.0f + std::fabs(cy[r])),
+                                    } else if (std::fabs(yp[r] - cy[r]) > 1e-3f * (1.0f + std::fabs(cy[r]))) {
+                                        // With coherent 2^122 inputs a nearly cancelling dot can have a
+                                        // tiny result relative to its terms. Check both implementations
+                                        // against the decoded FP64 dot within one FP32 unit roundoff.
+                                        MCHECK(t == 1u && xp[0] == std::ldexp(1.0f, 122),
                                                "moe output matches CPU ftq_gemv_f32");
+                                        std::vector<float> weights((size_t)MR * MC);
+                                        MCHECK(ftq_decode_f32(&stv, 0, 0, weights.data(), MC * sizeof(float),
+                                                             FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "moe decode reference");
+                                        double dot = 0.0, magnitude = 0.0;
+                                        for (uint32_t c = 0; c < MC; ++c) {
+                                            const double term = (double)weights[(size_t)r * MC + c] * xp[c];
+                                            dot += term;
+                                            magnitude += std::fabs(term);
+                                        }
+                                        const double bound = 0.5 * std::numeric_limits<float>::epsilon() * magnitude;
+                                        MCHECK(std::fabs(yp[r] - dot) <= bound && std::fabs(cy[r] - dot) <= bound,
+                                               "moe coherent-input cancellation exceeds FP32 roundoff");
                                     }
                                 }
                             }

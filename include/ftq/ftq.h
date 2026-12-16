@@ -127,6 +127,7 @@ typedef int32_t ftq_status;
 #define FTQ_LUT_FP16_512     3u  /*  512 x half2   (2048 bytes) - compact 2 KB FP16 grid */
 
 #define FTQ_LUT_DEFAULT                    0xFFu /* sentinel for C++/Python/Rust wrappers -> ftq_default_lut_kind(rate_q3) */
+#define FTQ_DEFAULT_REFINE_ITERS 32u
 #define FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 44u /* >= 5.500 bpw defaults to FTQ_LUT_FP16_1024 */
 
 static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
@@ -330,7 +331,7 @@ typedef struct ftq_encode_opts {
     const float    *weights_imp;       /* Importance / Hessian per weight_kind, or NULL */
     const uint16_t *row_rates_q3;      /* Optional per-tile-row rate_q3[num_tile_rows] for VAR_RATE */
     uint64_t        sign_seed;         /* Deterministic seed for FWHT sign generation (if signs not pre-supplied) */
-    uint32_t        refine_iters;      /* Alternating scale/delta refinement passes (0 = auto: 2) */
+    uint32_t        refine_iters;      /* Alternating scale/delta refinement passes (0 = default: 32) */
     uint32_t        reserved;          /* Must be 0 */
 } ftq_encode_opts;
 

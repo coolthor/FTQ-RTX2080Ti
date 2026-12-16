@@ -47,6 +47,7 @@ pub const fn ftq_quality_adaptive(budget: u32) -> u32 {
         _ => u32::MAX,
     }
 }
+pub const FTQ_DEFAULT_REFINE_ITERS: u32 = 32;
 pub const FTQ_QUALITY_EXACT: u32 = 0;
 pub const FTQ_QUALITY_BALANCED: u32 = 1;
 pub const FTQ_QUALITY_FAST: u32 = 2;

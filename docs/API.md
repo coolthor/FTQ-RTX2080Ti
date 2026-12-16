@@ -15,6 +15,14 @@
 - `size_t ftq_lut_byte_size(uint8_t lut_kind)` — Returns `2048` (`FTQ_LUT_INT8_1024`, default `< 5.500 bpw`), `1024` (`FTQ_LUT_INT8_512`), `4096` (`FTQ_LUT_FP16_1024`, default `>= 5.500 bpw`), or `2048` (`FTQ_LUT_FP16_512`). Callers passing a custom INT8 LUT at `rate_q3 >= 44` after `ftq_format_init` must set `fmt.lut_kind` explicitly (`ftq_format_init` selects default from `rate_q3`, including `FTQ_FLAG_VAR_RATE` tensors via base `fmt.rate_q3`).
 - `const void *ftq_builtin_lut_resolve(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version)` — Resolves a versioned built-in codebook pointer (e.g., `FTQ_LUT_ID_GAUSS_FIB`, `FTQ_LUT_VER_V1`); `ftq_tensor.lut` is always non-NULL in memory.
 
+### Scale and fine-step refinement
+
+The native encoder and both Python encoders default to **32 passes**. Set
+`ftq_encode_opts.refine_iters` in C/C++, `EncodeOptions.refine_iters` in Rust,
+or pass `refine_iters=2` to `ftq.encode` or `ftq.encode_torch` to reproduce
+the former two-pass setting. Zero selects the current default. More passes
+increase offline encoding time. The wire format and decoder are unchanged.
+
 ### Budgeted adaptive closure (CPU encoder)
 
 Set `opts.quality = ftq_quality_adaptive(6)` before querying workspace and encoding.
@@ -23,7 +31,7 @@ C++ callers can pass the same value as the quality argument. Rust exposes
 `FTQ_QUALITY_ADAPTIVE_32` select the same budgets. In Python use
 `ftq.encode(weights, bpw=2, closure_budget=6)` with the default EXACT quality.
 This option applies to the native CPU encoder only. The separate
-`encode_torch` implementation retains its original two passes.
+`encode_torch` implementation does not use the CPU closure budget.
 
 Budget zero selects unchanged EXACT. Values 2 through 32 cap extra passes per
 tile after scale and fine-step refinement. Other budgets are invalid. One
