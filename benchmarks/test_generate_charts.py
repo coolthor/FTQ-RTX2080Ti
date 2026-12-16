@@ -59,7 +59,9 @@ class NativeComparisonTests(unittest.TestCase):
             for name in charts.INKLING_FALLBACKS:
                 self.assertNotIn(f">{name}</text>", speed)
             for chart in (quality, speed):
-                ET.fromstring(chart)
+                root = ET.fromstring(chart)
+                for label in root.findall(".//{*}text"):
+                    self.assertLess(float(label.attrib["y"]) + 5, float(root.attrib["height"]))
                 self.assertNotIn("N/A", chart)
                 self.assertNotIn("×", chart)
 

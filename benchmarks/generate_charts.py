@@ -298,7 +298,7 @@ def build_quality_svg(qwen_data: Dict, ink_data: Dict, theme: Dict[str, str]) ->
 def build_latency_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[str, str]) -> str:
     """Keep timings in milliseconds and separate formats by family."""
     ink = model == "Inkling-2-Mini"
-    height = 750 if ink else 1101
+    height = 775 if ink else 1101
     title = f"{model} · Core-layer latency"
     out = svg_header(1080, height, theme, title)
     text, rect = drawing_tools(out, theme)
