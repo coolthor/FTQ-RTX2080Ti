@@ -4,8 +4,9 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 
 ## Metric Definitions
 
-- **Weight NMSE** is the sum of squared reconstruction errors divided by the sum of squared reference weights, weighted by the schedule. The chart reports `100 × 10^(-SQNR/10)` percent for each format independently.
+- **Weight NMSE** is the sum of squared reconstruction errors divided by the sum of squared reference weights, weighted by the schedule. The left chart uses the recorded **weight SQNR** in dB, equivalent to `-10 log10(NMSE)`.
 - **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative $L_2$ error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU ($\|\hat{y} - y\|_2 / \|y\|_2 \times 100\%$).
+- **Decode output SNR** in dB is `20 log10(100 / L2%)` using the relative L2 percentage in the benchmark log. Both plots use the same dB scale. A negative value is retained when relative L2 exceeds 100%.
 - **Schedule-scaled core-layer latency (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: synthetic graph time in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
 
 ## Recorded Baseline Snapshot (README Charts)

@@ -39,10 +39,10 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
-  <img alt="Weight NMSE and decode output L2 error at measured effective bpw for each native format" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
+  <img alt="Weight SQNR and decode output SNR in decibels at measured effective bpw for each native format" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
 </picture>
 
-The [quality benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) uses synthetic Gaussian weights, **32 refinement passes** and no Hadamard rotation. Each point shows one format at its measured storage cost. The two axes show how much space it uses and how much error it introduces.
+The [quality benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) uses synthetic Gaussian weights, **32 refinement passes** and no Hadamard rotation. Each point shows one format at its measured storage cost. The horizontal axis shows effective bits per weight. **Higher dB means less relative error** on both plots.
 
 **Native support only.** The 13 GGUF types [unsupported at K=1152](#native-support-for-irregular-tensor-shapes) have no Inkling points. FTQ measurements remain visible throughout the tested range. Different effective bitrates are never treated as equal budgets.
 
@@ -51,7 +51,7 @@ The [quality benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-c
 - **Inkling-2-Mini** · 13 FTQ rates and 4 native GGUF types measured.
 <!-- /quality-summary -->
 
-Weight NMSE measures parameter-weighted reconstruction error (`10^(-SQNR/10)`). L2 error measures how far the quantized layer output deviates from the FP32 reference for a single decode step (M=1). Neither metric measures downstream perplexity.
+Weight SQNR measures how closely the reconstructed weights match the original weights. Decode output SNR measures how closely one decode step (M=1) matches the FP32 layer output. At 0 dB, error energy equals reference energy. Negative values indicate greater error energy. Neither metric measures downstream perplexity.
 
 ---
 

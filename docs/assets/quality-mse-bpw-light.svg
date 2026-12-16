@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="790" viewBox="0 0 1080 790" role="img" aria-label="Quality at measured storage costs">
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="790" viewBox="0 0 1080 790" role="img" aria-label="Quantization quality vs. storage cost">
   <rect width="1080" height="790" rx="12" fill="#ffffff"/>
-<text x="24" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="750" text-anchor="start" fill="#0f172a">Quality at measured storage costs</text>
-<text x="24" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="500" text-anchor="start" fill="#475569">Further left uses fewer bits per weight. Lower points have less error. Both error axes are logarithmic.</text>
+<text x="24" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="750" text-anchor="start" fill="#0f172a">Quantization quality vs. storage cost</text>
+<text x="24" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="500" text-anchor="start" fill="#475569">Higher is better on both charts. Moving left means fewer bits per weight. Each 10 dB gain cuts relative error power by a factor of 10.</text>
 <rect x="780" y="21" width="13" height="13" rx="2" fill="#0d9488" opacity="1"/>
 <text x="802" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" text-anchor="start" fill="#0f172a">FTQ</text>
 <circle cx="880" cy="27" r="6" fill="none" stroke="#2563eb" stroke-width="2"/>
@@ -9,20 +9,20 @@
 <rect x="16" y="84" width="1048" height="35" rx="5" fill="#eff6ff" opacity="1"/>
 <text x="26" y="108" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" text-anchor="start" fill="#1d4ed8">Qwen4-35B-A3B</text>
 <text x="1047" y="107" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="end" fill="#1d4ed8">13 FTQ rates    /    17 native GGUF types</text>
-<text x="78" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Weight NMSE (%)</text>
+<text x="78" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Weight SQNR (dB)</text>
 <text x="522" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="end" fill="#475569">Effective bpw</text>
-<rect x="78" y="343.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="347.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.001</text>
-<rect x="78" y="306.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="310.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.01</text>
-<rect x="78" y="269.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="273.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.1</text>
-<rect x="78" y="232.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="236.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">1</text>
-<rect x="78" y="195.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="199.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="78" y="326.182" width="444" height="1" rx="0" fill="#94a3b8" opacity="1"/>
+<text x="69" y="330.182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0</text>
+<rect x="78" y="292.545" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="296.545" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="78" y="258.909" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="262.909" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">20</text>
+<rect x="78" y="225.273" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="229.273" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
+<rect x="78" y="191.636" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="195.636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">40</text>
 <rect x="78" y="158.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="162.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">100</text>
+<text x="69" y="162.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">50</text>
 <rect x="78" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="78" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">1</text>
 <rect x="136" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
@@ -41,50 +41,50 @@
 <text x="484" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8</text>
 <rect x="513.0" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="513.0" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8.5</text>
-<rect x="102.928" y="184.746" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.516 bpw · 13.868%</title></rect>
-<rect x="117.428" y="190.111" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.766 bpw · 9.9312%</title></rect>
-<rect x="131.928" y="195.698" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.016 bpw · 7.0146%</title></rect>
-<rect x="146.428" y="201.026" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.266 bpw · 5.035%</title></rect>
-<rect x="160.928" y="206.502" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.516 bpw · 3.581%</title></rect>
-<rect x="168.178" y="209.092" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.641 bpw · 3.0479%</title></rect>
-<rect x="189.928" y="217.602" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.016 bpw · 1.7947%</title></rect>
-<rect x="211.678" y="225.52" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.391 bpw · 1.0965%</title></rect>
-<rect x="262.428" y="244.76" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.266 bpw · 0.33113%</title></rect>
-<rect x="276.928" y="250.273" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.516 bpw · 0.23496%</title></rect>
-<rect x="334.928" y="272.399" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.516 bpw · 0.059293%</title></rect>
-<rect x="392.928" y="293.933" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.516 bpw · 0.015524%</title></rect>
-<rect x="479.928" y="325.605" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.016 bpw · 0.0021627%</title></rect>
-<circle cx="110.596" cy="181.236" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_S · 1.562 bpw · 23.55%</title></circle>
-<circle cx="121.5" cy="175.39" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_M · 1.750 bpw · 33.884%</title></circle>
-<circle cx="139.596" cy="192.336" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XXS · 2.062 bpw · 11.803%</title></circle>
-<circle cx="154.096" cy="196.739" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XS · 2.312 bpw · 8.9743%</title></circle>
-<circle cx="168.596" cy="200.698" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_S · 2.562 bpw · 7.0146%</title></circle>
-<circle cx="172.25" cy="197.072" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q2_K · 2.625 bpw · 8.7902%</title></circle>
-<circle cx="197.596" cy="207.691" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_XXS · 3.062 bpw · 4.5394%</title></circle>
-<circle cx="219.404" cy="215.72" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_S · 3.438 bpw · 2.7542%</title></circle>
-<circle cx="219.404" cy="218.791" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q3_K · 3.438 bpw · 2.2751%</title></circle>
-<circle cx="266.5" cy="240.547" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_XS · 4.250 bpw · 0.58749%</title></circle>
-<circle cx="281.0" cy="236.921" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 0.73621%</title></circle>
-<circle cx="281.0" cy="240.769" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 0.57943%</title></circle>
-<circle cx="281.0" cy="242.878" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_K · 4.500 bpw · 0.50816%</title></circle>
-<circle cx="339.0" cy="259.38" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 0.18197%</title></circle>
-<circle cx="339.0" cy="264.745" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_K · 5.500 bpw · 0.13032%</title></circle>
-<circle cx="400.596" cy="287.574" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q6_K · 6.562 bpw · 0.031477%</title></circle>
-<circle cx="513.0" cy="326.128" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 0.0028576%</title></circle>
-<text x="603" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Decode output L2 error (%)</text>
+<rect x="102.928" y="292.322" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.516 bpw · 8.58 dB</title></rect>
+<rect x="117.428" y="287.445" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.766 bpw · 10.03 dB</title></rect>
+<rect x="131.928" y="282.365" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.016 bpw · 11.54 dB</title></rect>
+<rect x="146.428" y="277.522" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.266 bpw · 12.98 dB</title></rect>
+<rect x="160.928" y="272.544" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.516 bpw · 14.46 dB</title></rect>
+<rect x="168.178" y="270.189" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.641 bpw · 15.16 dB</title></rect>
+<rect x="189.928" y="262.453" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.016 bpw · 17.46 dB</title></rect>
+<rect x="211.678" y="255.255" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.391 bpw · 19.60 dB</title></rect>
+<rect x="262.428" y="237.764" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.266 bpw · 24.80 dB</title></rect>
+<rect x="276.928" y="232.752" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.516 bpw · 26.29 dB</title></rect>
+<rect x="334.928" y="212.637" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.516 bpw · 32.27 dB</title></rect>
+<rect x="392.928" y="193.061" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.516 bpw · 38.09 dB</title></rect>
+<rect x="479.928" y="164.268" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.016 bpw · 46.65 dB</title></rect>
+<circle cx="110.596" cy="305.058" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_S · 1.562 bpw · 6.28 dB</title></circle>
+<circle cx="121.5" cy="310.373" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_M · 1.750 bpw · 4.70 dB</title></circle>
+<circle cx="139.596" cy="294.967" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XXS · 2.062 bpw · 9.28 dB</title></circle>
+<circle cx="154.096" cy="290.965" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XS · 2.312 bpw · 10.47 dB</title></circle>
+<circle cx="168.596" cy="287.365" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_S · 2.562 bpw · 11.54 dB</title></circle>
+<circle cx="172.25" cy="290.662" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q2_K · 2.625 bpw · 10.56 dB</title></circle>
+<circle cx="197.596" cy="281.008" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_XXS · 3.062 bpw · 13.43 dB</title></circle>
+<circle cx="219.404" cy="273.709" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_S · 3.438 bpw · 15.60 dB</title></circle>
+<circle cx="219.404" cy="270.917" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q3_K · 3.438 bpw · 16.43 dB</title></circle>
+<circle cx="266.5" cy="251.139" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_XS · 4.250 bpw · 22.31 dB</title></circle>
+<circle cx="281.0" cy="254.435" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 21.33 dB</title></circle>
+<circle cx="281.0" cy="250.937" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 22.37 dB</title></circle>
+<circle cx="281.0" cy="249.02" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_K · 4.500 bpw · 22.94 dB</title></circle>
+<circle cx="339.0" cy="234.018" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 27.40 dB</title></circle>
+<circle cx="339.0" cy="229.141" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_K · 5.500 bpw · 28.85 dB</title></circle>
+<circle cx="400.596" cy="208.387" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q6_K · 6.562 bpw · 35.02 dB</title></circle>
+<circle cx="513.0" cy="173.338" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 45.44 dB</title></circle>
+<text x="603" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Decode output SNR (dB)</text>
 <text x="1047" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="end" fill="#475569">Effective bpw</text>
-<rect x="603" y="336.11" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="340.11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.5</text>
-<rect x="603" y="314.707" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="318.707" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">1</text>
-<rect x="603" y="280.785" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="284.785" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">3</text>
-<rect x="603" y="243.61" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="247.61" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
-<rect x="603" y="209.688" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="213.688" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
-<rect x="603" y="172.512" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="176.512" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">100</text>
+<rect x="603" y="326.182" width="444" height="1" rx="0" fill="#94a3b8" opacity="1"/>
+<text x="594" y="330.182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0</text>
+<rect x="603" y="292.545" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="296.545" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="603" y="258.909" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="262.909" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">20</text>
+<rect x="603" y="225.273" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="229.273" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
+<rect x="603" y="191.636" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="195.636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">40</text>
+<rect x="603" y="158.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="162.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">50</text>
 <rect x="603" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="603" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">1</text>
 <rect x="661" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
@@ -103,53 +103,53 @@
 <text x="1009" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8</text>
 <rect x="1038.0" y="158" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="1038.0" y="363" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8.5</text>
-<rect x="627.928" y="188.08" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.516 bpw · 51.37%</title></rect>
-<rect x="642.428" y="192.946" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.766 bpw · 43.88%</title></rect>
-<rect x="656.928" y="199.007" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.016 bpw · 36.06%</title></rect>
-<rect x="671.428" y="202.908" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.266 bpw · 31.78%</title></rect>
-<rect x="685.928" y="207.941" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.516 bpw · 27%</title></rect>
-<rect x="693.178" y="209.912" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.641 bpw · 25.33%</title></rect>
-<rect x="714.928" y="219.598" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.016 bpw · 18.51%</title></rect>
-<rect x="736.678" y="223.963" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.391 bpw · 16.07%</title></rect>
-<rect x="787.428" y="241.185" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.266 bpw · 9.2%</title></rect>
-<rect x="801.928" y="249.933" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.516 bpw · 6.93%</title></rect>
-<rect x="859.928" y="266.98" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.516 bpw · 3.99%</title></rect>
-<rect x="917.928" y="289.565" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.516 bpw · 1.92%</title></rect>
-<rect x="1004.928" y="322.073" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.016 bpw · 0.67%</title></rect>
-<circle cx="635.596" cy="182.057" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_S · 1.562 bpw · 73.41%</title></circle>
-<circle cx="646.5" cy="168.21" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_M · 1.750 bpw · 114.95%</title></circle>
-<circle cx="664.596" cy="192.04" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XXS · 2.062 bpw · 53.13%</title></circle>
-<circle cx="679.096" cy="195.201" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XS · 2.312 bpw · 47.96%</title></circle>
-<circle cx="693.596" cy="194.919" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_S · 2.562 bpw · 48.4%</title></circle>
-<circle cx="697.25" cy="194.665" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q2_K · 2.625 bpw · 48.8%</title></circle>
-<circle cx="722.596" cy="208.885" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_XXS · 3.062 bpw · 30.79%</title></circle>
-<circle cx="744.404" cy="212.218" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_S · 3.438 bpw · 27.64%</title></circle>
-<circle cx="744.404" cy="217.986" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q3_K · 3.438 bpw · 22.93%</title></circle>
-<circle cx="791.5" cy="239.268" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_XS · 4.250 bpw · 11.51%</title></circle>
-<circle cx="806.0" cy="234.07" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 13.62%</title></circle>
-<circle cx="806.0" cy="240.332" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 11.12%</title></circle>
-<circle cx="806.0" cy="240.415" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_K · 4.500 bpw · 11.09%</title></circle>
-<circle cx="864.0" cy="255.382" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 6.83%</title></circle>
-<circle cx="864.0" cy="263.213" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_K · 5.500 bpw · 5.3%</title></circle>
-<circle cx="925.596" cy="279.475" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q6_K · 6.562 bpw · 3.13%</title></circle>
-<circle cx="1038.0" cy="306.135" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 1.32%</title></circle>
+<rect x="627.928" y="301.72" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.516 bpw · 5.79 dB</title></rect>
+<rect x="642.428" y="297.116" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.766 bpw · 7.15 dB</title></rect>
+<rect x="656.928" y="291.382" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.016 bpw · 8.86 dB</title></rect>
+<rect x="671.428" y="287.69" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.266 bpw · 9.96 dB</title></rect>
+<rect x="685.928" y="282.928" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.516 bpw · 11.37 dB</title></rect>
+<rect x="693.178" y="281.063" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.641 bpw · 11.93 dB</title></rect>
+<rect x="714.928" y="271.898" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.016 bpw · 14.65 dB</title></rect>
+<rect x="736.678" y="267.768" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.391 bpw · 15.88 dB</title></rect>
+<rect x="787.428" y="251.473" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.266 bpw · 20.72 dB</title></rect>
+<rect x="801.928" y="243.195" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.516 bpw · 23.19 dB</title></rect>
+<rect x="859.928" y="227.065" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.516 bpw · 27.98 dB</title></rect>
+<rect x="917.928" y="205.695" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.516 bpw · 34.33 dB</title></rect>
+<rect x="1004.928" y="174.936" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.016 bpw · 43.48 dB</title></rect>
+<circle cx="635.596" cy="317.151" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_S · 1.562 bpw · 2.68 dB</title></circle>
+<circle cx="646.5" cy="330.252" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ1_M · 1.750 bpw · -1.21 dB</title></circle>
+<circle cx="664.596" cy="307.705" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XXS · 2.062 bpw · 5.49 dB</title></circle>
+<circle cx="679.096" cy="304.714" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_XS · 2.312 bpw · 6.38 dB</title></circle>
+<circle cx="693.596" cy="304.981" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ2_S · 2.562 bpw · 6.30 dB</title></circle>
+<circle cx="697.25" cy="305.221" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q2_K · 2.625 bpw · 6.23 dB</title></circle>
+<circle cx="722.596" cy="291.766" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_XXS · 3.062 bpw · 10.23 dB</title></circle>
+<circle cx="744.404" cy="288.613" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ3_S · 3.438 bpw · 11.17 dB</title></circle>
+<circle cx="744.404" cy="283.154" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q3_K · 3.438 bpw · 12.79 dB</title></circle>
+<circle cx="791.5" cy="263.018" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_XS · 4.250 bpw · 18.78 dB</title></circle>
+<circle cx="806.0" cy="267.936" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 17.32 dB</title></circle>
+<circle cx="806.0" cy="262.011" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 19.08 dB</title></circle>
+<circle cx="806.0" cy="261.932" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_K · 4.500 bpw · 19.10 dB</title></circle>
+<circle cx="864.0" cy="247.77" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 23.31 dB</title></circle>
+<circle cx="864.0" cy="240.36" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_K · 5.500 bpw · 25.51 dB</title></circle>
+<circle cx="925.596" cy="224.973" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q6_K · 6.562 bpw · 30.09 dB</title></circle>
+<circle cx="1038.0" cy="199.748" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 37.59 dB</title></circle>
 <rect x="16" y="389" width="1048" height="35" rx="5" fill="#eff6ff" opacity="1"/>
 <text x="26" y="413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" text-anchor="start" fill="#1d4ed8">Inkling-2-Mini</text>
 <text x="1047" y="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" text-anchor="end" fill="#1d4ed8">13 FTQ rates    /    4 native GGUF types</text>
-<text x="78" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Weight NMSE (%)</text>
+<text x="78" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Weight SQNR (dB)</text>
 <text x="522" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="end" fill="#475569">Effective bpw</text>
-<rect x="78" y="648.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="652.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.001</text>
-<rect x="78" y="611.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="615.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.01</text>
-<rect x="78" y="574.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="578.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.1</text>
-<rect x="78" y="537.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="541.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">1</text>
-<rect x="78" y="500.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="504.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="78" y="631.182" width="444" height="1" rx="0" fill="#94a3b8" opacity="1"/>
+<text x="69" y="635.182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0</text>
+<rect x="78" y="597.545" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="601.545" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="78" y="563.909" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="567.909" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">20</text>
+<rect x="78" y="530.273" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="534.273" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
+<rect x="78" y="496.636" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="69" y="500.636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">40</text>
 <rect x="78" y="463.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="69" y="467.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">100</text>
+<text x="69" y="467.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">50</text>
 <rect x="78" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="78" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">1</text>
 <rect x="136" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
@@ -168,37 +168,37 @@
 <text x="484" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8</text>
 <rect x="513.0" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="513.0" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8.5</text>
-<rect x="102.522" y="489.709" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.509 bpw · 13.9%</title></rect>
-<rect x="117.022" y="495.074" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.759 bpw · 9.9541%</title></rect>
-<rect x="131.522" y="500.661" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.009 bpw · 7.0307%</title></rect>
-<rect x="146.022" y="505.989" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.259 bpw · 5.0466%</title></rect>
-<rect x="160.522" y="511.46500000000003" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.509 bpw · 3.5892%</title></rect>
-<rect x="167.772" y="514.055" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.634 bpw · 3.0549%</title></rect>
-<rect x="189.522" y="522.565" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.009 bpw · 1.7989%</title></rect>
-<rect x="211.272" y="530.446" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.384 bpw · 1.1015%</title></rect>
-<rect x="262.022" y="549.649" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.259 bpw · 0.33343%</title></rect>
-<rect x="276.522" y="555.162" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.509 bpw · 0.23659%</title></rect>
-<rect x="334.522" y="577.325" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.509 bpw · 0.059566%</title></rect>
-<rect x="392.522" y="598.859" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.509 bpw · 0.015596%</title></rect>
-<rect x="479.522" y="630.161" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.009 bpw · 0.0022233%</title></rect>
-<circle cx="281.0" cy="541.884" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 0.7379%</title></circle>
-<circle cx="281.0" cy="545.769" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 0.57943%</title></circle>
-<circle cx="339.0" cy="564.38" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 0.18197%</title></circle>
-<circle cx="513.0" cy="631.091" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 0.0028642%</title></circle>
-<text x="603" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Decode output L2 error (%)</text>
+<rect x="102.522" y="597.355" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.509 bpw · 8.57 dB</title></rect>
+<rect x="117.022" y="592.478" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.759 bpw · 10.02 dB</title></rect>
+<rect x="131.522" y="587.399" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.009 bpw · 11.53 dB</title></rect>
+<rect x="146.022" y="582.555" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.259 bpw · 12.97 dB</title></rect>
+<rect x="160.522" y="577.577" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.509 bpw · 14.45 dB</title></rect>
+<rect x="167.772" y="575.223" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.634 bpw · 15.15 dB</title></rect>
+<rect x="189.522" y="567.486" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.009 bpw · 17.45 dB</title></rect>
+<rect x="211.272" y="560.322" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.384 bpw · 19.58 dB</title></rect>
+<rect x="262.022" y="542.865" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.259 bpw · 24.77 dB</title></rect>
+<rect x="276.522" y="537.853" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.509 bpw · 26.26 dB</title></rect>
+<rect x="334.522" y="517.705" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.509 bpw · 32.25 dB</title></rect>
+<rect x="392.522" y="498.128" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.509 bpw · 38.07 dB</title></rect>
+<rect x="479.522" y="469.672" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.009 bpw · 46.53 dB</title></rect>
+<circle cx="281.0" cy="559.469" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 21.32 dB</title></circle>
+<circle cx="281.0" cy="555.937" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 22.37 dB</title></circle>
+<circle cx="339.0" cy="539.018" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 27.40 dB</title></circle>
+<circle cx="513.0" cy="478.372" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 45.43 dB</title></circle>
+<text x="603" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Decode output SNR (dB)</text>
 <text x="1047" y="449" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" text-anchor="end" fill="#475569">Effective bpw</text>
-<rect x="603" y="641.11" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="645.11" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0.5</text>
-<rect x="603" y="619.707" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="623.707" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">1</text>
-<rect x="603" y="585.785" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="589.785" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">3</text>
-<rect x="603" y="548.61" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="552.61" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
-<rect x="603" y="514.688" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="518.688" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
-<rect x="603" y="477.512" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
-<text x="594" y="481.512" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">100</text>
+<rect x="603" y="631.182" width="444" height="1" rx="0" fill="#94a3b8" opacity="1"/>
+<text x="594" y="635.182" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">0</text>
+<rect x="603" y="597.545" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="601.545" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">10</text>
+<rect x="603" y="563.909" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="567.909" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">20</text>
+<rect x="603" y="530.273" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="534.273" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">30</text>
+<rect x="603" y="496.636" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="500.636" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">40</text>
+<rect x="603" y="463.0" width="444" height="1" rx="0" fill="#e2e8f0" opacity="1"/>
+<text x="594" y="467.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="end" fill="#475569">50</text>
 <rect x="603" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="603" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">1</text>
 <rect x="661" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
@@ -217,23 +217,23 @@
 <text x="1009" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8</text>
 <rect x="1038.0" y="463" width="1" height="185" rx="0" fill="#e2e8f0" opacity="1"/>
 <text x="1038.0" y="668" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="500" text-anchor="middle" fill="#475569">8.5</text>
-<rect x="627.522" y="495.707" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.509 bpw · 47.18%</title></rect>
-<rect x="642.022" y="498.687" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.759 bpw · 42.84%</title></rect>
-<rect x="656.522" y="504.542" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.009 bpw · 35.44%</title></rect>
-<rect x="671.022" y="509.432" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.259 bpw · 30.25%</title></rect>
-<rect x="685.522" y="512.952" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.509 bpw · 26.99%</title></rect>
-<rect x="692.772" y="517.045" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.634 bpw · 23.64%</title></rect>
-<rect x="714.522" y="524.052" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.009 bpw · 18.84%</title></rect>
-<rect x="736.272" y="532.222" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.384 bpw · 14.46%</title></rect>
-<rect x="787.022" y="548.411" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.259 bpw · 8.56%</title></rect>
-<rect x="801.522" y="554.36" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.509 bpw · 7.06%</title></rect>
-<rect x="859.522" y="576.291" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.509 bpw · 3.47%</title></rect>
-<rect x="917.522" y="595.88" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.509 bpw · 1.84%</title></rect>
-<rect x="1004.522" y="627.537" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.009 bpw · 0.66%</title></rect>
-<circle cx="806.0" cy="543.499" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 11.8%</title></circle>
-<circle cx="806.0" cy="545.471" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 11.07%</title></circle>
-<circle cx="864.0" cy="562.778" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 6.32%</title></circle>
-<circle cx="1038.0" cy="612.327" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 1.27%</title></circle>
+<rect x="627.522" y="604.235" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.500_I8 · 1.509 bpw · 6.52 dB</title></rect>
+<rect x="642.022" y="601.415" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_1.750_I8 · 1.759 bpw · 7.36 dB</title></rect>
+<rect x="656.522" y="595.875" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.000_I8 · 2.009 bpw · 9.01 dB</title></rect>
+<rect x="671.022" y="591.249" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.250_I8 · 2.259 bpw · 10.39 dB</title></rect>
+<rect x="685.522" y="587.917" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.500_I8 · 2.509 bpw · 11.38 dB</title></rect>
+<rect x="692.772" y="584.045" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_2.625_I8 · 2.634 bpw · 12.53 dB</title></rect>
+<rect x="714.522" y="577.415" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.000_I8 · 3.009 bpw · 14.50 dB</title></rect>
+<rect x="736.272" y="569.684" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_3.375_I8 · 3.384 bpw · 16.80 dB</title></rect>
+<rect x="787.022" y="554.366" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.250_I8 · 4.259 bpw · 21.35 dB</title></rect>
+<rect x="801.522" y="548.738" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_4.500_I8 · 4.509 bpw · 23.02 dB</title></rect>
+<rect x="859.522" y="527.986" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_5.500_F16 · 5.509 bpw · 29.19 dB</title></rect>
+<rect x="917.522" y="509.451" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_6.500_F16 · 6.509 bpw · 34.70 dB</title></rect>
+<rect x="1004.522" y="479.497" width="10" height="10" rx="1" fill="#0d9488"><title>FTQ_8.000_F16 · 8.009 bpw · 43.61 dB</title></rect>
+<circle cx="806.0" cy="568.745" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q4_0 · 4.500 bpw · 18.56 dB</title></circle>
+<circle cx="806.0" cy="566.879" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>IQ4_NL · 4.500 bpw · 19.12 dB</title></circle>
+<circle cx="864.0" cy="550.503" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q5_0 · 5.500 bpw · 23.99 dB</title></circle>
+<circle cx="1038.0" cy="503.62" r="5" fill="none" stroke="#2563eb" stroke-width="2"><title>Q8_0 · 8.500 bpw · 37.92 dB</title></circle>
 <text x="24" y="714" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" text-anchor="start" fill="#0f172a">Inkling · 13 of 17 GGUF types lack native support at K=1152. No substitute formats are plotted.</text>
 <text x="24" y="741" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="start" fill="#475569">Each point uses its own measured bpw including scales and block metadata. Repeated formats appear once.</text>
 <text x="24" y="767" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" text-anchor="start" fill="#0f172a">RTX 4090 · Gaussian weights · Seed 42 · GPU-EXACT · 32 passes · Hadamard off · M=1 against FP32 · DeltaNet / loop block</text>

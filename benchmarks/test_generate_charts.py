@@ -56,6 +56,9 @@ class NativeComparisonTests(unittest.TestCase):
             quality = charts.build_quality_svg(qwen, ink, theme)
             speed = charts.build_latency_svg("Inkling-2-Mini", [("CUDA", ink)], theme)
             self.assertEqual(quality.count("<title>"), 2*(13+17+13+4))
+            self.assertIn("IQ1_M · 1.750 bpw · 4.70 dB", quality)
+            self.assertIn("IQ1_M · 1.750 bpw · -1.21 dB", quality)
+            self.assertNotIn("%", quality)
             for name in charts.INKLING_FALLBACKS:
                 self.assertNotIn(f">{name}</text>", speed)
             for chart in (quality, speed):

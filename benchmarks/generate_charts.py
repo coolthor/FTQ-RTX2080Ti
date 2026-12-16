@@ -243,11 +243,11 @@ def update_readme(path: Path, qwen: Dict, ink: Dict) -> None:
 
 
 def build_quality_svg(qwen_data: Dict, ink_data: Dict, theme: Dict[str, str]) -> str:
-    title = "Quality at measured storage costs"
+    title = "Quantization quality vs. storage cost"
     out = svg_header(1080, 790, theme, title)
     text, rect = drawing_tools(out, theme)
     text(24, 36, title, 24, 750)
-    text(24, 62, "Further left uses fewer bits per weight. Lower points have less error. Both error axes are logarithmic.", 14, color="muted")
+    text(24, 62, "Higher is better on both charts. Moving left means fewer bits per weight. Each 10 dB gain cuts relative error power by a factor of 10.", 14, color="muted")
     rect(780, 21, 13, 13, "prefill", radius=2)
     text(802, 34, "FTQ", 15, 700)
     out.append(f'<circle cx="880" cy="27" r="6" fill="none" stroke="{theme["ftq"]}" stroke-width="2"/>')
@@ -257,22 +257,20 @@ def build_quality_svg(qwen_data: Dict, ink_data: Dict, theme: Dict[str, str]) ->
         rect(16, top, 1048, 35, "badge_bg", radius=5)
         text(26, top+24, model, 17, 700, color="badge_text")
         text(1047, top+23, f'{len(data["ftq"])} FTQ rates    /    {len(data["gguf"])} native GGUF types', 14, 600, "end", "badge_text")
-        for j, (label, low, high, ticks) in enumerate([
-            ("Weight NMSE (%)", 0.001, 100, [0.001, 0.01, 0.1, 1, 10, 100]),
-            ("Decode output L2 error (%)", 0.4, 160, [0.5, 1, 3, 10, 30, 100]),
-        ]):
+        low, high = -5, 50
+        for j, label in enumerate(("Weight SQNR (dB)", "Decode output SNR (dB)")):
             x0, y0 = 78 + j*525, top + 74
             text(x0, y0-14, label, 14, 700)
             text(x0+444, y0-14, "Effective bpw", 13, 600, "end", "muted")
 
             def sy(value):
                 if not low <= value <= high:
-                    raise ValueError(f"Error outside plot bounds: {value}")
-                return round(y0 + 185 * log10(high/value) / log10(high/low), 3)
+                    raise ValueError(f"Signal-to-noise ratio outside plot bounds: {value}")
+                return round(y0 + 185 * (high - value) / (high - low), 3)
 
-            for tick in ticks:
+            for tick in (0, 10, 20, 30, 40, 50):
                 y = sy(tick)
-                rect(x0, y, 444, 1, "border")
+                rect(x0, y, 444, 1, "axis" if tick == 0 else "border")
                 text(x0-9, y+4, str(tick), 12, 500, "end", "muted", True)
             for tick in [1, 2, 3, 4, 5, 6, 7, 8, 8.5]:
                 x = x0 + 58*(tick-1)
@@ -281,9 +279,9 @@ def build_quality_svg(qwen_data: Dict, ink_data: Dict, theme: Dict[str, str]) ->
             for fmt in ("ftq", "gguf"):
                 for r in data[fmt]:
                     bpw = r["bpw"]
-                    error = r["err"] if j else 100 * 10**(-r["sqnr"]/10)
-                    x, y = round(x0 + 58*(bpw-1), 3), sy(error)
-                    tip = f'<title>{esc(r["name"])} · {bpw:.3f} bpw · {error:.5g}%</title>'
+                    db = 20 * log10(100 / r["err"]) if j else r["sqnr"]
+                    x, y = round(x0 + 58*(bpw-1), 3), sy(db)
+                    tip = f'<title>{esc(r["name"])} · {bpw:.3f} bpw · {db:.2f} dB</title>'
                     if fmt == "ftq":
                         out.append(f'<rect x="{x-5}" y="{y-5}" width="10" height="10" rx="1" fill="{theme["prefill"]}">{tip}</rect>')
                     else:
