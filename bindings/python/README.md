@@ -11,7 +11,11 @@ cmake --preset macos-arm64   # or: linux-x64, linux-x64-cuda, windows-msvc, wind
 cmake --build build/macos-arm64 -j 4
 ```
 
-2. **Install the Python package** (NumPy-only runtime, or with optional PyTorch `>=2.10` GPU encoder):
+2. **Install the Python package**. Linux CPython installations on x86-64
+and AArch64 (Python 3.10+ on AArch64) require Triton. The PyTorch encoder
+requires the `torch` extra. CPU and MPS execution do not import Triton.
+CUDA kernel import errors propagate to the caller. Use `use_triton=False`
+to select the pure PyTorch implementation explicitly.
 
 ```bash
 pip install ./bindings/python

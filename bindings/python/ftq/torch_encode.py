@@ -57,7 +57,6 @@ from .triton_viterbi import (
     _quant_fine_torch,
     pair_end_bits,
     pair_fresh_bits,
-    triton_available,
     viterbi_exact_batch,
 )
 

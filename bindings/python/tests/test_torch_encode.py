@@ -3,18 +3,18 @@
 
 """Tests for FTQ PyTorch + Triton/MPS GPU encoder (`ftq.encode_torch`)."""
 
+import sys
 import time
 import unittest
+from importlib.util import find_spec
 
 import numpy as np
 import ftq
 
-try:
+HAS_TORCH = find_spec("torch") is not None
+if HAS_TORCH:
     import torch
     from ftq.triton_viterbi import triton_available
-    HAS_TORCH = True
-except Exception:
-    HAS_TORCH = False
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch not installed")
@@ -33,6 +33,25 @@ class TorchEncodeTests(unittest.TestCase):
         sig = float(np.sum(ref.astype(np.float64) ** 2))
         err = float(np.sum((ref.astype(np.float64) - rec.astype(np.float64)) ** 2))
         return 10.0 * np.log10(sig / (err + 1e-30))
+
+    def test_triton_import_failure_is_visible(self):
+        import builtins
+        from unittest.mock import Mock, patch
+        from ftq.triton_viterbi import viterbi_exact_batch
+
+        real_import = builtins.__import__
+
+        def broken_import(name, *args, **kwargs):
+            if name == "triton":
+                raise RuntimeError("broken Triton installation")
+            return real_import(name, *args, **kwargs)
+
+        y = Mock(ndim=2, shape=(1, 256), is_cuda=True)
+        with patch("builtins.__import__", side_effect=broken_import), \
+             patch.dict(sys.modules):
+            sys.modules.pop("ftq._triton_kernels", None)
+            with self.assertRaisesRegex(RuntimeError, "broken Triton installation"):
+                viterbi_exact_batch(y, y, y, y, y, y, 32, 0, 0.0, False, use_triton=True)
 
     def test_importance_common_exponent(self):
         weights = torch.randn((16, 16), generator=torch.Generator().manual_seed(17))
