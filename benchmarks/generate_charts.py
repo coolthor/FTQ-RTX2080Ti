@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import argparse
 import html
-import math
 import re
+from math import log10
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -59,8 +59,6 @@ THEMES = {
 }
 
 IQ_TYPES = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"}
-K_TYPES = {"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"}
-LEGACY_TYPES = {"Q4_0", "Q5_0", "Q8_0"}
 
 FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 FONT_MONO = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
@@ -80,56 +78,36 @@ def parse_ftq_cli_info(path: Path) -> List[Tuple[float, int, int, int]]:
 
 
 def parse_bench_file(path: Path) -> Dict:
-    rows = []
+    """Split archived paired logs into independent series before plotting."""
+    series = {"ftq": {}, "gguf": {}}
     header = ""
-    summary = ""
-    mean_dsqnr = None
-    geo_decode = None
-    geo_prefill = None
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("Benchmark:"):
-            header = line.strip()
-        elif line.startswith("Summary:"):
-            summary = line.strip()
-            m1 = re.search(r"Mean dSQNR = ([+-]?\d+\.\d+) dB", line)
-            m2 = re.search(r"Decode = (\d+\.\d+)x", line)
-            m3 = re.search(r"Prefill = (\d+\.\d+)x", line)
-            if m1:
-                mean_dsqnr = float(m1.group(1))
-            if m2:
-                geo_decode = float(m2.group(1))
-            if m3:
-                geo_prefill = float(m3.group(1))
-        elif line.startswith("|") and not line.startswith("| GGUF"):
-            cols = [c.strip() for c in line.strip("|").split("|")]
-            if len(cols) >= 15:
-                rows.append(
-                    {
-                        "gguf": cols[0],
-                        "ftq": cols[1],
-                        "g_bpw": float(cols[2]),
-                        "f_bpw": float(cols[3]),
-                        "g_sqnr": float(cols[4]),
-                        "f_sqnr": float(cols[5]),
-                        "dsqnr": float(cols[6]),
-                        "g_err": float(cols[7]),
-                        "f_err": float(cols[8]),
-                        "gguf_decode_ms": float(cols[9].replace("ms", "").strip()),
-                        "ftq_decode_ms": float(cols[10].replace("ms", "").strip()),
-                        "decode_x": float(cols[11].replace("x", "").strip()),
-                        "gguf_prefill_ms": float(cols[12].replace("ms", "").strip()),
-                        "ftq_prefill_ms": float(cols[13].replace("ms", "").strip()),
-                        "prefill_x": float(cols[14].replace("x", "").strip()),
-                    }
-                )
-    return {
-        "header": header,
-        "summary": summary,
-        "mean_dsqnr": mean_dsqnr,
-        "geo_decode": geo_decode,
-        "geo_prefill": geo_prefill,
-        "rows": rows,
-    }
+            header = line
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if cols[0] in ("GGUF", "Format"):
+            continue
+        if len(cols) == 15:
+            # Only the GGUF side of legacy Inkling logs could change format.
+            samples = [[cols[i] for i in (1, 3, 5, 8, 10, 13)]]
+            if not ("Inkling" in header and cols[0] in INKLING_FALLBACKS):
+                samples.append([cols[i] for i in (0, 2, 4, 7, 9, 12)])
+        elif len(cols) == 6:
+            samples = [cols]
+        else:
+            raise ValueError(f"Unknown row layout in {path}")
+        for name, bpw, sqnr, err, decode, prefill in samples:
+            family = "ftq" if name.startswith("FTQ_") else "gguf"
+            row = dict(name=name, bpw=float(bpw), sqnr=float(sqnr), err=float(err),
+                       decode=float(decode.split()[0]), prefill=float(prefill.split()[0]))
+            if series[family].setdefault(name, row) != row:
+                raise ValueError(f"Conflicting measurements for {name}")
+    expected = INKLING_NATIVE if "Inkling" in header else INKLING_NATIVE | set(INKLING_FALLBACKS)
+    if not header or set(series["gguf"]) != expected or len(series["ftq"]) != 13:
+        raise ValueError(f"Unexpected native format list in {path}")
+    return {k: sorted(v.values(), key=lambda r: r["bpw"]) for k, v in series.items()}
 
 
 def svg_header(width: int, height: int, theme: Dict[str, str], title: str) -> List[str]:
@@ -139,306 +117,7 @@ def svg_header(width: int, height: int, theme: Dict[str, str], title: str) -> Li
     ]
 
 
-def gguf_family(name: str) -> str:
-    if name in IQ_TYPES:
-        return "iq"
-    if name in K_TYPES:
-        return "k"
-    return "legacy"
-
-
-def draw_marker(cx: float, cy: float, family: str, color: str, r: float = 4.2) -> str:
-    if family == "ftq":
-        return f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{color}"/>'
-    if family == "iq":
-        pts = f"{cx:.1f},{cy-r*1.15:.1f} {cx+r*1.15:.1f},{cy:.1f} {cx:.1f},{cy+r*1.15:.1f} {cx-r*1.15:.1f},{cy:.1f}"
-        return f'  <polygon points="{pts}" fill="{color}"/>'
-    if family == "k":
-        s = r * 1.7
-        return f'  <rect x="{cx-s/2:.1f}" y="{cy-s/2:.1f}" width="{s:.1f}" height="{s:.1f}" rx="1" fill="{color}"/>'
-    pts = f"{cx:.1f},{cy-r*1.1:.1f} {cx+r*1.05:.1f},{cy+r*0.9:.1f} {cx-r*1.05:.1f},{cy+r*0.9:.1f}"
-    return f'  <polygon points="{pts}" fill="{color}"/>'
-
-
-def build_bitrates_svg(ftq_rates: List[Tuple[float, int, int, int]], qwen_rows: List[Dict], theme: Dict[str, str]) -> str:
-    W, H = 920, 310
-    ml, mr = 148, 34
-    pw = W - ml - mr
-    x_min, x_max = 1.0, 8.75
-
-    def sx(v: float) -> float:
-        return ml + (v - x_min) / (x_max - x_min) * pw
-
-    out = svg_header(W, H, theme, "FTQ 57 Bitrates vs GGUF Types")
-    out.append(
-        f'  <text x="28" y="34" font-family="{FONT_SANS}" font-size="18" font-weight="700" fill="{theme["text"]}">One Format Across 57 Bitrates (0.125 bpw Steps) vs. Discrete GGUF Types</text>'
-    )
-    out.append(
-        f'  <text x="28" y="54" font-family="{FONT_SANS}" font-size="12" fill="{theme["muted"]}">FTQ supports every 0.125 bpw step from 1.000 to 8.000 bpw plus per-tile-row mixed precision within a tensor.</text>'
-    )
-
-    axis_y = 256
-    for v in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]:
-        x = sx(v)
-        out.append(f'  <line x1="{x:.1f}" y1="74" x2="{x:.1f}" y2="{axis_y}" stroke="{theme["grid"]}" stroke-width="1"/>')
-        out.append(
-            f'  <text x="{x:.1f}" y="{axis_y+18}" text-anchor="middle" font-family="{FONT_MONO}" font-size="11" fill="{theme["subtle"]}">{v:.0f}</text>'
-        )
-    x85 = sx(8.5)
-    out.append(f'  <line x1="{x85:.1f}" y1="74" x2="{x85:.1f}" y2="{axis_y}" stroke="{theme["grid"]}" stroke-width="1" stroke-dasharray="3 3"/>')
-    out.append(
-        f'  <text x="{x85:.1f}" y="{axis_y+18}" text-anchor="middle" font-family="{FONT_MONO}" font-size="11" fill="{theme["subtle"]}">8.5</text>'
-    )
-    out.append(
-        f'  <text x="{ml + pw/2:.1f}" y="{H-14}" text-anchor="middle" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{theme["muted"]}">Bits per Weight (FTQ nominal payload vs. Qwen4-35B-A3B measured G-BPW)</text>'
-    )
-
-    # Track bands
-    tracks = [
-        ("FTQ (57 rates)", 102, theme["ftq"], True),
-        ("GGUF IQ-Quants", 162, theme["iq"], False),
-        ("GGUF K & Legacy", 220, theme["k"], False),
-    ]
-    for label, ty, col, is_ftq in tracks:
-        out.append(
-            f'  <rect x="{ml-12}" y="{ty-24}" width="{pw+24}" height="48" rx="8" fill="{theme["panel_bg"]}" stroke="{theme["border"]}" stroke-width="1"/>'
-        )
-        out.append(
-            f'  <text x="{ml-22}" y="{ty+4}" text-anchor="end" font-family="{FONT_SANS}" font-size="12.5" font-weight="700" fill="{col}">{esc(label)}</text>'
-        )
-        y_line = ty if is_ftq else ty
-        out.append(f'  <line x1="{sx(1.0):.1f}" y1="{y_line}" x2="{sx(8.5):.1f}" y2="{y_line}" stroke="{theme["axis"]}" stroke-width="1" opacity="0.45"/>')
-
-    # FTQ 57 ticks
-    y_ftq = 102
-    for bpw, rq3, fine, _ in ftq_rates:
-        x = sx(bpw)
-        is_int = (rq3 % 8) == 0
-        r = 4.3 if is_int else 2.7
-        op = "1.0" if is_int else "0.78"
-        out.append(f'  <circle cx="{x:.1f}" cy="{y_ftq}" r="{r}" fill="{theme["ftq"]}" opacity="{op}"/>')
-        if is_int:
-            out.append(
-                f'  <text x="{x:.1f}" y="{y_ftq-11}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{theme["ftq"]}">{bpw:.0f}.0</text>'
-            )
-    out.append(
-        f'  <text x="{sx(4.5):.1f}" y="{y_ftq+18}" text-anchor="middle" font-family="{FONT_SANS}" font-size="10.5" fill="{theme["muted"]}">57 discrete grids (1.000, 1.125, 1.250, ..., 8.000 bpw) + per-row mixed precision</text>'
-    )
-
-    # GGUF IQ points
-    iq_rows = [r for r in qwen_rows if r["gguf"] in IQ_TYPES]
-    y_iq = 162
-    iq_offsets = {
-        "IQ1_S": -12,
-        "IQ1_M": 17,
-        "IQ2_XXS": -12,
-        "IQ2_XS": 17,
-        "IQ2_S": -12,
-        "IQ3_XXS": 17,
-        "IQ3_S": -12,
-        "IQ4_XS": 17,
-        "IQ4_NL": -12,
-    }
-    for r in iq_rows:
-        x = sx(r["g_bpw"])
-        out.append(draw_marker(x, y_iq, "iq", theme["iq"], 4.4))
-        dy = iq_offsets.get(r["gguf"], -12)
-        out.append(
-            f'  <text x="{x:.1f}" y="{y_iq+dy}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" fill="{theme["iq"]}">{esc(r["gguf"])}</text>'
-        )
-
-    # GGUF K & Legacy points
-    k_leg_rows = [r for r in qwen_rows if r["gguf"] not in IQ_TYPES]
-    # Group overlapping G-BPW (e.g. Q4_0/Q4_K at 4.500, Q5_0/Q5_K at 5.500) cleanly
-    by_bpw: Dict[float, List[Dict]] = {}
-    for r in k_leg_rows:
-        by_bpw.setdefault(round(r["g_bpw"], 3), []).append(r)
-    y_kl = 220
-    alt = False
-    for bpw in sorted(by_bpw.keys()):
-        group = by_bpw[bpw]
-        x = sx(bpw)
-        has_k = any(r["gguf"] in K_TYPES for r in group)
-        col = theme["k"] if has_k else theme["legacy"]
-        shape = "k" if has_k else "legacy"
-        out.append(draw_marker(x, y_kl, shape, col, 4.4))
-        label = "/".join(r["gguf"] for r in group)
-        dy = -12 if not alt else 17
-        alt = not alt
-        out.append(
-            f'  <text x="{x:.1f}" y="{y_kl+dy}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" fill="{col}">{esc(label)}</text>'
-        )
-
-    out.append("</svg>")
-    return "\n".join(out)
-
-
-def build_quality_svg(
-    qwen_data: Dict, ink_data: Dict, theme: Dict[str, str], subtitle_note: str
-) -> str:
-    W, H = 960, 468
-    panels = [
-        ("Qwen4-35B-A3B (Uniform K % 128)", qwen_data, 72, 446),
-        ("Inkling-2-Mini (Irregular K = 1152)", ink_data, 526, 900),
-    ]
-    top, bot = 116, 396
-    ph = bot - top
-    x_min, x_max = 1.2, 8.75
-    log_min, log_max = -5.0, -0.25  # 1e-5 to ~0.56
-
-    out = svg_header(W, H, theme, "Normalized Weight MSE vs Effective BPW")
-    out.append(
-        f'  <text x="28" y="34" font-family="{FONT_SANS}" font-size="18" font-weight="700" fill="{theme["text"]}">Weight Quantization Error (NMSE) vs. Effective Storage Budget</text>'
-    )
-    out.append(
-        f'  <text x="28" y="54" font-family="{FONT_SANS}" font-size="12" fill="{theme["muted"]}">{esc(subtitle_note)}</text>'
-    )
-
-    # Legend centered cleanly above panel titles
-    leg_items = [
-        ("FTQ (measured curve)", "ftq", theme["ftq"]),
-        ("GGUF IQ-quants", "iq", theme["iq"]),
-        ("GGUF K-quants", "k", theme["k"]),
-        ("GGUF Legacy", "legacy", theme["legacy"]),
-    ]
-    lx = 92
-    for name, fam, col in leg_items:
-        out.append(draw_marker(lx, 78, fam, col, 4.3))
-        if fam == "ftq":
-            out.append(f'  <line x1="{lx-12}" y1="78" x2="{lx+12}" y2="78" stroke="{col}" stroke-width="2.2"/>')
-        out.append(
-            f'  <text x="{lx+16}" y="82" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">{esc(name)}</text>'
-        )
-        lx += 195 if fam == "ftq" else 170
-
-    # Key labels placed cleanly on the higher-MSE (upper/right) side away from FTQ curve
-    qwen_labels = {
-        "IQ1_M": (7, -5),
-        "IQ2_XXS": (5, -8),
-        "Q2_K": (7, -3),
-        "Q3_K": (7, -6),
-        "Q4_K": (7, -6),
-        "Q5_K": (7, -6),
-        "Q6_K": (7, -6),
-        "Q8_0": (-4, -10),
-    }
-    ink_labels = {
-        "IQ1_M": (7, -6),
-        "IQ2_XXS": (7, -8),
-        "Q2_K": (7, -6),
-        "Q3_K": (7, -6),
-        "Q4_K": (7, -6),
-        "Q5_K": (7, -6),
-        "Q6_K": (7, -6),
-        "Q8_0": (-4, -10),
-    }
-
-    ytick_labels = [(-1, "0.1"), (-2, "0.01"), (-3, "1e-3"), (-4, "1e-4"), (-5, "1e-5")]
-
-    for idx, (ptitle, pdata, x0, x1) in enumerate(panels):
-        pw = x1 - x0
-
-        def sx(v: float) -> float:
-            return x0 + (v - x_min) / (x_max - x_min) * pw
-
-        def sy_nmse(nmse: float) -> float:
-            lv = max(log_min, min(log_max, math.log10(max(nmse, 1e-12))))
-            return bot - (lv - log_min) / (log_max - log_min) * ph
-
-        out.append(
-            f'  <rect x="{x0}" y="{top}" width="{pw}" height="{ph}" rx="6" fill="{theme["panel_bg"]}" stroke="{theme["border"]}" stroke-width="1"/>'
-        )
-        out.append(
-            f'  <text x="{x0 + pw/2:.1f}" y="{top-9}" text-anchor="middle" font-family="{FONT_SANS}" font-size="13" font-weight="700" fill="{theme["text"]}">{esc(ptitle)}</text>'
-        )
-
-        for exp, ylbl in ytick_labels:
-            yy = sy_nmse(10.0 ** exp)
-            out.append(f'  <line x1="{x0}" y1="{yy:.1f}" x2="{x1}" y2="{yy:.1f}" stroke="{theme["grid"]}" stroke-width="1"/>')
-            if idx == 0:
-                out.append(
-                    f'  <text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.2" fill="{theme["subtle"]}">{esc(ylbl)}</text>'
-                )
-        for xv in [2, 3, 4, 5, 6, 7, 8]:
-            xx = sx(xv)
-            out.append(f'  <line x1="{xx:.1f}" y1="{top}" x2="{xx:.1f}" y2="{bot}" stroke="{theme["grid"]}" stroke-width="1"/>')
-            out.append(
-                f'  <text x="{xx:.1f}" y="{bot+17}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{theme["subtle"]}">{xv}</text>'
-            )
-
-        rows = pdata["rows"]
-        # Dedup FTQ measured points by rounded F-BPW
-        ftq_pts: Dict[float, Tuple[float, float]] = {}
-        mse_ratios: List[float] = []
-        for r in rows:
-            g_nmse = 10.0 ** (-r["g_sqnr"] / 10.0)
-            f_nmse = 10.0 ** (-r["f_sqnr"] / 10.0)
-            mse_ratios.append(g_nmse / f_nmse)
-            ftq_pts.setdefault(round(r["f_bpw"], 3), (r["f_bpw"], f_nmse))
-        sorted_ftq = sorted(ftq_pts.values())
-
-        # GGUF scatter points + selected labels (draw first so FTQ curve stays crisp on top)
-        lmap = qwen_labels if idx == 0 else ink_labels
-        for r in rows:
-            fam = gguf_family(r["gguf"])
-            col = theme[fam]
-            g_nmse = 10.0 ** (-r["g_sqnr"] / 10.0)
-            gx, gy = sx(r["g_bpw"]), sy_nmse(g_nmse)
-            out.append(draw_marker(gx, gy, fam, col, 4.1))
-            if r["gguf"] in lmap:
-                dx, dy = lmap[r["gguf"]]
-                anchor = "end" if dx < 0 else "start"
-                out.append(
-                    f'  <text x="{gx+dx:.1f}" y="{gy+dy:.1f}" text-anchor="{anchor}" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" fill="{col}">{esc(r["gguf"])}</text>'
-                )
-
-        # FTQ line + markers
-        poly_pts = " ".join(f"{sx(x):.1f},{sy_nmse(y):.1f}" for x, y in sorted_ftq)
-        out.append(f'  <polyline fill="none" stroke="{theme["ftq"]}" stroke-width="2.6" points="{poly_pts}"/>')
-        for fx, fy in sorted_ftq:
-            out.append(draw_marker(sx(fx), sy_nmse(fy), "ftq", theme["ftq"], 3.9))
-
-        # Geomean MSE reduction badge in open top-right area
-        geo_ratio = math.exp(sum(math.log(v) for v in mse_ratios) / len(mse_ratios))
-        geo_red_pct = (1.0 - 1.0 / geo_ratio) * 100.0
-        bx, by = x1 - 214, top + 14
-        btxt = f"Geomean: -{geo_red_pct:.1f}% MSE ({geo_ratio:.2f}x)"
-        out.append(
-            f'  <rect x="{bx}" y="{by}" width="200" height="24" rx="6" fill="{theme["badge_bg"]}" stroke="{theme["badge_border"]}" stroke-width="1"/>'
-        )
-        out.append(
-            f'  <text x="{bx+100}" y="{by+16}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.6" font-weight="700" fill="{theme["badge_text"]}">{esc(btxt)}</text>'
-        )
-
-        out.append(
-            f'  <text x="{x0 + pw/2:.1f}" y="{bot+37}" text-anchor="middle" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Effective Bits per Weight (BPW)</text>'
-        )
-
-    out.append(
-        f'  <text x="18" y="{(top+bot)/2:.1f}" transform="rotate(-90 18 {(top+bot)/2:.1f})" text-anchor="middle" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{theme["muted"]}">Normalized Weight MSE (log scale, lower is better)</text>'
-    )
-    out.append(
-        f'  <text x="28" y="{H-12}" font-family="{FONT_SANS}" font-size="10.5" fill="{theme["subtle"]}">Source: FTQ benchmarks/bench_vs_gguf (synthetic Gaussian weights, GPU-EXACT unrotated). NMSE = sum((w-w_hat)^2) / sum(w^2) = 10^(-SQNR/10).</text>'
-    )
-    out.append("</svg>")
-    return "\n".join(out)
-
-
-def build_speedup_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[str, str]) -> str:
-    """Show every GGUF pair, keeping timing outliers visible without compressing the scale."""
-    pairs = [(r["gguf"], r["ftq"]) for r in panels[0][1]["rows"]]
-    if len(set(pairs)) != 17 or len(pairs) != 17:
-        raise ValueError("Expected 17 distinct format pairs")
-    for label, data in panels:
-        if pairs != [(r["gguf"], r["ftq"]) for r in data["rows"]]:
-            raise ValueError(f"Inconsistent format pairs for {label}")
-        if not data["geo_decode"] or not data["geo_prefill"]:
-            raise ValueError(f"Incomplete timing summary for {label}")
-
-    width, height = 1080, 846
-    title = f"{model} · Core-layer latency ratios"
-    out = svg_header(width, height, theme, title)
-
+def drawing_tools(out, theme):
     def text(x, y, value, size=13, weight=500, anchor="start", color="text", mono=False):
         font = FONT_MONO if mono else FONT_SANS
         out.append(f'<text x="{x}" y="{y}" font-family="{font}" font-size="{size}" '
@@ -448,49 +127,202 @@ def build_speedup_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[st
         out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" '
                    f'fill="{theme[color]}" opacity="{opacity}"/>')
 
-    text(24, 35, title, 22, 700)
-    text(24, 60, "GGUF time / FTQ time   ·   1.00× is parity   ·   Decode M=1   /   Prefill M=512", 14, color="muted")
-    for i, (key, caption) in enumerate([("prefill", "Above parity"), ("iq", "Below parity")]):
-        rect(800 + 132*i, 27, 11, 11, key, radius=2)
-        text(818 + 132*i, 37, caption, 13, 600)
-    text(24, 128, "GGUF", 13, 700)
-    text(116, 128, "FTQ", 13, 700)
-    rect(16, 142, 1048, 42, "badge_bg", radius=6)
-    text(24, 168, "17-pair geomean", 15, 700)
-    for i, (gguf, ftq) in enumerate(pairs):
-        y = 191 + 30*i
-        if i % 2 == 0:
-            rect(16, y, 1048, 30, "panel_bg")
-        text(24, y+20, gguf, 13, 650, mono=True)
-        text(116, y+20, ftq, 12, color="muted", mono=True)
+    return text, rect
 
-    col = 810 / len(panels)
-    for j, (label, data) in enumerate(panels):
-        left = 252 + col*j
-        center = left + col/2
-        rect(left, 84, 1, 619, "border")
-        text(center, 102, label, 14, 700, "middle")
-        for k, phase in enumerate(("decode", "prefill")):
-            x = left + col*(k+0.5)/2
-            text(x, 128, phase.title(), 13, 600, "middle", "muted")
-            text(x, 169, f"{data['geo_'+phase]:.2f}×", 17, 750, "middle", "badge_text", True)
-            for i, row in enumerate(data["rows"]):
-                v = row[phase+"_x"]
-                y = 191 + 30*i
-                # Bounded shading preserves the exact printed value for every outlier.
-                intensity = min(0.36, 0.08 + abs(v-1)*0.85)
-                if v != 1:
-                    rect(x-44, y+2, 88, 26, "prefill" if v > 1 else "iq", round(intensity, 3), 4)
-                text(x, y+20, f"{v:.2f}×", 13, 600, "middle", mono=True)
-        error_ratio = math.exp(sum(math.log(r["f_err"]/r["g_err"]) for r in data["rows"]) / len(pairs))
-        text(center, 728, f"{error_ratio:.3f}×", 14, 700, "middle", mono=True)
 
-    text(24, 728, "Decode L2 error · FTQ / GGUF", 13, 700)
-    rect(20, 745, 1040, 1, "border")
-    text(24, 768, "Error row: geometric mean of 17 relative L2 error ratios at M=1. Lower is better.", 13, color="muted")
-    text(24, 790, "Prefill timings only. M=512 output accuracy has not been verified. IQ1_M strongly affects the CUDA prefill means.", 13, 600)
-    text(24, 812, "GPU-EXACT Gaussian weights · 256 MiB cold cache · minimum of 20 runs · synthetic layer schedules, not tokens/s.", 13, color="muted")
-    text(24, 833, "RTX 4090 and both M5 Ultra runs: llama.cpp e5832c6df.   * PRO 6000: historical reference, 227485738, 10 runs.", 13, color="muted")
+def build_bitrates_svg(ftq_rates: List[Tuple[float, int, int, int]], qwen_rows: List[Dict], theme: Dict[str, str]) -> str:
+    rates = [rate for rate, _, _, _ in ftq_rates]
+    if rates != [q / 8 for q in range(8, 65)]:
+        raise ValueError("Expected all 57 FTQ payload rates")
+    # Round the printed GGUF bpw back to whole bytes per 256 weights.
+    formats = {r["name"]: round(r["bpw"] * 32) / 32 for r in qwen_rows}
+    if set(formats) != INKLING_NATIVE | set(INKLING_FALLBACKS):
+        raise ValueError("Unexpected GGUF type list")
+    title = "Bitrate choices by tensor width"
+    out = svg_header(1080, 604, theme, title)
+    text, rect = drawing_tools(out, theme)
+    text(26, 36, title, 25, 750)
+    text(26, 63, "FTQ offers 57 payload rates from 1 to 8 bpw in 0.125 steps. All 57 fit both widths without padding.", 15, 500, color="muted")
+    x0, x1 = 226, 1030
+    def sx(v):
+        return x0 + (v-1) * (x1-x0) / 7.5
+
+    text(26, 104, "Effective bpw", 14, 700)
+    for value in [1, 2, 3, 4, 5, 6, 7, 8, 8.5]:
+        x = sx(value)
+        text(x, 104, str(value), 13, 600, "middle", "muted", True)
+        rect(x, 114, 1, 290, "border")
+    for y, width in [(123, 2048), (273, 1152)]:
+        valid = {k: v for k, v in formats.items() if width == 2048 or k in INKLING_NATIVE}
+        points = sorted(set(valid.values()))
+        rect(16, y, 1048, 33, "badge_bg", radius=5)
+        text(26, y+22, f"K = {width:,}", 16, 700, color="badge_text")
+        text(226, y+22, f"FTQ  57 rates      /      GGUF  {len(valid)} native types at {len(points)} distinct rates", 14, 650, color="badge_text")
+        text(26, y+67, "FTQ", 16, 750, color="prefill")
+        text(26, y+109, "GGUF types", 15, 700, color="iq")
+        rect(x0, y+61, x1-x0, 1, "border")
+        rect(x0, y+103, x1-x0, 1, "border")
+        for rate in rates:
+            h = 24 if rate.is_integer() else 15
+            rect(round(sx(rate + 16/width)-3.5, 2), y+61-h/2, 7, h, "prefill", radius=2)
+        for v in points:
+            x = round(sx(v), 2)
+            types = [k for k, bpw in valid.items() if bpw == v]
+            radius = 3.0 if v in (2.5625, 2.625) else 4.7
+            for n, name in enumerate(types):
+                cy = y + 103 + (n-(len(types)-1)/2)*11
+                out.append(f'<circle cx="{x}" cy="{cy}" r="{radius}" fill="{theme["iq"]}"><title>{name} · {v:g} bpw</title></circle>')
+            if width == 1152:
+                text(x, y+132, " / ".join(types), 12, 600, "middle", "muted", True)
+    rect(20, 426, 1040, 1, "border")
+    text(26, 454, "Within one FTQ tensor", 16, 700)
+    text(26, 479, "Assign a rate to each 16-row tile band.", 13, 500, color="muted")
+    for i, rate in enumerate([2, 2.375, 3.5]):
+        y = 448 + 23*i
+        text(325, y+12, f"{rate:.3f} bpw", 13, 600, mono=True)
+        rect(425, y, 183, 15, "border", radius=3)
+        rect(425, y, rate * 48, 15, "prefill", 0.68 + 0.15*i, 3)
+    rect(657, 440, 1, 76, "border")
+    text(683, 454, "Codebooks & row scales", 16, 700)
+    text(683, 479, "INT8 or FP16 lookup tables · 512 or 1,024 entries", 13)
+    text(683, 502, "FP16 or FP32 scales · Custom codebooks supported", 13)
+    rect(20, 530, 1040, 1, "border")
+    text(26, 555, "Each bar is one FTQ rate. Each dot is one of the 17 tested GGUF types. Stacked dots share the same storage cost.", 13, 600)
+    text(26, 580, "K is the number of weights per row. Rates include FP16 row scales for FTQ and block metadata for GGUF. File headers are excluded.", 13, color="muted")
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+# llama.cpp fallback_type_for on the K=1152 expert down projection.
+INKLING_FALLBACKS = {
+    **{name: ("IQ4_NL", 4.5) for name in sorted(IQ_TYPES - {"IQ4_NL"})},
+    "Q2_K": ("Q4_0", 4.5), "Q3_K": ("Q4_0", 4.5), "Q4_K": ("Q5_0", 5.5),
+    "Q5_K": ("Q5_1", 6.0), "Q6_K": ("Q8_0", 8.5),
+}
+INKLING_NATIVE = {"Q4_0", "IQ4_NL", "Q5_0", "Q8_0"}
+
+
+def irregular_table() -> str:
+    lines = [
+        "| Requested GGUF type | Native at `K=1152` | llama.cpp fallback | Fallback bpw on this tensor |",
+        "| :--- | :--- | :--- | ---: |",
+    ]
+    for actual, bpw in dict.fromkeys(INKLING_FALLBACKS.values()):
+        names = ", ".join(f"`{name}`" for name, (fallback, _) in INKLING_FALLBACKS.items() if fallback == actual)
+        lines.append(f"| {names} | Unsupported | `{actual}` | {bpw:.3f} |")
+    return "\n".join(lines)
+
+
+def update_readme(path: Path, qwen: Dict, ink: Dict) -> None:
+    summary = []
+    for model, data in [("Qwen4-35B-A3B", qwen), ("Inkling-2-Mini", ink)]:
+        summary.append(f"- **{model}** · {len(data['ftq'])} FTQ rates and {len(data['gguf'])} native GGUF types measured.")
+    doc = path.read_text(encoding="utf-8")
+    for key, content in [("quality-summary", "\n".join(summary)), ("irregular-table", irregular_table())]:
+        start, end = f"<!-- {key} -->", f"<!-- /{key} -->"
+        if doc.count(start) != 1 or doc.count(end) != 1:
+            raise ValueError(f"Missing or duplicate README markers for {key}")
+        left = doc.index(start) + len(start)
+        right = doc.index(end, left)
+        doc = doc[:left] + "\n" + content + "\n" + doc[right:]
+    path.write_text(doc, encoding="utf-8")
+
+
+def build_quality_svg(qwen_data: Dict, ink_data: Dict, theme: Dict[str, str]) -> str:
+    title = "Quality at measured storage costs"
+    out = svg_header(1080, 790, theme, title)
+    text, rect = drawing_tools(out, theme)
+    text(24, 36, title, 24, 750)
+    text(24, 62, "Further left uses fewer bits per weight. Lower points have less error. Both error axes are logarithmic.", 14, color="muted")
+    rect(780, 21, 13, 13, "prefill", radius=2)
+    text(802, 34, "FTQ", 15, 700)
+    out.append(f'<circle cx="880" cy="27" r="6" fill="none" stroke="{theme["ftq"]}" stroke-width="2"/>')
+    text(895, 34, "Native GGUF types", 15, 700)
+    for i, (model, data) in enumerate([("Qwen4-35B-A3B", qwen_data), ("Inkling-2-Mini", ink_data)]):
+        top = 84 + i*305
+        rect(16, top, 1048, 35, "badge_bg", radius=5)
+        text(26, top+24, model, 17, 700, color="badge_text")
+        text(1047, top+23, f'{len(data["ftq"])} FTQ rates    /    {len(data["gguf"])} native GGUF types', 14, 600, "end", "badge_text")
+        for j, (label, low, high, ticks) in enumerate([
+            ("Weight NMSE (%)", 0.001, 100, [0.001, 0.01, 0.1, 1, 10, 100]),
+            ("Decode output L2 error (%)", 0.4, 160, [0.5, 1, 3, 10, 30, 100]),
+        ]):
+            x0, y0 = 78 + j*525, top + 74
+            text(x0, y0-14, label, 14, 700)
+            text(x0+444, y0-14, "Effective bpw", 13, 600, "end", "muted")
+
+            def sy(value):
+                if not low <= value <= high:
+                    raise ValueError(f"Error outside plot bounds: {value}")
+                return round(y0 + 185 * log10(high/value) / log10(high/low), 3)
+
+            for tick in ticks:
+                y = sy(tick)
+                rect(x0, y, 444, 1, "border")
+                text(x0-9, y+4, str(tick), 12, 500, "end", "muted", True)
+            for tick in [1, 2, 3, 4, 5, 6, 7, 8, 8.5]:
+                x = x0 + 58*(tick-1)
+                rect(x, y0, 1, 185, "grid")
+                text(x, y0+205, str(tick), 12, 500, "middle", "muted", True)
+            for fmt in ("ftq", "gguf"):
+                for r in data[fmt]:
+                    bpw = r["bpw"]
+                    error = r["err"] if j else 100 * 10**(-r["sqnr"]/10)
+                    x, y = round(x0 + 58*(bpw-1), 3), sy(error)
+                    tip = f'<title>{esc(r["name"])} · {bpw:.3f} bpw · {error:.5g}%</title>'
+                    if fmt == "ftq":
+                        out.append(f'<rect x="{x-5}" y="{y-5}" width="10" height="10" rx="1" fill="{theme["prefill"]}">{tip}</rect>')
+                    else:
+                        out.append(f'<circle cx="{x}" cy="{y}" r="5" fill="none" stroke="{theme["ftq"]}" stroke-width="2">{tip}</circle>')
+    text(24, 714, "Inkling · 13 of 17 GGUF types lack native support at K=1152. No substitute formats are plotted.", 14, 700)
+    text(24, 741, "Each point uses its own measured bpw including scales and block metadata. Repeated formats appear once.", 13, color="muted")
+    text(24, 767, "RTX 4090 · Gaussian weights · Seed 42 · GPU-EXACT · 32 passes · Hadamard off · M=1 against FP32 · DeltaNet / loop block", 13)
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+def build_latency_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[str, str]) -> str:
+    """Keep timings in milliseconds and separate formats by family."""
+    ink = model == "Inkling-2-Mini"
+    height = 750 if ink else 1101
+    title = f"{model} · Core-layer latency"
+    out = svg_header(1080, height, theme, title)
+    text, rect = drawing_tools(out, theme)
+    text(24, 35, title, 23, 750)
+    text(24, 61, "Milliseconds per synthetic forward pass   /   Decode M=1   /   Prefill M=512   /   Lower is faster", 14, color="muted")
+    step = 820 / len(panels)
+    text(24, 118, "Format", 14, 700)
+    text(223, 118, "bpw", 14, 700, "end")
+    for n, (label, _) in enumerate(panels):
+        center = 242 + step*(n+0.5)
+        text(center, 92, label, 14, 700, "middle")
+        for k, phase in enumerate(["Decode", "Prefill"]):
+            text(center+(k-0.5)*step/2, 118, phase, 13, 600, "middle", "muted")
+    y = 132
+    for fmt, caption, color in [("ftq", "FTQ", "prefill"), ("gguf", "Native GGUF types", "ftq")]:
+        groups = [{(r["name"], r["bpw"]): r for r in data[fmt]} for _, data in panels]
+        if any(g.keys() != groups[0].keys() for g in groups):
+            raise ValueError("Inconsistent format or storage costs between devices")
+        rect(16, y, 1048, 32, "badge_bg", radius=4)
+        text(24, y+22, caption, 15, 750, color=color)
+        y += 34
+        for i, key in enumerate(groups[0]):
+            if i % 2 == 0:
+                rect(16, y, 1048, 27, "panel_bg")
+            text(24, y+18, key[0], 13, 650, mono=True)
+            text(223, y+18, f"{key[1]:.3f}", 13, 600, "end", "muted", True)
+            for n, group in enumerate(groups):
+                for k, phase in enumerate(["decode", "prefill"]):
+                    value = f"{group[key][phase]:.{2-k}f}"
+                    text(242 + step*(n+0.25+k/2), y+18, value, 13, 600, "middle", mono=True)
+            y += 27
+    y += 22
+    if ink:
+        text(24, y, "13 GGUF types require fallback at K=1152 and are excluded.", 14, 700)
+        y += 24
+    text(24, y, "Each format is timed independently. Effective bpw includes quantization metadata.", 13, color="muted")
+    text(24, y+23, "GPU-EXACT · 2 passes · Gaussian weights · 256 MiB cold cache · minimum of 20 runs · Prefill accuracy was not measured.", 13)
+    text(24, y+46, "RTX 4090 and both M5 Ultra runs use llama.cpp e5832c6df.   * Historical PRO 6000 run uses 227485738 and 10 iterations.", 13, color="muted")
     out.append("</svg>")
     return "\n".join(out)
 
@@ -499,6 +331,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--results-dir", type=Path, default=Path("benchmarks/results"))
     parser.add_argument("--out-dir", type=Path, default=Path("docs/assets"))
+    parser.add_argument("--update-readme", type=Path, help="Refresh marked quality summaries and the irregular-shape table")
     args = parser.parse_args()
 
     rdir = args.results_dir
@@ -508,42 +341,33 @@ def main() -> None:
     ftq_rates = parse_ftq_cli_info(rdir / "ftq_cli_info.txt")
     metal_qwen = parse_bench_file(rdir / "metal_m5ultra_qwen4.txt")
 
-    cuda_qwen_path = rdir / "cuda_pro6000_qwen4.txt"
-    cuda_ink_path = rdir / "cuda_pro6000_inkling2.txt"
-    metal_ink_path = rdir / "metal_m5ultra_inkling2.txt"
+    quality_qwen = parse_bench_file(rdir / "quality32_4090_qwen4.txt")
+    quality_ink = parse_bench_file(rdir / "quality32_4090_inkling2.txt")
 
     for mode, theme in THEMES.items():
         (odir / f"bitrates-coverage-{mode}.svg").write_text(
-            build_bitrates_svg(ftq_rates, metal_qwen["rows"], theme), encoding="utf-8"
+            build_bitrates_svg(ftq_rates, metal_qwen["gguf"], theme), encoding="utf-8"
         )
 
-    if cuda_qwen_path.exists() and cuda_ink_path.exists():
-        cuda_qwen = parse_bench_file(cuda_qwen_path)
-        cuda_ink = parse_bench_file(cuda_ink_path)
+        (odir / f"quality-mse-bpw-{mode}.svg").write_text(
+            build_quality_svg(quality_qwen, quality_ink, theme), encoding="utf-8"
+        )
+
+    devices = [
+        ("RTX 4090 · CUDA", "cuda_4090"),
+        ("M5 Ultra · Metal run 1", "metal_m5ultra"),
+        ("M5 Ultra · Metal run 2", "metal_m5ultra_repeat"),
+        ("PRO 6000 · CUDA *", "cuda_pro6000"),
+    ]
+    for key, model, suffix in [("qwen4", "Qwen4-35B-A3B", ""), ("inkling2", "Inkling-2-Mini", "-inkling2")]:
+        panels = [(label, parse_bench_file(rdir / f"{prefix}_{key}.txt")) for label, prefix in devices]
         for mode, theme in THEMES.items():
-            (odir / f"quality-mse-bpw-{mode}.svg").write_text(
-                build_quality_svg(
-                    cuda_qwen,
-                    cuda_ink,
-                    theme,
-                    "Normalized Weight MSE on RTX PRO 6000 Blackwell (GPU-EXACT unrotated). Lower is better.",
-                ),
-                encoding="utf-8",
+            (odir / f"speedup-vs-gguf{suffix}-{mode}.svg").write_text(
+                build_latency_svg(model, panels, theme), encoding="utf-8"
             )
-        devices = [
-            ("RTX 4090 · CUDA", "cuda_4090"),
-            ("M5 Ultra · Metal run 1", "metal_m5ultra"),
-            ("M5 Ultra · Metal run 2", "metal_m5ultra_repeat"),
-            ("PRO 6000 · CUDA *", "cuda_pro6000"),
-        ]
-        for key, model, suffix in [("qwen4", "Qwen4-35B-A3B", ""), ("inkling2", "Inkling-2-Mini", "-inkling2")]:
-            panels = [(label, parse_bench_file(rdir / f"{prefix}_{key}.txt")) for label, prefix in devices]
-            for mode, theme in THEMES.items():
-                (odir / f"speedup-vs-gguf{suffix}-{mode}.svg").write_text(
-                    build_speedup_svg(model, panels, theme), encoding="utf-8"
-                )
-    elif metal_ink_path.exists():
-        print("Notice: CUDA raw outputs not yet present; generated bitrates-coverage only.")
+
+    if args.update_readme:
+        update_readme(args.update_readme, quality_qwen, quality_ink)
 
 
 if __name__ == "__main__":

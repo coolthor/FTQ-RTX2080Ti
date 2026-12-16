@@ -14,20 +14,23 @@ Fine-grained **1.000 – 8.000 bpw** trellis quantization for LLMs and diffusion
 
 FTQ originated as a quantization format developed for [**ccv**](https://github.com/liuliu/ccv) to power [**Draw Things**](https://drawthings.ai/) and [**Local Code**](https://getlocalcode.app/), and has since been iterated on and optimized into this standalone repository.
 
-[Benchmarks](#quality--compression) · [Why FTQ?](#why-ftq) · [Quick Start](#quick-start) · [Platforms](#platform--integration-matrix) · [Docs](#documentation) · [License](#license)
+[Benchmarks](#quality--compression) · [Why FTQ?](#why-ftq) · [Inference](#inference-engine-support) · [Hugging Face](https://huggingface.co/collections/FIT17/ftq) · [Quick Start](#quick-start) · [Platforms](#platform--integration-matrix) · [Docs](#documentation) · [License](#license)
 
 ---
 
 ## Why FTQ?
 
-- **57 Bitrates in One Format (`1.000 – 8.000 bpw`)**: Pick any `0.125 bpw` increment — or mix bitwidths per tile row (`FTQ_FLAG_VAR_RATE`) inside a single tensor — to hit exact VRAM budgets without format proliferation.
-- **Lower Weight Error at the Same Size**: Tail-biting trellis coding achieves **53.8% lower geometric-mean weight MSE (`2.17×` lower MSE)** than 17 GGUF formats on Qwen4-35B-A3B (`GPU-EXACT`, unrotated).
+**How many bitrates fit a row of 1,152 weights?** FTQ supports all **57** payload rates. Of the 17 GGUF types tested here, four fit that width natively. They offer **three** storage costs because Q4_0 and IQ4_NL both use 4.5 bpw. At 2,048 weights per row, those 17 types offer 13 distinct rates.
+
+- **Mixed precision within a tensor** · Choose a different rate for each 16-row tile band. For example, use 2.000, 2.375 and 3.500 bpw in the same weight matrix.
+- **Encoder inputs** · The PyTorch encoder accepts FP32, FP16, BF16, FP8, MXFP4 and NVFP4. FTQ stores weights using INT8 or FP16 codebooks with 512 or 1,024 entries and FP16 or FP32 row scales.
+- **Weight reconstruction**: [Compare FTQ with native GGUF types](#quality--compression) at their effective storage costs, including per-row scales. Types that require fallback are excluded.
 - **Native Irregular Tensor Shapes**: `16×16` tiles support any multiple of `16` (and `128` with FWHT-128), avoiding the `QK_K=256` format fallbacks that bloat GGUF on shapes such as `K=1152`.
 - **Direct Compressed Inference & Open Container**: Native **NEON / AVX2 / AVX-512**, **Apple Metal**, and **NVIDIA CUDA** (plus `W8A8` Tensor Core prefill), packaged as CRC-checked `.ftq` blobs or mmap-friendly **HuggingFace Safetensors v1**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bitrates-coverage-dark.svg">
-  <img alt="FTQ 57 bitrates across 1.000-8.000 bpw vs discrete GGUF types" src="docs/assets/bitrates-coverage-light.svg" width="100%">
+  <img alt="FTQ retains 57 rates at K=2048 and K=1152. The 17 tested GGUF types provide 13 and 3 distinct native rates respectively." src="docs/assets/bitrates-coverage-light.svg" width="100%">
 </picture>
 
 ---
@@ -36,35 +39,40 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
-  <img alt="Normalized weight MSE vs effective BPW on Qwen4-35B-A3B and Inkling-2-Mini" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
+  <img alt="Weight NMSE and decode output L2 error at measured effective bpw for each native format" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
 </picture>
 
-- **Qwen4-35B-A3B (17 GGUF types)**: FTQ achieves lower weight MSE on every matched format (**`-53.8%` geomean weight MSE / `2.17×` reduction**; `-65.0%` vs `Q2_K`, `-51.4%` vs `Q3_K`, `-52.6%` vs `Q4_K`, `-53.5%` vs `Q5_K`, `-48.4%` vs `Q6_K`) and **`-38.4%` lower `M=1` core-layer L2 output error**.
-- **Inkling-2-Mini (`K=1152`, 17 GGUF types)**: **`-33.8%` geomean weight MSE (`1.51×` reduction)** and **`-37.8%` lower layer L2 error**, even where GGUF fallback increases effective GGUF bpw at sub-3 bpw.
-- **Metric Definition**: Charts plot **parameter-weighted Normalized Weight MSE** ($\text{NMSE} = \|W - \hat{W}\|_2^2 / \|W\|_2^2$, lower is better), derived identically from raw table `SQNR` ($\text{NMSE} = 10^{-\text{SQNR}/10}$). Measured with [`bench_vs_gguf`](benchmarks/README.md) on **synthetic Gaussian weights** (`GPU-EXACT`, Hadamard OFF); this evaluates weight reconstruction rather than downstream task perplexity.
+The [quality benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) uses synthetic Gaussian weights, **32 refinement passes** and no Hadamard rotation. Each point shows one format at its measured storage cost. The two axes show how much space it uses and how much error it introduces.
+
+**Native support only.** The 13 GGUF types [unsupported at K=1152](#native-support-for-irregular-tensor-shapes) have no Inkling points. FTQ measurements remain visible throughout the tested range. Different effective bitrates are never treated as equal budgets.
+
+<!-- quality-summary -->
+- **Qwen4-35B-A3B** · 13 FTQ rates and 17 native GGUF types measured.
+- **Inkling-2-Mini** · 13 FTQ rates and 4 native GGUF types measured.
+<!-- /quality-summary -->
+
+Weight NMSE measures parameter-weighted reconstruction error (`10^(-SQNR/10)`). L2 error measures how far the quantized layer output deviates from the FP32 reference for a single decode step (M=1). Neither metric measures downstream perplexity.
 
 ---
 
 ## Inference Performance
 
-On **Qwen4-35B-A3B**, the geometric mean decode ratio across 17 matched formats was **0.99× on RTX 4090** and **0.98× / 1.01× on M5 Ultra** in two runs. Each ratio divides GGUF latency by FTQ latency. Above 1× means FTQ took less time. These are synthetic core-layer graphs scaled to each model’s layer schedule, not end-to-end token rates.
+Each row shows the measured storage cost and latency of one native format. These synthetic core-layer graphs use the earlier **two-pass** encoder and are scaled to each model’s layer schedule. Timings are in milliseconds. End-to-end generation speed depends on the full model and runtime.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-dark.svg">
-  <img alt="Qwen4 core-layer timings and decode error on RTX 4090 and M5 Ultra, with historical PRO 6000 results" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
+  <img alt="Qwen4 core-layer timings on RTX 4090 and M5 Ultra, with historical PRO 6000 results" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
 </picture>
 
-**Variation by format.** On M5 Ultra, Q6_K decode measured 0.58× and 0.69×. On RTX 4090, IQ1_M prefill measured 8.72× and raised the 17-pair prefill mean to 1.04×. The other 16 pairs averaged about 0.915×. Prefill figures are timing diagnostics only. The harness measures output error for decode only.
+**Timing scope.** Decode uses M=1. Prefill uses M=512 and has timing data only. Both Metal runs are shown to make run-to-run variation visible.
 
 <details>
-<summary>Inkling-2-Mini · 17 format pairs</summary>
+<summary>Inkling-2-Mini · 13 FTQ rates and 4 native GGUF types</summary>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-inkling2-dark.svg">
-  <img alt="Inkling-2-Mini core-layer timings and decode error for all 17 format pairs" src="docs/assets/speedup-vs-gguf-inkling2-light.svg" width="100%">
+  <img alt="Inkling-2-Mini timings for 13 FTQ rates and 4 native GGUF types" src="docs/assets/speedup-vs-gguf-inkling2-light.svg" width="100%">
 </picture>
-
-Decode averaged 0.83× on RTX 4090 and 0.97× / 0.91× on M5 Ultra. All 17 RTX 4090 decode ratios were below parity.
 
 </details>
 
@@ -72,22 +80,59 @@ Decode averaged 0.83× on RTX 4090 and 0.97× / 0.91× on M5 Ultra. All 17 RTX 4
 
 ---
 
+## Inference Engine Support
+
+We maintain the [**`ftq` branch of llama.cpp**](https://github.com/lifeiteng/llama.cpp/tree/ftq) to run FTQ-quantized GGUF models on CPU, Apple Metal, and NVIDIA CUDA. The branch adds the FTQ tensor type and fused operations for inference.
+
+We plan to support more inference engines and work with their maintainers to make FTQ an officially supported format. We expect upstream adoption in `llama.cpp` to be particularly challenging, so we will continue to maintain our dedicated branch.
+
+### Build llama-server
+
+From the root of this FTQ checkout, clone the fork alongside it and point CMake at the local FTQ sources. For NVIDIA GPUs, add `-DGGML_CUDA=ON` to the configure command.
+
+```bash
+git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp.git ../llama-ftq
+cmake -S ../llama-ftq -B ../llama-ftq/build -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD"
+cmake --build ../llama-ftq/build --target llama-server -j 4
+```
+
+### FTQ Models on Hugging Face
+
+[Browse the FTQ collection on Hugging Face](https://huggingface.co/collections/FIT17/ftq). Each model card provides download links and launch instructions for the supported inference engine.
+
+| Model | Files | Inference notes |
+| :--- | :--- | :--- |
+| [Qwen4-35B-A3B](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF) | [FTQ GGUF](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF/tree/main) | Load the main GGUF with `-m` and the n-gram file with `--ple`. For image input, add `--mmproj`. |
+
+---
+
 ## Native Support for Irregular Tensor Shapes
 
-When a tensor's inner dimension `K` is not a multiple of `256` — such as **Inkling-2-Mini** `experts.w2` (`K = 1152`) — `llama-quantize` silently falls back to larger legacy GGUF types, whereas FTQ quantizes `1152` natively (`1152 % 16 == 0`):
+Inkling-2-Mini's `experts.w2` has an inner dimension of `1152`. It fits FTQ's 16-column tiles exactly. GGUF formats that require 256-column blocks fall back to a different type on this projection.
 
-| Requested GGUF | Actual GGUF (`K=1152`) | FTQ Nominal | GGUF Eff. BPW | FTQ Eff. BPW | Weight MSE Reduction |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| `IQ2_XXS` | `IQ4_NL` (`experts.w2`) | `2.000 bpw` | `2.855` | `2.009` (`-29.6%`) | `-12.2%` *(even at `-0.85 bpw`)* |
-| `Q2_K` | `Q4_0` (`experts.w2`) | `2.625 bpw` | `3.234` | `2.634` (`-18.6%`) | **`-36.5%` (`1.57×`)** |
-| `Q3_K` | `Q4_0` (`experts.w2`) | `3.375 bpw` | `3.783` | `3.384` (`-10.5%`) | **`-27.1%` (`1.37×`)** |
-| `Q4_K` | `Q5_0` (`experts.w2`) | `4.500 bpw` | `4.825` | `4.509` (`-6.5%`) | **`-30.7%` (`1.44×`)** |
-| `Q5_K` | `Q5_1` (`experts.w2`) | `5.500 bpw` | `5.663` | `5.509` (`-2.7%`) | **`-55.7%` (`2.26×`)** |
-| `Q6_K` | `Q8_0` (`experts.w2`) | `6.500 bpw` | `7.192` | `6.509` (`-9.5%`) | **`-7.5%` (`1.08×`)** |
+`Q4_0`, `IQ4_NL`, `Q5_0` and `Q8_0` support this shape natively. The 13 types below require a fallback in llama.cpp. The table reports the fallback storage cost for `experts.w2` alone. All 13 are excluded from Inkling quality and performance comparisons.
+
+<details>
+<summary>Which GGUF types require a fallback at K=1152?</summary>
+
+<!-- irregular-table -->
+| Requested GGUF type | Native at `K=1152` | llama.cpp fallback | Fallback bpw on this tensor |
+| :--- | :--- | :--- | ---: |
+| `IQ1_M`, `IQ1_S`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `IQ4_XS` | Unsupported | `IQ4_NL` | 4.500 |
+| `Q2_K`, `Q3_K` | Unsupported | `Q4_0` | 4.500 |
+| `Q4_K` | Unsupported | `Q5_0` | 5.500 |
+| `Q5_K` | Unsupported | `Q5_1` | 6.000 |
+| `Q6_K` | Unsupported | `Q8_0` | 8.500 |
+<!-- /irregular-table -->
+
+</details>
 
 ---
 
 ## Quick Start
+
+FTQ defaults to **32 refinement passes** during offline encoding. Use `refine_iters=2` with `ftq.encode` or `ftq.encode_torch` for the previous, faster two-pass setting. See [encoder options](docs/API.md#scale-and-fine-step-refinement) for C, C++ and Rust.
 
 ```bash
 # 1. Build (presets: macos-arm64 | linux-x64 | linux-x64-cuda | windows-msvc-cuda)

@@ -1,38 +1,38 @@
 # FTQ vs GGUF Benchmarks
 
-Concise benchmark suite comparing FTQ against bpw-equivalent GGUF quantization formats across full core-layer forward-pass graphs for **Qwen4-35B-A3B (`qwen4`)** and **Inkling-2-Mini (`inkling2-mini`)** on `ggml-cuda` and Apple `ggml-metal`:
+Concise benchmark suite comparing FTQ against GGUF quantization formats at their measured effective bpw across full core-layer forward-pass graphs for **Qwen4-35B-A3B (`qwen4`)** and **Inkling-2-Mini (`inkling2-mini`)** on `ggml-cuda` and Apple `ggml-metal`:
 
 ## Metric Definitions
 
-- **Normalized Weight MSE ($\text{NMSE}$) & Weight MSE Reduction**:
-  - Defined per tensor or parameter-weighted across all physical projections as:
-    $$\text{NMSE} = \frac{\sum_i (w_i - \hat{w}_i)^2}{\sum_i w_i^2 + \epsilon} = 10^{-\text{SQNR} / 10}$$
-  - **Weight MSE Reduction** vs. a baseline GGUF format is $1 - \text{NMSE}_{\text{FTQ}} / \text{NMSE}_{\text{GGUF}}$ (equivalently **MSE reduction factor** $\text{NMSE}_{\text{GGUF}} / \text{NMSE}_{\text{FTQ}} = 10^{\text{dSQNR} / 10}$). A `+3.01 dB` gain corresponds to `2.0×` lower MSE (`-50%`).
-- **Weight SQNR (`G-SQNR` / `F-SQNR` / `dSQNR`)**: $\text{SQNR} = 10 \log_{10}(\sum w^2 / \sum (w - \hat{w})^2)$ in dB, with $\text{dSQNR} = \text{SQNR}_{\text{FTQ}} - \text{SQNR}_{\text{GGUF}}$ (kept in raw stdout for table continuity).
+- **Weight NMSE** is the sum of squared reconstruction errors divided by the sum of squared reference weights, weighted by the schedule. The chart reports `100 × 10^(-SQNR/10)` percent for each format independently.
 - **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative $L_2$ error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU ($\|\hat{y} - y\|_2 / \|y\|_2 \times 100\%$).
 - **Schedule-scaled core-layer latency (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: synthetic graph time in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
 
 ## Recorded Baseline Snapshot (README Charts)
 
-Each cell links to the 17 raw pairs for one model. Values are geometric means of GGUF time divided by FTQ time, in **decode / prefill** order. The last column gives the geometric mean of FTQ error divided by GGUF error for **Qwen4 / Inkling** at M=1. Lower error ratios are better.
+**Eligibility.** Only native GGUF types are measured. A type must fit every projection without substitution. All 17 types fit Qwen4. Inkling accepts four (`Q4_0`, `IQ4_NL`, `Q5_0`, `Q8_0`). The 13 FTQ rates are measured independently on both models. Archived timing logs have paired columns. The chart reader retains the independent FTQ measurements, discards substituted GGUF values and ignores archived ratios and aggregates.
 
-| Device and run | Qwen4-35B-A3B | Inkling-2-Mini | Decode L2 error ratios |
-| --- | --- | --- | --- |
-| RTX 4090 · CUDA sm_89 | [0.99× / 1.04×](results/cuda_4090_qwen4.txt) | [0.83× / 1.01×](results/cuda_4090_inkling2.txt) | 0.616× / 0.622× |
-| M5 Ultra · Metal run 1 | [0.98× / 1.12×](results/metal_m5ultra_qwen4.txt) | [0.97× / 1.18×](results/metal_m5ultra_inkling2.txt) | 0.638× / 0.665× |
-| M5 Ultra · Metal run 2 | [1.01× / 1.21×](results/metal_m5ultra_repeat_qwen4.txt) | [0.91× / 1.06×](results/metal_m5ultra_repeat_inkling2.txt) | 0.638× / 0.665× |
-| Historical RTX PRO 6000 · CUDA sm_120 | [0.67× / 1.06×](results/cuda_pro6000_qwen4.txt) | [0.60× / 1.02×](results/cuda_pro6000_inkling2.txt) | 0.616× / 0.622× |
+**Rate coverage.** The coverage plot counts distinct storage costs among the 17 baseline types. GGUF rates are rounded back to bytes per 256 weights from the printed G-BPW. FTQ rates come from `ftq-cli info` plus 16/K bits per weight for one FP16 scale per row, using unrotated 16×16 tiles and a built-in codebook. Container headers are excluded for both. Capability counts do not imply 57 quality measurements.
 
-**2026-12-16 measurements.** FTQ `a0729ae` and llama.cpp `e5832c6df`, one benchmark process, four host threads, Gaussian GPU-EXACT blobs, seed 42, Hadamard off. CUDA used `GGML_CUDA_FTQ_W8A8=1`. Both NVIDIA GPUs were idle before each 4090 run. Both Metal runs are shown because per-format timings varied. The PRO 6000 reference uses llama.cpp `227485738` and 10 iterations. The weight MSE chart still uses that reference.
+**Quality and compression.** [Qwen4 on RTX 4090](results/quality32_4090_qwen4.txt) and [Inkling on RTX 4090](results/quality32_4090_inkling2.txt) use 32 refinement passes, Gaussian weights, seed 42, and no Hadamard rotation. The snapshots contain independent native rows extracted from the original measurements. Columns give format, effective bpw, SQNR in dB, M=1 L2 error in percent and diagnostic timings. Qwen4 blobs were encoded on RTX 4090 and Inkling blobs on RTX PRO 6000. Both quality evaluations ran on RTX 4090 with one timing iteration, without requiring an idle GPU. Their timings are excluded from the performance charts.
+
+**Inference performance (2 refinement passes).** The charts report milliseconds for each format at its effective bpw. The links below point to historical logs before filtering.
+
+| Run | Qwen4 | Inkling |
+| --- | --- | --- |
+| RTX 4090 | [Log](results/cuda_4090_qwen4.txt) | [Log](results/cuda_4090_inkling2.txt) |
+| M5 Ultra run 1 | [Log](results/metal_m5ultra_qwen4.txt) | [Log](results/metal_m5ultra_inkling2.txt) |
+| M5 Ultra run 2 | [Log](results/metal_m5ultra_repeat_qwen4.txt) | [Log](results/metal_m5ultra_repeat_inkling2.txt) |
+| Historical PRO 6000 | [Log](results/cuda_pro6000_qwen4.txt) | [Log](results/cuda_pro6000_inkling2.txt) |
+
+**2026-12-16 measurements.** FTQ `a0729ae` and llama.cpp `e5832c6df`, one benchmark process, four host threads, Gaussian GPU-EXACT blobs, seed 42, Hadamard off. CUDA used `GGML_CUDA_FTQ_W8A8=1`. Both NVIDIA GPUs were idle before each 4090 run. Both Metal runs are shown because per-format timings varied. The PRO 6000 reference uses llama.cpp `227485738` and 10 iterations.
 
 **Accuracy scope.** The reported M=1 error is measured against the F32 reference for the DeltaNet block on Qwen4 and the loop block on Inkling. Qwen4 latency also includes attention blocks. No matching M=512 error was recorded, so prefill timings alone cannot establish a quality-matched speedup.
 
-**Outliers.** IQ1_M prefill on the 4090 measured 8.72× for Qwen4 and 3.83× for Inkling. Excluding that pair gives approximately 0.915× and 0.932× respectively from the rounded row ratios. The charts and table retain all 17 pairs. Qwen4 Q6_K decode was 0.58× and 0.69× on Metal.
-
-Regenerate both themes from the captures with:
+Regenerate both themes and refresh the quality figures in the main README.
 
 ```bash
-python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets
+python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets --update-readme README.md
 ```
 
 ## Build
@@ -68,7 +68,9 @@ cmake --build benchmarks/build -j 4
 ./benchmarks/build/bench_vs_gguf --model all --prefill 128 --cold-mb 256 --iters 3 --threads 4
 ```
 
-## Full GPU-EXACT Model Comparison (Unrotated Default; pass `--hadamard` to enable FWHT-128)
+## Full GPU-EXACT Model Comparison
+
+The commands below use the current 32-pass default. To reproduce the earlier timing setup, add `--refine-iters 2` to both preparation commands. The benchmark's `--iters` controls timing repetitions independently. Add `--hadamard` to enable FWHT-128.
 
 ```bash
 # On the recorded CUDA host, physical device 1 is the RTX 4090. Omit these exports on Metal.
