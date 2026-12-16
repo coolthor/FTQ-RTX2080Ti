@@ -10,24 +10,30 @@ Concise benchmark suite comparing FTQ against bpw-equivalent GGUF quantization f
   - **Weight MSE Reduction** vs. a baseline GGUF format is $1 - \text{NMSE}_{\text{FTQ}} / \text{NMSE}_{\text{GGUF}}$ (equivalently **MSE reduction factor** $\text{NMSE}_{\text{GGUF}} / \text{NMSE}_{\text{FTQ}} = 10^{\text{dSQNR} / 10}$). A `+3.01 dB` gain corresponds to `2.0×` lower MSE (`-50%`).
 - **Weight SQNR (`G-SQNR` / `F-SQNR` / `dSQNR`)**: $\text{SQNR} = 10 \log_{10}(\sum w^2 / \sum (w - \hat{w})^2)$ in dB, with $\text{dSQNR} = \text{SQNR}_{\text{FTQ}} - \text{SQNR}_{\text{GGUF}}$ (kept in raw stdout for table continuity).
 - **Layer Output Error (`G-Err%` / `F-Err%`)**: `M=1` relative $L_2$ error (%) of the quantized core layer graph against the identical `F32` layer graph on GPU ($\|\hat{y} - y\|_2 / \|y\|_2 \times 100\%$).
-- **Full-Model Cold-VRAM Speed (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: full-model latency in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
+- **Schedule-scaled core-layer latency (`GGUF Decode` / `FTQ Decode` / `GGUF Prefill` / `FTQ Prefill`)**: synthetic graph time in milliseconds (`ms`), min of `--iters` runs after flushing `--cold-mb` of GPU cache, scaled by the active layer schedule (`30x` DeltaNet+MoE + `10x` Full-Attention+MoE for Qwen4-35B-A3B; `48x` layer visits for Inkling-2-Mini with looped layers `6..17`).
 
 ## Recorded Baseline Snapshot (README Charts)
 
-Raw captures live in [`benchmarks/results/`](results/) (`llama.cpp @ 227485738`, `GPU-EXACT`, Gaussian weights, Hadamard OFF, `--prefill 512 --cold-mb 256 --iters 10 --threads 4`, with `--iters 20` on M5 Ultra `qwen4`):
-- [`results/cuda_pro6000_qwen4.txt`](results/cuda_pro6000_qwen4.txt) & [`results/cuda_pro6000_inkling2.txt`](results/cuda_pro6000_inkling2.txt) — NVIDIA RTX PRO 6000 Blackwell (`sm_120`, CUDA 12.9, `GGML_CUDA_FTQ_W8A8=1`):
-  - `qwen4`: **`-53.8%` geomean weight MSE (`2.17×` lower MSE, `+3.36 dB` mean dSQNR)**, `-38.4%` geomean layer L2 error, `0.67x` Decode / `1.06x` Prefill geomean speedup.
-  - `inkling2-mini` (`K=1152`): **`-33.8%` geomean weight MSE (`1.51×` lower MSE, `+1.79 dB` mean dSQNR)**, `-37.8%` geomean layer L2 error, `0.60x` Decode / `1.02x` Prefill geomean speedup.
-- [`results/cuda_4090_qwen4.txt`](results/cuda_4090_qwen4.txt) & [`results/cuda_4090_inkling2.txt`](results/cuda_4090_inkling2.txt) — NVIDIA GeForce RTX 4090 (`sm_89`, CUDA 12.9, `GGML_CUDA_FTQ_W8A8=1`):
-  - `qwen4`: `-53.8%` geomean weight MSE, `0.87x` Decode / `1.07x` Prefill geomean speedup.
-  - `inkling2-mini`: `-33.8%` geomean weight MSE, `0.78x` Decode / `1.00x` Prefill geomean speedup.
-- [`results/metal_m5ultra_qwen4.txt`](results/metal_m5ultra_qwen4.txt) & [`results/metal_m5ultra_inkling2.txt`](results/metal_m5ultra_inkling2.txt) — Apple M5 Ultra (Metal 4):
-  - `qwen4`: `-53.8%` geomean weight MSE, `0.87x` Decode / `1.14x` Prefill geomean speedup.
-  - `inkling2-mini`: `-33.8%` geomean weight MSE, `0.92x` Decode / `1.04x` Prefill geomean speedup.
-- Charts are regenerated directly from `benchmarks/results/` via:
-  ```bash
-  python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets
-  ```
+Each cell links to the 17 raw pairs for one model. Values are geometric means of GGUF time divided by FTQ time, in **decode / prefill** order. The last column gives the geometric mean of FTQ error divided by GGUF error for **Qwen4 / Inkling** at M=1. Lower error ratios are better.
+
+| Device and run | Qwen4-35B-A3B | Inkling-2-Mini | Decode L2 error ratios |
+| --- | --- | --- | --- |
+| RTX 4090 · CUDA sm_89 | [0.99× / 1.04×](results/cuda_4090_qwen4.txt) | [0.83× / 1.01×](results/cuda_4090_inkling2.txt) | 0.616× / 0.622× |
+| M5 Ultra · Metal run 1 | [0.98× / 1.12×](results/metal_m5ultra_qwen4.txt) | [0.97× / 1.18×](results/metal_m5ultra_inkling2.txt) | 0.638× / 0.665× |
+| M5 Ultra · Metal run 2 | [1.01× / 1.21×](results/metal_m5ultra_repeat_qwen4.txt) | [0.91× / 1.06×](results/metal_m5ultra_repeat_inkling2.txt) | 0.638× / 0.665× |
+| Historical RTX PRO 6000 · CUDA sm_120 | [0.67× / 1.06×](results/cuda_pro6000_qwen4.txt) | [0.60× / 1.02×](results/cuda_pro6000_inkling2.txt) | 0.616× / 0.622× |
+
+**2026-12-16 measurements.** FTQ `a0729ae` and llama.cpp `e5832c6df`, one benchmark process, four host threads, Gaussian GPU-EXACT blobs, seed 42, Hadamard off. CUDA used `GGML_CUDA_FTQ_W8A8=1`. Both NVIDIA GPUs were idle before each 4090 run. Both Metal runs are shown because per-format timings varied. The PRO 6000 reference uses llama.cpp `227485738` and 10 iterations. The weight MSE chart still uses that reference.
+
+**Accuracy scope.** The reported M=1 error is measured against the F32 reference for the DeltaNet block on Qwen4 and the loop block on Inkling. Qwen4 latency also includes attention blocks. No matching M=512 error was recorded, so prefill timings alone cannot establish a quality-matched speedup.
+
+**Outliers.** IQ1_M prefill on the 4090 measured 8.72× for Qwen4 and 3.83× for Inkling. Excluding that pair gives approximately 0.915× and 0.932× respectively from the rounded row ratios. The charts and table retain all 17 pairs. Qwen4 Q6_K decode was 0.58× and 0.69× on Metal.
+
+Regenerate both themes from the captures with:
+
+```bash
+python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets
+```
 
 ## Build
 
@@ -65,18 +71,20 @@ cmake --build benchmarks/build -j 4
 ## Full GPU-EXACT Model Comparison (Unrotated Default; pass `--hadamard` to enable FWHT-128)
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
+# On the recorded CUDA host, physical device 1 is the RTX 4090. Omit these exports on Metal.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 GGML_CUDA_FTQ_W8A8=1
+PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py --force \
   --model qwen4 --out-dir benchmarks/.cache/qwen4_exact --dist gaussian
 
-CUDA_VISIBLE_DEVICES=0 PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py \
+PYTHONPATH=bindings/python python benchmarks/prep_exact_gpu.py --force \
   --model inkling2-mini --out-dir benchmarks/.cache/inkling2_exact --dist gaussian
 
-# Decode (M=1) + Prefill (M=512), W8A8 enabled by default on CUDA
-./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
-./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512
+# Decode (M=1) + Prefill (M=512)
+./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512 --cold-mb 256 --iters 20 --threads 4
+./benchmarks/build/bench_vs_gguf --gpu 0 --model inkling2-mini --blobs-dir benchmarks/.cache/inkling2_exact --prefill 512 --cold-mb 256 --iters 20 --threads 4
 
 # Optional: disable W8A8 MMA (or pass --hadamard for FWHT-128 standalone CPU runs)
-GGML_CUDA_FTQ_W8A8=0 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512
+GGML_CUDA_FTQ_W8A8=0 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --blobs-dir benchmarks/.cache/qwen4_exact --prefill 512 --cold-mb 256 --iters 20 --threads 4
 ./benchmarks/build/bench_vs_gguf --gpu 0 --model qwen4 --hadamard --prefill 128 --iters 2
 ```
 

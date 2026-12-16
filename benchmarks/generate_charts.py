@@ -8,7 +8,7 @@ import html
 import math
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 THEMES = {
@@ -424,129 +424,73 @@ def build_quality_svg(
     return "\n".join(out)
 
 
-def build_speedup_svg(
-    cuda_qwen: Dict,
-    cuda_4090_qwen: Optional[Dict],
-    metal_qwen: Dict,
-    theme: Dict[str, str],
-    subtitle_note: str,
-) -> str:
-    selected = ["IQ2_XXS", "IQ2_S", "Q2_K", "IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"]
-    panels = [("NVIDIA RTX PRO 6000 Blackwell (CUDA sm_120, W8A8=ON)", cuda_qwen)]
-    if cuda_4090_qwen is not None:
-        panels.append(("NVIDIA GeForce RTX 4090 (CUDA sm_89, W8A8=ON)", cuda_4090_qwen))
-    panels.append(("Apple M5 Ultra (Metal 4)", metal_qwen))
+def build_speedup_svg(model: str, panels: List[Tuple[str, Dict]], theme: Dict[str, str]) -> str:
+    """Show every GGUF pair, keeping timing outliers visible without compressing the scale."""
+    pairs = [(r["gguf"], r["ftq"]) for r in panels[0][1]["rows"]]
+    if len(set(pairs)) != 17 or len(pairs) != 17:
+        raise ValueError("Expected 17 distinct format pairs")
+    for label, data in panels:
+        if pairs != [(r["gguf"], r["ftq"]) for r in data["rows"]]:
+            raise ValueError(f"Inconsistent format pairs for {label}")
+        if not data["geo_decode"] or not data["geo_prefill"]:
+            raise ValueError(f"Incomplete timing summary for {label}")
 
-    W = 960
-    x0, x1 = 68, 928
-    pw = x1 - x0
-    ph = 136
-    step_y = 204
-    base_top = 112
-    H = base_top + len(panels) * step_y + 26
+    width, height = 1080, 846
+    title = f"{model} · Core-layer latency ratios"
+    out = svg_header(width, height, theme, title)
 
-    # Auto y_max rounded nicely
-    max_val = 1.4
-    for _, pdata in panels:
-        by_name = {r["gguf"]: r for r in pdata["rows"]}
-        for g in selected:
-            r = by_name[g]
-            max_val = max(max_val, r["decode_x"], r["prefill_x"])
-    y_max = math.ceil(max_val * 5.0) / 5.0 + 0.15
+    def text(x, y, value, size=13, weight=500, anchor="start", color="text", mono=False):
+        font = FONT_MONO if mono else FONT_SANS
+        out.append(f'<text x="{x}" y="{y}" font-family="{font}" font-size="{size}" '
+                   f'font-weight="{weight}" text-anchor="{anchor}" fill="{theme[color]}">{esc(value)}</text>')
 
-    out = svg_header(W, H, theme, "Decode & Prefill Speedup vs GGUF")
-    out.append(
-        f'  <text x="28" y="34" font-family="{FONT_SANS}" font-size="18" font-weight="700" fill="{theme["text"]}">Decode &amp; Prefill Speedup vs. GGUF (Qwen4-35B-A3B Core-Layer Forward)</text>'
-    )
-    out.append(
-        f'  <text x="28" y="54" font-family="{FONT_SANS}" font-size="12" fill="{theme["muted"]}">{esc(subtitle_note)}</text>'
-    )
+    def rect(x, y, w, h, color, opacity=1, radius=0):
+        out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" '
+                   f'fill="{theme[color]}" opacity="{opacity}"/>')
 
-    # Legend cleanly separated above panels
-    out.append(f'  <rect x="68" y="68" width="12" height="12" rx="2" fill="{theme["decode"]}"/>')
-    out.append(f'  <text x="85" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Decode (M=1)</text>')
-    out.append(f'  <rect x="195" y="68" width="12" height="12" rx="2" fill="{theme["prefill"]}"/>')
-    out.append(f'  <text x="212" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Prefill (M=512)</text>')
-    out.append(f'  <line x1="335" y1="74" x2="360" y2="74" stroke="{theme["baseline"]}" stroke-width="1.5" stroke-dasharray="4 3"/>')
-    out.append(f'  <text x="366" y="78" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["subtle"]}">1.0x parity baseline (&gt;1.0x = FTQ faster)</text>')
+    text(24, 35, title, 22, 700)
+    text(24, 60, "GGUF time / FTQ time   ·   1.00× is parity   ·   Decode M=1   /   Prefill M=512", 14, color="muted")
+    for i, (key, caption) in enumerate([("prefill", "Above parity"), ("iq", "Below parity")]):
+        rect(800 + 132*i, 27, 11, 11, key, radius=2)
+        text(818 + 132*i, 37, caption, 13, 600)
+    text(24, 128, "GGUF", 13, 700)
+    text(116, 128, "FTQ", 13, 700)
+    rect(16, 142, 1048, 42, "badge_bg", radius=6)
+    text(24, 168, "17-pair geomean", 15, 700)
+    for i, (gguf, ftq) in enumerate(pairs):
+        y = 191 + 30*i
+        if i % 2 == 0:
+            rect(16, y, 1048, 30, "panel_bg")
+        text(24, y+20, gguf, 13, 650, mono=True)
+        text(116, y+20, ftq, 12, color="muted", mono=True)
 
-    y_step = 0.5 if y_max > 2.2 else 0.25
-    last_bot = base_top + (len(panels) - 1) * step_y + ph
-    for idx, (ptitle, pdata) in enumerate(panels):
-        top = base_top + idx * step_y
-        bot = top + ph
+    col = 810 / len(panels)
+    for j, (label, data) in enumerate(panels):
+        left = 252 + col*j
+        center = left + col/2
+        rect(left, 84, 1, 619, "border")
+        text(center, 102, label, 14, 700, "middle")
+        for k, phase in enumerate(("decode", "prefill")):
+            x = left + col*(k+0.5)/2
+            text(x, 128, phase.title(), 13, 600, "middle", "muted")
+            text(x, 169, f"{data['geo_'+phase]:.2f}×", 17, 750, "middle", "badge_text", True)
+            for i, row in enumerate(data["rows"]):
+                v = row[phase+"_x"]
+                y = 191 + 30*i
+                # Bounded shading preserves the exact printed value for every outlier.
+                intensity = min(0.36, 0.08 + abs(v-1)*0.85)
+                if v != 1:
+                    rect(x-44, y+2, 88, 26, "prefill" if v > 1 else "iq", round(intensity, 3), 4)
+                text(x, y+20, f"{v:.2f}×", 13, 600, "middle", mono=True)
+        error_ratio = math.exp(sum(math.log(r["f_err"]/r["g_err"]) for r in data["rows"]) / len(pairs))
+        text(center, 728, f"{error_ratio:.3f}×", 14, 700, "middle", mono=True)
 
-        def sy(v: float) -> float:
-            return bot - (v / y_max) * ph
-
-        out.append(
-            f'  <rect x="{x0}" y="{top}" width="{pw}" height="{ph}" rx="6" fill="{theme["panel_bg"]}" stroke="{theme["border"]}" stroke-width="1"/>'
-        )
-        out.append(
-            f'  <text x="{x0}" y="{top-10}" text-anchor="start" font-family="{FONT_SANS}" font-size="13" font-weight="700" fill="{theme["text"]}">{esc(ptitle)}</text>'
-        )
-
-        # Geomean pill right-aligned in header row (never overlaps bars)
-        if pdata["geo_decode"] is not None and pdata["geo_prefill"] is not None:
-            bx, by = x1 - 332, top - 25
-            btxt = f"17-type Geomean: Decode {pdata['geo_decode']:.2f}x · Prefill {pdata['geo_prefill']:.2f}x"
-            out.append(
-                f'  <rect x="{bx}" y="{by}" width="332" height="20" rx="6" fill="{theme["badge_bg"]}" stroke="{theme["badge_border"]}" stroke-width="1"/>'
-            )
-            out.append(
-                f'  <text x="{bx+166}" y="{by+14}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.2" font-weight="700" fill="{theme["badge_text"]}">{esc(btxt)}</text>'
-            )
-
-        yv = y_step
-        while yv < y_max - 1e-6:
-            yy = sy(yv)
-            is_base = abs(yv - 1.0) < 1e-6
-            col = theme["baseline"] if is_base else theme["grid"]
-            dash = ' stroke-dasharray="5 4"' if is_base else ""
-            sw = "1.5" if is_base else "1"
-            out.append(f'  <line x1="{x0}" y1="{yy:.1f}" x2="{x1}" y2="{yy:.1f}" stroke="{col}" stroke-width="{sw}"{dash}/>')
-            lbl = "1.0x" if is_base else f"{yv:.2g}x"
-            out.append(
-                f'  <text x="{x0-8}" y="{yy+3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{theme["subtle"]}">{lbl}</text>'
-            )
-            yv += y_step
-
-        if abs(1.0 % y_step) > 1e-6:
-            y1 = sy(1.0)
-            out.append(f'  <line x1="{x0}" y1="{y1:.1f}" x2="{x1}" y2="{y1:.1f}" stroke="{theme["baseline"]}" stroke-width="1.5" stroke-dasharray="5 4"/>')
-
-        by_name = {r["gguf"]: r for r in pdata["rows"]}
-        slot_w = pw / len(selected)
-        bar_w = 24.0
-        gap = 6.0
-        for j, g in enumerate(selected):
-            r = by_name[g]
-            cx = x0 + (j + 0.5) * slot_w
-            for bidx, (val, bcol) in enumerate([(r["decode_x"], theme["decode"]), (r["prefill_x"], theme["prefill"])]):
-                bx = cx - bar_w - gap / 2 if bidx == 0 else cx + gap / 2
-                by = sy(val)
-                bh = bot - by
-                out.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="2" fill="{bcol}"/>')
-                out.append(
-                    f'  <text x="{bx + bar_w/2:.1f}" y="{by-4:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.2" font-weight="600" fill="{theme["muted"]}">{val:.2f}</text>'
-                )
-            out.append(
-                f'  <text x="{cx:.1f}" y="{bot+15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.8" font-weight="700" fill="{theme["text"]}">{esc(r["gguf"])}</text>'
-            )
-            out.append(
-                f'  <text x="{cx:.1f}" y="{bot+27}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.6" font-weight="600" fill="{theme["ftq"]}">{esc(r["ftq"])}</text>'
-            )
-
-    mid_y = (base_top + last_bot) / 2.0
-    out.append(
-        f'  <text x="18" y="{mid_y:.1f}" transform="rotate(-90 18 {mid_y:.1f})" text-anchor="middle" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{theme["muted"]}">Speedup (GGUF latency / FTQ latency, &gt;1x = FTQ faster)</text>'
-    )
-    out.append(
-        f'  <text x="{x0 + pw/2:.1f}" y="{last_bot+50}" text-anchor="middle" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{theme["muted"]}">Matched-BPW Format Pairs — Top: GGUF Baseline · Bottom: Equivalent FTQ Type</text>'
-    )
-    out.append(
-        f'  <text x="28" y="{H-12}" font-family="{FONT_SANS}" font-size="10.5" fill="{theme["subtle"]}">Synthetic core-layer graphs scaled to full-model schedule (cold VRAM 256 MiB, min of 10 iters; 20 on M5 Ultra, W8A8=ON on CUDA). All values below 1.0x retained.</text>'
-    )
+    text(24, 728, "Decode L2 error · FTQ / GGUF", 13, 700)
+    rect(20, 745, 1040, 1, "border")
+    text(24, 768, "Error row: geometric mean of 17 relative L2 error ratios at M=1. Lower is better.", 13, color="muted")
+    text(24, 790, "Prefill timings only. M=512 output accuracy has not been verified. IQ1_M strongly affects the CUDA prefill means.", 13, 600)
+    text(24, 812, "GPU-EXACT Gaussian weights · 256 MiB cold cache · minimum of 20 runs · synthetic layer schedules, not tokens/s.", 13, color="muted")
+    text(24, 833, "RTX 4090 and both M5 Ultra runs: llama.cpp e5832c6df.   * PRO 6000: historical reference, 227485738, 10 runs.", 13, color="muted")
     out.append("</svg>")
     return "\n".join(out)
 
@@ -566,7 +510,6 @@ def main() -> None:
 
     cuda_qwen_path = rdir / "cuda_pro6000_qwen4.txt"
     cuda_ink_path = rdir / "cuda_pro6000_inkling2.txt"
-    cuda_4090_qwen_path = rdir / "cuda_4090_qwen4.txt"
     metal_ink_path = rdir / "metal_m5ultra_inkling2.txt"
 
     for mode, theme in THEMES.items():
@@ -577,7 +520,6 @@ def main() -> None:
     if cuda_qwen_path.exists() and cuda_ink_path.exists():
         cuda_qwen = parse_bench_file(cuda_qwen_path)
         cuda_ink = parse_bench_file(cuda_ink_path)
-        cuda_4090_qwen = parse_bench_file(cuda_4090_qwen_path) if cuda_4090_qwen_path.exists() else None
         for mode, theme in THEMES.items():
             (odir / f"quality-mse-bpw-{mode}.svg").write_text(
                 build_quality_svg(
@@ -588,16 +530,18 @@ def main() -> None:
                 ),
                 encoding="utf-8",
             )
-            (odir / f"speedup-vs-gguf-{mode}.svg").write_text(
-                build_speedup_svg(
-                    cuda_qwen,
-                    cuda_4090_qwen,
-                    metal_qwen,
-                    theme,
-                    "Latency ratio (GGUF / FTQ) across matched-bpw pairs on PRO 6000 CUDA, RTX 4090 CUDA, and M5 Ultra Metal.",
-                ),
-                encoding="utf-8",
-            )
+        devices = [
+            ("RTX 4090 · CUDA", "cuda_4090"),
+            ("M5 Ultra · Metal run 1", "metal_m5ultra"),
+            ("M5 Ultra · Metal run 2", "metal_m5ultra_repeat"),
+            ("PRO 6000 · CUDA *", "cuda_pro6000"),
+        ]
+        for key, model, suffix in [("qwen4", "Qwen4-35B-A3B", ""), ("inkling2", "Inkling-2-Mini", "-inkling2")]:
+            panels = [(label, parse_bench_file(rdir / f"{prefix}_{key}.txt")) for label, prefix in devices]
+            for mode, theme in THEMES.items():
+                (odir / f"speedup-vs-gguf{suffix}-{mode}.svg").write_text(
+                    build_speedup_svg(model, panels, theme), encoding="utf-8"
+                )
     elif metal_ink_path.exists():
         print("Notice: CUDA raw outputs not yet present; generated bitrates-coverage only.")
 

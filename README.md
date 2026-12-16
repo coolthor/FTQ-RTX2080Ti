@@ -3,6 +3,13 @@
 [![C11 ABI](https://img.shields.io/badge/ABI-C11_stable-2563eb)](#platform--integration-matrix)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only_%7C_Commercial-0d9488)](#license)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ftq-dark.png">
+    <img src="docs/assets/ftq-light.png" width="680" alt="FTQ — Flexible Trellis Quantization, 1–8 bpw in 0.125 bpw steps">
+  </picture>
+</p>
+
 Fine-grained **1.000 – 8.000 bpw** trellis quantization for LLMs and diffusion transformers — **57 bitrates in `0.125 bpw` steps**, per-row mixed precision, and native CPU, Apple Metal, and NVIDIA CUDA kernels behind a stable C11 ABI.
 
 FTQ originated as a quantization format developed for [**ccv**](https://github.com/liuliu/ccv) to power [**Draw Things**](https://drawthings.ai/) and [**Local Code**](https://getlocalcode.app/), and has since been iterated on and optimized into this standalone repository.
@@ -40,14 +47,28 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 ## Inference Performance
 
+On **Qwen4-35B-A3B**, the geometric mean decode ratio across 17 matched formats was **0.99× on RTX 4090** and **0.98× / 1.01× on M5 Ultra** in two runs. Each ratio divides GGUF latency by FTQ latency. Above 1× means FTQ took less time. These are synthetic core-layer graphs scaled to each model’s layer schedule, not end-to-end token rates.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-dark.svg">
-  <img alt="Decode and Prefill speedup vs GGUF on RTX PRO 6000 CUDA and Apple M5 Ultra Metal" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
+  <img alt="Qwen4 core-layer timings and decode error on RTX 4090 and M5 Ultra, with historical PRO 6000 results" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
 </picture>
 
-- **Fast Low-Bit & Competitive Prefill (`M=512`)**: On **Apple M5 Ultra (`Metal`)**, FTQ averages **`1.14×` 17-type geomean prefill speedup** on Qwen4 (`1.01×–1.52×` across all 17 formats) and **`1.04×`** on Inkling-2-Mini. On **NVIDIA RTX 4090 (`CUDA`, `W8A8=ON`)**, FTQ reaches **`1.07×`** geomean prefill on Qwen4 (`1.28×–1.29×` at `IQ2_XS`/`IQ2_S`, `0.98×–0.99×` at `Q6_K`/`Q8_0`) and **`1.00×`** on Inkling-2-Mini; on **RTX PRO 6000 Blackwell (`CUDA`, `W8A8=ON`)**, it hits **`1.06×`** (`qwen4`) and **`1.02×`** (`inkling2-mini`).
-- **Decode Tradeoff (`M=1`)**: Stateful trellis decoding runs at **`0.87×` geomean on Apple M5 Ultra Metal (`qwen4`) / `0.92×` (`inkling2-mini`)**, **`0.87×` (`qwen4`) / `0.78×` (`inkling2-mini`) on RTX 4090** (up to `0.98×` vs `IQ2_XXS`, `0.96×` vs `IQ2_S`/`IQ3_XXS`), and **`0.67×` (`qwen4`) / `0.60×` (`inkling2-mini`) on RTX PRO 6000** relative to `ggml`'s per-format MMVQ kernels, trading modest decode ALU overhead for substantially higher rate-distortion accuracy and 0.125-bpw flexibility.
-- *Methodology*: Cold-VRAM latency (`256 MiB` flush, min of 10 iterations; 20 on M5 Ultra `qwen4`) over core-layer forward graphs scaled by model layer schedules (`llama.cpp @ 227485738`). Full 17-type tables and commands live in [benchmarks/README.md](benchmarks/README.md).
+**Variation by format.** On M5 Ultra, Q6_K decode measured 0.58× and 0.69×. On RTX 4090, IQ1_M prefill measured 8.72× and raised the 17-pair prefill mean to 1.04×. The other 16 pairs averaged about 0.915×. Prefill figures are timing diagnostics only. The harness measures output error for decode only.
+
+<details>
+<summary>Inkling-2-Mini · 17 format pairs</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-inkling2-dark.svg">
+  <img alt="Inkling-2-Mini core-layer timings and decode error for all 17 format pairs" src="docs/assets/speedup-vs-gguf-inkling2-light.svg" width="100%">
+</picture>
+
+Decode averaged 0.83× on RTX 4090 and 0.97× / 0.91× on M5 Ultra. All 17 RTX 4090 decode ratios were below parity.
+
+</details>
+
+[Raw results and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · FTQ `a0729ae` · llama.cpp `e5832c6df` · 256 MiB cold cache · minimum of 20 iterations. The PRO 6000 column uses an older build and 10 iterations.
 
 ---
 
