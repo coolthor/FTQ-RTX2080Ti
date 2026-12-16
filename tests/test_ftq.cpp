@@ -19,6 +19,10 @@ extern int ftq_test_cuda_gemm_i8(void);
 extern int ftq_test_cuda_moe(void);
 #endif
 
+#if defined(FTQ_WITH_WEBGPU)
+extern int ftq_test_webgpu_suite(void);
+#endif
+
 int main(void) {
     if (ftq_test_cpu_codec() != 0) return 1;
 #if defined(FTQ_WITH_METAL)
@@ -30,6 +34,9 @@ int main(void) {
     if (ftq_test_cuda_gemm_f32() != 0) return 1;
     if (ftq_test_cuda_gemm_i8() != 0) return 1;
     if (ftq_test_cuda_moe() != 0) return 1;
+#endif
+#if defined(FTQ_WITH_WEBGPU)
+    if (ftq_test_webgpu_suite() != 0) return 1;
 #endif
     if (ftq_test_cpu_security_ldlq() != 0) return 1;
     std::printf("\nALL FTQ TESTS PASSED!\n");
