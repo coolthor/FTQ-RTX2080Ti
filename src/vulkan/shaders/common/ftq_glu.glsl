@@ -62,11 +62,9 @@ float ftq_apply_glu(uint glu_op, float gate, float up, float alpha, float limit)
         return xg * ftq_sigmoid_f32(xg) * xu;
     }
     if (glu_op == FTQ_GLU_SITU) {
-        float silu = gate * ftq_sigmoid_f32(alpha * gate);
-        if (limit > 0.0) {
-            return silu * ftq_tanh_safe(limit * up);
-        }
-        return silu * up;
+        float act = (alpha * ftq_tanh_safe(gate / alpha)) * ftq_sigmoid_f32(gate);
+        float lin = (limit > 0.0) ? (limit * ftq_tanh_safe(up / limit)) : up;
+        return act * lin;
     }
     return up;
 }

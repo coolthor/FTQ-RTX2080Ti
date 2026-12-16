@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer TmpYBuf {
+    float tmp_y[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ProbsBuf {
+    float probs[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer ResidualBuf {
+    float residual[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer IdsBuf {
+    int ids_data[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer E2SBuf {
+    int e2s_data[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta[];
+};
+
+layout(set = 0, binding = 6, std430) writeonly buffer YOutBuf {
+    float y_out[];
+};
+
+layout(push_constant) uniform Push {
+    uint tmp_y_off_elems;
+    uint probs_off_elems;
+    uint res_off_elems;
+    uint ids_off_elems;
+    uint e2s_off_elems;
+    uint y_off_elems;
+    uint rows;
+    uint n_tokens;
+    uint top_k;
+    uint n_slots;
+    uint n_logical;
+    uint ids_slot_s;
+    uint ids_tok_s;
+    uint probs_slot_s;
+    uint probs_tok_s;
+    uint res_row_s;
+    uint y_row_s;
+    uint has_residual;
+} pc;
+
+void main() {
+    uint r = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (r >= pc.rows || t >= pc.n_tokens) return;
+
+    float sum = (pc.has_residual != 0u) ? residual[pc.res_off_elems + t * pc.res_row_s + r] : 0.0;
+    for (uint s = 0u; s < pc.top_k; ++s) {
+        int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+        int slot = raw_id;
+        if (pc.n_logical > 0u) {
+            if (raw_id < 0 || uint(raw_id) >= pc.n_logical) continue;
+            slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+        }
+        if (slot < 0 || uint(slot) >= pc.n_slots) continue;
+        if ((slot_meta[uint(slot) * 16u + 10u] & 0x80000000u) == 0u) continue;
+        uint sl_rows = slot_meta[uint(slot) * 16u + 6u];
+        if (r >= sl_rows) continue;
+
+        float pr = probs[pc.probs_off_elems + t * pc.probs_tok_s + s * pc.probs_slot_s];
+        float yv = tmp_y[pc.tmp_y_off_elems + (t * pc.top_k + s) * pc.rows + r];
+        sum = fma(pr, yv, sum);
+    }
+    y_out[pc.y_off_elems + t * pc.y_row_s + r] = sum;
+}

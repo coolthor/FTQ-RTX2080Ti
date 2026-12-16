@@ -28,8 +28,8 @@ bool parse_csv_ints(const std::string &s, std::vector<T> &out) {
 void print_usage(const char *prog) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --suite      all | row-tile | moe-rot        (default: all)\n"
-        "  --backend    all | auto | cpu | metal | cuda (default: all)\n"
+        "  --suite      all | row-tile | moe-rot | dense        (default: all)\n"
+        "  --backend    all | auto | cpu | metal | cuda | vulkan (default: all)\n"
         "  --preset     qwen4 | ngram | small           (default: qwen4)\n"
         "  --vocab      N                               (override embedding rows)\n"
         "  --dim        N                               (override embedding cols)\n"
@@ -46,7 +46,9 @@ void print_usage(const char *prog) {
         "  --warmup     N                               (warmup runs, default: 3)\n"
         "  --iters      N                               (timed runs, default: 15)\n"
         "  --cold-mb    N                               (cache flush size in MB, default: 256)\n"
-        "  --gpu        ID                              (CUDA device id, default: 0)\n",
+        "  --gpu          ID                              (CUDA device id, default: 0)\n"
+        "  --vk-device    ID                              (Vulkan device id, default: auto)\n"
+        "  --device-uuid  UUID                            (Vulkan 32-hex device UUID)\n",
         prog);
 }
 
@@ -254,6 +256,7 @@ int main(int argc, char **argv) {
             if (v == "all") cfg.suite = ftq_bench::SuiteKind::All;
             else if (v == "row-tile") cfg.suite = ftq_bench::SuiteKind::RowTile;
             else if (v == "moe-rot") cfg.suite = ftq_bench::SuiteKind::MoeRot;
+            else if (v == "dense") cfg.suite = ftq_bench::SuiteKind::Dense;
             else { std::fprintf(stderr, "Invalid --suite: %s\n", v.c_str()); return 1; }
         } else if (a == "--backend") {
             const std::string v = need_val("--backend");
@@ -262,6 +265,7 @@ int main(int argc, char **argv) {
             else if (v == "cpu") cfg.backend = ftq_bench::BackendKind::Cpu;
             else if (v == "metal") cfg.backend = ftq_bench::BackendKind::Metal;
             else if (v == "cuda") cfg.backend = ftq_bench::BackendKind::CUDA;
+            else if (v == "vulkan") cfg.backend = ftq_bench::BackendKind::Vulkan;
             else { std::fprintf(stderr, "Invalid --backend: %s\n", v.c_str()); return 1; }
         } else if (a == "--preset") {
             const std::string v = need_val("--preset");
@@ -326,6 +330,10 @@ int main(int argc, char **argv) {
             cfg.cold_mb = uint32_t(std::strtoul(need_val("--cold-mb").c_str(), nullptr, 10));
         } else if (a == "--gpu") {
             cfg.gpu = std::atoi(need_val("--gpu").c_str());
+        } else if (a == "--vk-device") {
+            cfg.vk_device = std::atoi(need_val("--vk-device").c_str());
+        } else if (a == "--device-uuid") {
+            cfg.device_uuid = need_val("--device-uuid");
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", a.c_str());
             print_usage(argv[0]);
@@ -344,6 +352,8 @@ int main(int argc, char **argv) {
     [[maybe_unused]] const bool want_cuda = (cfg.backend == ftq_bench::BackendKind::All ||
                             cfg.backend == ftq_bench::BackendKind::Auto ||
                             cfg.backend == ftq_bench::BackendKind::CUDA);
+    [[maybe_unused]] const bool want_vulkan = (cfg.backend == ftq_bench::BackendKind::All ||
+                              cfg.backend == ftq_bench::BackendKind::Vulkan);
 
     if (want_cpu) {
         if (cfg.suite == ftq_bench::SuiteKind::All || cfg.suite == ftq_bench::SuiteKind::RowTile) {
@@ -372,6 +382,17 @@ int main(int argc, char **argv) {
 #else
     if (cfg.backend == ftq_bench::BackendKind::CUDA) {
         std::fprintf(stderr, "CUDA backend was not built in this binary.\n");
+        return 1;
+    }
+#endif
+
+#if defined(FTQ_BENCH_HAS_VULKAN)
+    if (want_vulkan) {
+        if (ftq_bench::run_vulkan_benchmarks(cfg) != 0) return 1;
+    }
+#else
+    if (cfg.backend == ftq_bench::BackendKind::Vulkan) {
+        std::fprintf(stderr, "Vulkan backend was not built in this binary.\n");
         return 1;
     }
 #endif

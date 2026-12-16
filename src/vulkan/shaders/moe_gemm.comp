@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+layout(constant_id = 1) const uint SPEC_X_IS_ROT   = 0u;
+layout(constant_id = 2) const uint SPEC_Y_IS_ROT   = 0u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf {
+    uint lut_words[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer MTilesBuf {
+    uvec4 m_tiles[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer TotalsBuf {
+    uint totals[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer SortedPairBuf {
+    uint sorted_pair[];
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer XBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 7, std430) writeonly buffer YBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint tiles_off_uvec4;
+    uint totals_off_elems;
+    uint sorted_off_elems;
+    uint x_off_elems;
+    uint y_off_elems;
+    uint top_k;
+    uint n_x_slots;
+    uint valid_cols;
+    uint pc_max;
+    uint pr_max;
+    uint x_slot_s;
+    uint x_tok_s;
+    uint y_slot_s;
+    uint y_tok_s;
+} pc;
+
+shared uint  sm_lut_h2[1024];
+shared uint  sm_x_off[32];
+shared uint  sm_y_off[32];
+shared float sm_W[32][65];
+shared float sm_X[32][65];
+
+#include "common/ftq_tile_decode.glsl"
+#include "common/ftq_lut_load.glsl"
+#include "common/ftq_row_tile.glsl"
+
+void main() {
+    uint tile_idx = gl_WorkGroupID.x;
+    if (tile_idx >= totals[pc.totals_off_elems + 0u]) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uvec4 mt = m_tiles[pc.tiles_off_uvec4 + tile_idx];
+    uint slot = mt.x;
+    uint pos_start = mt.y;
+    uint m_len = mt.z;
+    uint sb = slot * 16u;
+
+    uint sl_payload_w   = slot_meta[sb + 0u];
+    uint sl_scales_b    = slot_meta[sb + 1u];
+    uint sl_lut_b       = slot_meta[sb + 2u];
+    uint sl_row_meta_b  = slot_meta[sb + 5u];
+    uint sl_rows        = slot_meta[sb + 6u];
+    uint sl_pr          = slot_meta[sb + 8u];
+    uint sl_pc          = slot_meta[sb + 9u];
+    uint sl_meta_flags  = slot_meta[sb + 10u];
+    uint sl_nc          = slot_meta[sb + 11u];
+    uint sl_fb          = slot_meta[sb + 12u];
+    float sl_fine_delta = uintBitsToFloat(slot_meta[sb + 13u]);
+    uint sl_lut_shift   = slot_meta[sb + 14u];
+    uint sl_lut_mask    = slot_meta[sb + 15u];
+
+    uint sl_flags = sl_meta_flags & 0xFFFFu;
+    uint sl_lut_kind = (sl_meta_flags >> 16u) & 0xFu;
+    uint sl_scale_kind = (sl_meta_flags >> 20u) & 0xFu;
+    bool is_row_tile = (sl_flags & FTQ_FLAG_ROW_TILE) != 0u;
+    uint n_base = gl_WorkGroupID.y * 32u;
+
+    uint eff_cols = (SPEC_X_IS_ROT != 0u || (sl_flags & FTQ_FLAG_ROT_IN_128) != 0u) ? sl_pc : pc.valid_cols;
+    uint eff_rows = (SPEC_Y_IS_ROT != 0u || (sl_flags & FTQ_FLAG_ROT_OUT_128) != 0u) ? sl_pr : sl_rows;
+    if (n_base >= eff_rows) return;
+
+    if (tid < m_len) {
+        uint pos = pos_start + tid;
+        uint p = sorted_pair[pc.sorted_off_elems + pos];
+        uint t = p / pc.top_k;
+        uint s = p - t * pc.top_k;
+        if (SPEC_X_IS_ROT != 0u) {
+            sm_x_off[tid] = pc.x_off_elems + pos * pc.pc_max;
+        } else {
+            uint sx = s % pc.n_x_slots;
+            sm_x_off[tid] = pc.x_off_elems + t * pc.x_tok_s + sx * pc.x_slot_s;
+        }
+        if (SPEC_Y_IS_ROT != 0u) {
+            sm_y_off[tid] = pc.y_off_elems + pos * pc.pr_max;
+        } else {
+            sm_y_off[tid] = pc.y_off_elems + t * pc.y_tok_s + s * pc.y_slot_s;
+        }
+    }
+
+    ftq_load_lut_h2_to_smem(tid, 128u, sl_flags, sl_lut_kind, sl_lut_b, sl_lut_b, sl_lut_mask + 1u);
+
+    float acc[4][2];
+    for (uint mi = 0u; mi < 4u; ++mi) {
+        acc[mi][0] = 0.0;
+        acc[mi][1] = 0.0;
+    }
+
+    uint tr_local = sg >> 1u;
+    uint tr = gl_WorkGroupID.y * 2u + tr_local;
+    uint padded_tr = sl_pr / 16u;
+    uint tpr = sl_pc / 16u;
+    bool tr_valid = (tr < padded_tr);
+    uint tr_safe = tr_valid ? tr : 0u;
+    uint nc = sl_nc;
+    uint fb = sl_fb;
+    float fine_delta = sl_fine_delta;
+    uint row_word_off = 0u;
+    if (!is_row_tile) {
+        if ((sl_flags & FTQ_FLAG_VAR_RATE) != 0u) {
+            ftq_read_row_meta(sl_row_meta_b, tr_safe, row_word_off, fine_delta, nc, fb);
+            row_word_off += sl_payload_w;
+        } else {
+            uint stride_w = (nc >> 1u) + 8u * fb;
+            row_word_off = sl_payload_w + tr_safe * tpr * stride_w;
+        }
+    }
+    uint stride_words = (nc >> 1u) + 8u * fb;
+    uint valid_tiles = (eff_cols + 15u) >> 4u;
+
+    uint rt_row_idx = n_base + (tid & 31u);
+    uint rt_k_grp = tid >> 5u;
+    uint rt_tile_bytes = sl_nc + 16u * sl_fb;
+    uint rt_row_pitch = (sl_pc / 128u) * rt_tile_bytes;
+    uint payload_b = sl_payload_w << 2u;
+    float rt_rs = (is_row_tile && rt_row_idx < eff_rows)
+        ? ftq_read_scale(sl_scales_b, sl_scale_kind, rt_row_idx)
+        : 0.0;
+
+    uint xml = tid >> 2u;
+    uint xkl0 = (tid & 3u) * 16u;
+
+    for (uint kb = 0u; kb < eff_cols; kb += 64u) {
+        if (!is_row_tile) {
+            uint kt = ((sg & 1u) << 1u) | (lane >> 4u);
+            uint r = lane & 15u;
+            uint tc = (kb >> 4u) + kt;
+            bool tile_valid = tr_valid && (tc < valid_tiles);
+            uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+
+            vec2 pairs[8];
+            ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
+                                           sl_lut_shift, sl_lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+
+            uint out_row = tr * 16u + r;
+            float rs = (tile_valid && out_row < eff_rows)
+                ? ftq_read_scale(sl_scales_b, sl_scale_kind, out_row)
+                : 0.0;
+            uint wn = tr_local * 16u + r;
+            uint wk0 = kt * 16u;
+            uint c0_tile = tc * 16u;
+            for (uint p = 0u; p < 8u; ++p) {
+                uint c = c0_tile + 2u * p;
+                sm_W[wn][wk0 + 2u * p + 0u] = (tile_valid && c < eff_cols) ? (pairs[p].x * rs) : 0.0;
+                sm_W[wn][wk0 + 2u * p + 1u] = (tile_valid && c + 1u < eff_cols) ? (pairs[p].y * rs) : 0.0;
+            }
+        } else {
+            uint blk = kb >> 7u;
+            uint half128 = (kb >> 6u) & 1u;
+            uint g = half128 * 4u + rt_k_grp;
+            uint k_sm0 = rt_k_grp * 16u;
+            uint wl = tid & 31u;
+            if (rt_row_idx < eff_rows) {
+                uint tile_byte_off = payload_b + rt_row_idx * rt_row_pitch + blk * rt_tile_bytes;
+                for (uint p = 0u; p < 8u; ++p) {
+                    uint gc = kb + k_sm0 + 2u * p;
+                    vec2 vp = ftq_row128_decode_pair(tile_byte_off, g, p,
+                                                     sl_nc, sl_fb, sl_fine_delta, sl_lut_shift, sl_lut_mask);
+                    sm_W[wl][k_sm0 + 2u * p + 0u] = (gc < eff_cols) ? (vp.x * rt_rs) : 0.0;
+                    sm_W[wl][k_sm0 + 2u * p + 1u] = (gc + 1u < eff_cols) ? (vp.y * rt_rs) : 0.0;
+                }
+            } else {
+                for (uint i = 0u; i < 16u; ++i) sm_W[wl][k_sm0 + i] = 0.0;
+            }
+        }
+
+        if (xml < m_len) {
+            uint xbase = sm_x_off[xml] + kb + xkl0;
+            uint gc0 = kb + xkl0;
+            for (uint i = 0u; i < 16u; ++i) {
+                sm_X[xml][xkl0 + i] = (gc0 + i < eff_cols) ? x_data[xbase + i] : 0.0;
+            }
+        } else {
+            for (uint i = 0u; i < 16u; ++i) sm_X[xml][xkl0 + i] = 0.0;
+        }
+        barrier();
+
+        uint tm = tid >> 4u;
+        uint tn = tid & 15u;
+        uint k_lim = min(64u, eff_cols - kb);
+        for (uint k = 0u; k < k_lim; ++k) {
+            float w0 = sm_W[tn][k];
+            float w1 = sm_W[tn + 16u][k];
+            float x0 = sm_X[tm + 0u][k];
+            float x1 = sm_X[tm + 8u][k];
+            float x2 = sm_X[tm + 16u][k];
+            float x3 = sm_X[tm + 24u][k];
+            acc[0][0] = fma(w0, x0, acc[0][0]);
+            acc[0][1] = fma(w1, x0, acc[0][1]);
+            acc[1][0] = fma(w0, x1, acc[1][0]);
+            acc[1][1] = fma(w1, x1, acc[1][1]);
+            acc[2][0] = fma(w0, x2, acc[2][0]);
+            acc[2][1] = fma(w1, x2, acc[2][1]);
+            acc[3][0] = fma(w0, x3, acc[3][0]);
+            acc[3][1] = fma(w1, x3, acc[3][1]);
+        }
+        barrier();
+    }
+
+    uint tm = tid >> 4u;
+    uint tn = tid & 15u;
+    for (uint mi = 0u; mi < 4u; ++mi) {
+        uint lm = tm + 8u * mi;
+        if (lm < m_len) {
+            uint ybase = sm_y_off[lm];
+            if (n_base + tn < eff_rows) {
+                y_data[ybase + n_base + tn] = acc[mi][0];
+            }
+            if (n_base + tn + 16u < eff_rows) {
+                y_data[ybase + n_base + tn + 16u] = acc[mi][1];
+            }
+        }
+    }
+}

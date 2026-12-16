@@ -292,6 +292,25 @@ int ftq_test_vulkan_core(void) {
         }
         ftq_vulkan_tensor_destroy(vt);
 
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
+        /* Exact-grid overflow fallback parity (CPU vs Vulkan) when fine_delta = 4.0f pushes codes > [-127, 127] */
+        {
+            auto enc_ovf = ftq::encode_f32(W.data(), 17, 19, 24, 0, FTQ_QUALITY_FAST, &pool, nullptr, FTQ_LUT_INT8_1024);
+            enc_ovf.fmt.fine_delta = 4.0f;
+            auto tvo = enc_ovf.view();
+            CHECK(ftq_vulkan_tensor_create(vctx, &tvo, &vt) == FTQ_OK, "vk grid overflow");
+            std::vector<int8_t> coq(17 * 19), goq(17 * 19);
+            std::vector<float> cos(17), gos(17);
+            CHECK(ftq_dequant_i8(&tvo, 0, 0, coq.data(), 19, cos.data(), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu ovf dq");
+            CHECK(ftq_vulkan_dequant_i8(vctx, vt, goq.data(), gos.data()) == FTQ_OK, "vk ovf dq");
+            CHECK(std::memcmp(coq.data(), goq.data(), coq.size()) == 0, "Vulkan overflow fallback dequant_i8 bit-identical");
+            for (int r = 0; r < 17; ++r) {
+                CHECK(std::fabs(cos[r] - gos[r]) <= 1e-5f * (1.0f + std::fabs(cos[r])), "Vulkan overflow fallback scales");
+            }
+            ftq_vulkan_tensor_destroy(vt);
+        }
+#endif
+
         /* Padded decode */
         auto enc_p = ftq::encode_f32(W.data(), 17, 19, 32, 0, FTQ_QUALITY_FAST, &pool);
         auto tvp = enc_p.view();

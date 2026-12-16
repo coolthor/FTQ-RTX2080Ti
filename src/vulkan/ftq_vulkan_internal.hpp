@@ -38,6 +38,20 @@ enum class ShaderId : uint32_t {
     DecodeI8,
     CheckI8Overflow,
     GetRows,
+    CopyPad2DF32,
+    CopyPad2DF16,
+    GemvF32,
+    GemvF16,
+    GemmTiledF32,
+    Epilogue,
+    MoeRouteMap,
+    MoeFwhtPre,
+    MoeFwhtPost,
+    MoeGemv,
+    MoeGemm,
+    MoeWeightedReduce,
+    MoeCheckSharedSigns,
+    MoeZeroMissing,
     Count
 };
 
@@ -232,6 +246,35 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
 using SyncEncodeFn = ftq_status (*)(ftq_vulkan_encoder *enc, void *user);
 ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user);
 
+struct GpuMoeSlotMeta {
+    uint32_t payload_word_off;
+    uint32_t scales_byte_off;
+    uint32_t lut_byte_off;
+    uint32_t signs_in_byte_off;
+    uint32_t signs_out_byte_off;
+    uint32_t row_meta_byte_off;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t pr;
+    uint32_t pc;
+    uint32_t meta_flags;       // [15:0]=fmt.flags, [19:16]=lut_kind, [23:20]=scale_kind, [31]=valid
+    uint32_t static_nc;
+    uint32_t static_fb;
+    uint32_t static_fine_delta_bits;
+    uint32_t lut_shift;
+    uint32_t lut_mask;
+};
+static_assert(sizeof(GpuMoeSlotMeta) == 64u, "GpuMoeSlotMeta must match 16 uint32 words in shaders");
+
+inline ftq_status check_blob_dst_overlap_vk(const ftq_vulkan_buffer &blob_buf,
+                                            ftq_vulkan_buffer dst, uint64_t dst_span) {
+    if (blob_buf.buffer == dst.buffer &&
+        ftq_internal::byte_ranges_overlap(blob_buf.offset, blob_buf.size, dst.offset, dst_span)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+    return FTQ_OK;
+}
+
 uint32_t builtin_lut_u32_offset(uint8_t lut_kind);
 
 } // namespace ftq_vulkan_internal
@@ -331,9 +374,14 @@ struct ftq_vulkan_moe_table {
     ftq_vulkan_buffer blob_buf{};
     // Host-visible-coherent array of GPU slot descriptors + W8A8/rot flags
     ftq_vulkan_internal::VulkanBuffer slot_meta_buf;
+    std::vector<uint8_t>              slot_valid;
+    std::vector<uint64_t>             slot_blob_offsets;
+    std::vector<uint64_t>             slot_blob_bytes;
     bool              w8a8_eligible = false;
     bool              shared_rot_in = false;
     bool              shared_rot_out = false;
+    bool              any_rot_in     = false;
+    bool              any_rot_out    = false;
 };
 
 struct ftq_vulkan_encoder {
@@ -358,6 +406,12 @@ struct ftq_vulkan_encoder {
 
 namespace ftq_vulkan_internal {
 
+inline bool use_sg32_vk(const ftq_vulkan_ctx *ctx) {
+    return ctx->info.subgroup_size == 32u &&
+           ctx->info.active_features.subgroup_shuffle &&
+           ctx->info.active_features.subgroup_arithmetic;
+}
+
 ftq_status encoder_checkout_scratch(ftq_vulkan_encoder *enc, VkDeviceSize bytes, VkDeviceSize align,
                                     ftq_vulkan_buffer *out_buf);
 void       encoder_compute_barrier(ftq_vulkan_encoder *enc);
@@ -367,6 +421,37 @@ ftq_status encoder_bind_and_dispatch(ftq_vulkan_encoder *enc,
                                      const VkDescriptorBufferInfo *bindings, uint32_t n_bindings,
                                      const void *push_data, uint32_t push_bytes,
                                      uint32_t gx, uint32_t gy, uint32_t gz);
+
+struct ResolvedVkBias {
+    uint32_t          kind = FTQ_BIAS_NONE;
+    ftq_vulkan_buffer buf{};
+    uint64_t          row_stride_bytes = 0u;
+    uint64_t          tok_stride_bytes = 0u;
+    uint32_t          row_stride_elems = 0u;
+    uint32_t          tok_stride_elems = 0u;
+    uint64_t          span_bytes       = 0u;
+};
+
+ftq_status validate_vk_epilogue_header(const ftq_epilogue_desc *ep, bool is_moe);
+ftq_status validate_vk_bias_spec(
+    const ftq_vulkan_ctx *ctx, uint32_t kind, ftq_vulkan_buffer buf,
+    uint64_t row_stride, uint64_t tok_stride,
+    uint32_t out_rows, uint32_t n_tokens, uint32_t top_k, uint32_t n_expert_entries,
+    bool is_moe, ResolvedVkBias *out);
+ftq_status encode_vk_copy_pad_2d(
+    ftq_vulkan_encoder *enc, ftq_vulkan_buffer src, uint32_t src_stride_elems,
+    ftq_vulkan_buffer dst, uint32_t dst_stride_elems,
+    uint32_t copy_cols, uint32_t dst_cols, uint32_t n_rows, bool is_f16);
+ftq_status encode_vk_epilogue_dispatch(
+    ftq_vulkan_encoder *enc, const ftq_epilogue_desc *ep,
+    bool is_moe, uint32_t out_rows, uint32_t n_tokens, uint32_t top_k,
+    uint32_t n_slots, uint32_t n_logical,
+    ftq_vulkan_buffer y_up, uint32_t up_row_s, uint32_t up_tok_s,
+    ftq_vulkan_buffer y_gate, uint32_t gate_row_s, uint32_t gate_tok_s,
+    const ResolvedVkBias &bias, const ResolvedVkBias &gbias,
+    ftq_vulkan_buffer ids, uint32_t ids_slot_s, uint32_t ids_tok_s,
+    ftq_vulkan_buffer e2s, ftq_vulkan_buffer slot_meta,
+    ftq_vulkan_buffer y_out, uint32_t out_row_s, uint32_t out_tok_s);
 
 } // namespace ftq_vulkan_internal
 

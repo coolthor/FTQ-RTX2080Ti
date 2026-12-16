@@ -264,12 +264,15 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_workspace_size(const ftq_vulkan_ctx *ctx, u
         return FTQ_OK;
     case FTQ_VULKAN_OP_GEMV:
         if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        *out_bytes = (size_t(w->pc) + size_t(w->pr)) * sizeof(float) + 256u;
+        *out_bytes = (size_t(w->pc) + 2u * size_t(w->pr)) * sizeof(float) + 512u;
         return FTQ_OK;
     case FTQ_VULKAN_OP_GEMM:
         if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        *out_bytes = (size_t(batch) * (size_t(w->pc) + size_t(w->pr)) + size_t(w->pr) * w->pc) * sizeof(float) + 512u;
+        *out_bytes = (size_t(std::max<uint32_t>(batch, 1u)) * (size_t(w->pc) + 2u * size_t(w->pr)) +
+                      size_t(w->pr) * w->pc) * sizeof(float) + 1024u;
         return FTQ_OK;
+    case FTQ_VULKAN_OP_MOE_GEMM:
+        return ftq_vulkan_moe_workspace_size(ctx, nullptr, nullptr, out_bytes, out_align);
     default:
         return FTQ_ERROR_UNSUPPORTED;
     }

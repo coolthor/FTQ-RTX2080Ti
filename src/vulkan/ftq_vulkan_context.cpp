@@ -329,6 +329,20 @@ void get_spv_code(ShaderId id, const uint32_t **out_words, size_t *out_count) {
     case ShaderId::DecodeI8:             *out_words = k_decode_i8_words; *out_count = k_decode_i8_word_count; return;
     case ShaderId::CheckI8Overflow:      *out_words = k_check_i8_overflow_words; *out_count = k_check_i8_overflow_word_count; return;
     case ShaderId::GetRows:              *out_words = k_get_rows_words; *out_count = k_get_rows_word_count; return;
+    case ShaderId::CopyPad2DF32:         *out_words = k_copy_pad_2d_words; *out_count = k_copy_pad_2d_word_count; return;
+    case ShaderId::CopyPad2DF16:         *out_words = k_copy_pad_2d_f16_words; *out_count = k_copy_pad_2d_f16_word_count; return;
+    case ShaderId::GemvF32:              *out_words = k_gemv_words; *out_count = k_gemv_word_count; return;
+    case ShaderId::GemvF16:              *out_words = k_gemv_f16_words; *out_count = k_gemv_f16_word_count; return;
+    case ShaderId::GemmTiledF32:         *out_words = k_gemm_tiled_words; *out_count = k_gemm_tiled_word_count; return;
+    case ShaderId::Epilogue:             *out_words = k_epilogue_words; *out_count = k_epilogue_word_count; return;
+    case ShaderId::MoeRouteMap:          *out_words = k_moe_route_map_words; *out_count = k_moe_route_map_word_count; return;
+    case ShaderId::MoeFwhtPre:           *out_words = k_moe_fwht_pre_words; *out_count = k_moe_fwht_pre_word_count; return;
+    case ShaderId::MoeFwhtPost:          *out_words = k_moe_fwht_post_words; *out_count = k_moe_fwht_post_word_count; return;
+    case ShaderId::MoeGemv:              *out_words = k_moe_gemv_words; *out_count = k_moe_gemv_word_count; return;
+    case ShaderId::MoeGemm:              *out_words = k_moe_gemm_words; *out_count = k_moe_gemm_word_count; return;
+    case ShaderId::MoeWeightedReduce:    *out_words = k_moe_weighted_reduce_words; *out_count = k_moe_weighted_reduce_word_count; return;
+    case ShaderId::MoeCheckSharedSigns:  *out_words = k_moe_check_shared_signs_words; *out_count = k_moe_check_shared_signs_word_count; return;
+    case ShaderId::MoeZeroMissing:       *out_words = k_moe_zero_missing_words; *out_count = k_moe_zero_missing_word_count; return;
     default:                             *out_words = nullptr; *out_count = 0; return;
     }
 }

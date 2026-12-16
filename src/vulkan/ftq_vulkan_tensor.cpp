@@ -98,10 +98,16 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
     t->row_meta_bytes = layout.row_meta_bytes;
 
     ftq_rate_spec rs{};
-    FTQ_VK_RETURN_IF_ERR(ftq_rate_info(layout.fmt.rate_q3, &rs));
-    t->static_nc = rs.nc;
-    t->static_fb = rs.fine_bits;
-    t->static_fine_delta = (layout.fmt.fine_delta != 0.0f) ? layout.fmt.fine_delta : rs.default_delta;
+    if (!t->is_var_rate) {
+        FTQ_VK_RETURN_IF_ERR(ftq_rate_info(layout.fmt.rate_q3, &rs));
+        t->static_nc = rs.nc;
+        t->static_fb = rs.fine_bits;
+        t->static_fine_delta = (layout.fmt.fine_delta != 0.0f) ? layout.fmt.fine_delta : rs.default_delta;
+    } else {
+        t->static_nc = 0u;
+        t->static_fb = 0u;
+        t->static_fine_delta = 0.0f;
+    }
 
     t->i8_params[0] = std::make_shared<I8RowParamsCache>();
     t->i8_params[1] = std::make_shared<I8RowParamsCache>();
