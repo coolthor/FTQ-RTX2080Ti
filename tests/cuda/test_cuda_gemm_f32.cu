@@ -1238,6 +1238,141 @@ int ftq_test_cuda_gemm_f32(void) {
                 }
             }
         }
+
+        /* 9a-ext_up: FTQ_EPILOGUE_EXT_UP single-matrix external-up GLU & validation */
+        {
+            const uint32_t R_eu = 64u, C_eu = 512u;
+            std::vector<float> W_eu((size_t)R_eu * C_eu);
+            std::mt19937 rng_eu(13579u);
+            std::normal_distribution<float> nd_eu_w(0.0f, 0.25f);
+            for (float &v : W_eu) v = nd_eu_w(rng_eu);
+            auto enc_eu = ftq::encode_f32(W_eu.data(), R_eu, C_eu, 32u, 0u, FTQ_QUALITY_FAST,
+                                          &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+            auto enc_eu_rot = ftq::encode_f32(W_eu.data(), 128u, 128u, 32u, FTQ_FLAG_ROT_BOTH_128, FTQ_QUALITY_FAST,
+                                              &pool, &eo, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+            ftq_tensor tv_eu = enc_eu.view(), tv_eu_rot = enc_eu_rot.view();
+            ftq_cuda_tensor *ct_eu = nullptr, *ct_eu_rot = nullptr;
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_eu, &ct_eu) == FTQ_OK, "ext_up create");
+            CCHECK(ftq_cuda_tensor_create(ctx, &tv_eu_rot, &ct_eu_rot) == FTQ_OK, "ext_up rot create");
+
+            auto cpu_glu = [](uint32_t op, float g, float u, float alpha, float limit) -> float {
+                if (op == FTQ_GLU_SWIGLU) return (g / (1.0f + std::exp(-g))) * u;
+                if (op == FTQ_GLU_GEGLU) {
+                    return 0.5f * g * (1.0f + std::tanh(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
+                }
+                if (op == FTQ_GLU_SITU) {
+                    float act = (alpha * std::tanh(g / alpha)) / (1.0f + std::exp(-g));
+                    float lin = (limit > 0.0f) ? (limit * std::tanh(u / limit)) : u;
+                    return act * lin;
+                }
+                return u;
+            };
+
+            float *d_dummy = nullptr;
+            CCHECK(cudaMalloc(&d_dummy, 256u * sizeof(float)) == cudaSuccess, "ext_up dummy malloc");
+            ftq_epilogue_desc bad{};
+            ftq_epilogue_desc_init(&bad);
+            bad.flags = FTQ_EPILOGUE_EXT_UP | FTQ_EPILOGUE_PACKED_GATE_UP;
+            bad.glu_op = FTQ_GLU_SWIGLU;
+            bad.bias_kind = FTQ_BIAS_FULL;
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct_eu, nullptr, 1u, d_dummy, 0, d_dummy, nullptr, &bad, d_dummy, 0, 0u, stream) == FTQ_ERROR_UNSUPPORTED, "ext_up+packed");
+            ftq_epilogue_desc_init(&bad);
+            bad.flags = FTQ_EPILOGUE_EXT_UP;
+            bad.glu_op = FTQ_GLU_NONE;
+            bad.bias_kind = FTQ_BIAS_FULL;
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct_eu, nullptr, 1u, d_dummy, 0, d_dummy, nullptr, &bad, d_dummy, 0, 0u, stream) == FTQ_ERROR_UNSUPPORTED, "ext_up glu_none");
+            ftq_epilogue_desc_init(&bad);
+            bad.flags = FTQ_EPILOGUE_EXT_UP;
+            bad.glu_op = FTQ_GLU_SWIGLU;
+            bad.bias_kind = FTQ_BIAS_NONE;
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct_eu, nullptr, 1u, d_dummy, 0, nullptr, nullptr, &bad, d_dummy, 0, 0u, stream) == FTQ_ERROR_UNSUPPORTED, "ext_up no bias");
+            ftq_epilogue_desc_init(&bad);
+            bad.flags = FTQ_EPILOGUE_EXT_UP;
+            bad.glu_op = FTQ_GLU_SWIGLU;
+            bad.bias_kind = FTQ_BIAS_FULL;
+            bad.gate_bias_kind = FTQ_BIAS_FULL;
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct_eu, nullptr, 1u, d_dummy, 0, d_dummy, d_dummy, &bad, d_dummy, 0, 0u, stream) == FTQ_ERROR_UNSUPPORTED, "ext_up with gbias");
+            ftq_epilogue_desc_init(&bad);
+            bad.flags = FTQ_EPILOGUE_EXT_UP;
+            bad.glu_op = FTQ_GLU_SWIGLU;
+            bad.bias_kind = FTQ_BIAS_FULL;
+            CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct_eu, ct_eu, 1u, d_dummy, 0, d_dummy, nullptr, &bad, d_dummy, 0, 0u, stream) == FTQ_ERROR_INVALID_ARG, "ext_up with w_gate");
+            cudaFree(d_dummy);
+
+            struct ExtUpCase {
+                bool rotated; uint32_t batch; uint32_t bias_kind; uint32_t glu_op;
+                float alpha; float limit; bool inplace; bool strided; uint32_t flags; double tol; const char *tag;
+            };
+            const ExtUpCase cases[] = {
+                {false,  1u, FTQ_BIAS_BCAST, FTQ_GLU_SWIGLU, 0.0f, 0.0f, false, false, 0u, 2e-3, "eu M=1 bcast swiglu f32"},
+                {false,  1u, FTQ_BIAS_FULL,  FTQ_GLU_GEGLU,  0.0f, 0.0f, true,  false, FTQ_GEMM_ALLOW_FP16, 5e-3, "eu M=1 inplace geglu"},
+                {false,  1u, FTQ_BIAS_FULL,  FTQ_GLU_SITU,   1.5f, 3.0f, false, false, FTQ_GEMM_ALLOW_FP16 | FTQ_GEMM_ALLOW_W8A8, 5e-3, "eu M=1 situ"},
+                {false, 64u, FTQ_BIAS_BCAST, FTQ_GLU_SWIGLU, 0.0f, 0.0f, false, false, FTQ_GEMM_ALLOW_FP16, 1.5e-2, "eu M=64 bcast fp16"},
+                {false, 64u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, false, true,  FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16, 3e-2, "eu M=64 strided w8a8"},
+                {false, 64u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, true,  true,  0u, 2e-3, "eu M=64 inplace strided f32"},
+                {true,  16u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, true,  false, FTQ_GEMM_ALLOW_FP16, 1.5e-2, "eu rot M=16 inplace"},
+            };
+            for (const auto &c : cases) {
+                const uint32_t R = c.rotated ? 128u : R_eu;
+                const uint32_t C = c.rotated ? 128u : C_eu;
+                const ftq_tensor &tv = c.rotated ? tv_eu_rot : tv_eu;
+                ftq_cuda_tensor *ct = c.rotated ? ct_eu_rot : ct_eu;
+                const uint32_t ldb = c.strided ? (R + 4u) : R;
+                const uint32_t ldy = c.strided ? (R + 4u) : R;
+                std::vector<float> hx((size_t)c.batch * C), hy((size_t)c.batch * ldy, 0.0f);
+                const size_t b_elems = (c.bias_kind == FTQ_BIAS_BCAST) ? R : (size_t)c.batch * ldb;
+                std::vector<float> hb(b_elems), ref_g((size_t)c.batch * R);
+                std::normal_distribution<float> nd_eu_act(0.0f, 0.5f);
+                for (float &v : hx) v = nd_eu_act(rng_eu);
+                for (float &v : hb) v = nd_eu_act(rng_eu);
+                for (uint32_t m = 0; m < c.batch; ++m) {
+                    CCHECK(ftq_gemv_f32(&tv, hx.data() + size_t(m) * C, ref_g.data() + size_t(m) * R, nullptr) == FTQ_OK, c.tag);
+                }
+                float *dx = nullptr, *db = nullptr, *dy = nullptr;
+                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, c.tag);
+                CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, c.tag);
+                if (c.inplace) {
+                    CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, c.tag);
+                    CCHECK(cudaMemcpyAsync(dy, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, c.tag);
+                    db = dy;
+                } else {
+                    CCHECK(cudaMalloc(&db, hb.size() * sizeof(float)) == cudaSuccess, c.tag);
+                    CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, c.tag);
+                    CCHECK(cudaMemcpyAsync(db, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, c.tag);
+                }
+                ftq_epilogue_desc ep{};
+                ftq_epilogue_desc_init(&ep);
+                ep.flags = FTQ_EPILOGUE_EXT_UP;
+                ep.glu_op = c.glu_op;
+                ep.glu_alpha = c.alpha;
+                ep.glu_limit = c.limit;
+                ep.bias_kind = c.bias_kind;
+                ep.bias_row_stride_bytes = (c.bias_kind == FTQ_BIAS_FULL && c.batch > 1u) ? (uint64_t(ldb) * sizeof(float)) : 0ull;
+                const ptrdiff_t y_stride_b = (c.batch > 1u) ? ptrdiff_t(size_t(ldy) * sizeof(float)) : 0;
+                CCHECK(ftq_cuda_gemm_f32_device_with_epilogue(ctx, ct, nullptr, c.batch, dx, 0, db, nullptr, &ep, dy, y_stride_b, c.flags, stream) == FTQ_OK, c.tag);
+                CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess, c.tag);
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, c.tag);
+
+                double e2 = 0.0, n2 = 0.0;
+                for (uint32_t m = 0; m < c.batch; ++m) {
+                    for (uint32_t r = 0; r < R; ++r) {
+                        const float u = (c.bias_kind == FTQ_BIAS_BCAST) ? hb[r] : hb[size_t(m) * ldb + r];
+                        const float rv = cpu_glu(c.glu_op, ref_g[size_t(m) * R + r], u, c.alpha, c.limit);
+                        const float gv = hy[size_t(m) * ldy + r];
+                        CCHECK(std::isfinite(gv), c.tag);
+                        double d = double(gv) - double(rv);
+                        e2 += d * d;
+                        n2 += double(rv) * double(rv);
+                    }
+                }
+                CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < c.tol, c.tag);
+                cudaFree(dy);
+                if (!c.inplace) cudaFree(db);
+                cudaFree(dx);
+            }
+            ftq_cuda_tensor_destroy(ct_eu_rot);
+            ftq_cuda_tensor_destroy(ct_eu);
+        }
     }
 
     cudaStreamDestroy(stream);

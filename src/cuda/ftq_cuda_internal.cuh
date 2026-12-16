@@ -855,8 +855,48 @@ static __device__ __forceinline__ void init_fine_tables_h2(
     }
 }
 
-static __device__ __forceinline__ float u6_to_f32_fast(unsigned u) {
-    return __uint_as_float(0x4B000000u | u) - 8388608.0f;
+template<int BitPos>
+static __device__ __forceinline__ float extract_u4_16(uint32_t w) {
+    if constexpr (BitPos <= 19) {
+        return __uint_as_float(0x41800000u | ((w << (19 - BitPos)) & 0x00780000u));
+    } else {
+        return __uint_as_float(0x41800000u | ((w >> (BitPos - 19)) & 0x00780000u));
+    }
+}
+
+template<int BitPos>
+static __device__ __forceinline__ float extract_u2_4(uint32_t w) {
+    if constexpr (BitPos <= 21) {
+        return __uint_as_float(0x40800000u | ((w << (21 - BitPos)) & 0x00600000u));
+    } else {
+        return __uint_as_float(0x40800000u | ((w >> (BitPos - 21)) & 0x00600000u));
+    }
+}
+
+template<int BitPos>
+static __device__ __forceinline__ float x_sign_bit(float xv, uint32_t inv_bits) {
+    return __uint_as_float(__float_as_uint(xv) ^ ((inv_bits << (31 - BitPos)) & 0x80000000u));
+}
+
+template<int... Is>
+static __device__ __forceinline__ void accumulate_f4_pairs(
+    uint32_t word, const float2 *x2, float &f4a, float &f4b, std::integer_sequence<int, Is...>) {
+    ((f4a = fmaf(extract_u4_16<8 * Is>(word), x2[Is].x, f4a),
+      f4b = fmaf(extract_u4_16<8 * Is + 4>(word), x2[Is].y, f4b)), ...);
+}
+
+template<int... Is>
+static __device__ __forceinline__ void accumulate_f2_pairs(
+    uint32_t word, const float2 (&x2)[8], float &f2a, float &f2b, std::integer_sequence<int, Is...>) {
+    ((f2a = fmaf(extract_u2_4<4 * Is>(word), x2[Is].x, f2a),
+      f2b = fmaf(extract_u2_4<4 * Is + 2>(word), x2[Is].y, f2b)), ...);
+}
+
+template<int... Is>
+static __device__ __forceinline__ void accumulate_f1_pairs(
+    uint32_t inv_bits, const float2 (&x2)[8], float &f1a, float &f1b, std::integer_sequence<int, Is...>) {
+    ((f1a += x_sign_bit<2 * Is>(x2[Is].x, inv_bits),
+      f1b += x_sign_bit<2 * Is + 1>(x2[Is].y, inv_bits)), ...);
 }
 
 static __device__ __forceinline__ float tile_sum_x2(const float2 (&x2)[8]) {
@@ -888,6 +928,9 @@ static __device__ __forceinline__ void dot_tile_x2_fast(
         if (fb == 0u) return;
         const float sum_x = (fb >= 2u) ? (has_pre_sumx ? pre_sumx : tile_sum_x2(x2)) : 0.0f;
         if (fb == 6u) {
+            auto u6_64 = [](unsigned u) -> float {
+                return __uint_as_float(0x42800000u | (u << 17));
+            };
             float f6a = 0.0f, f6b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -895,66 +938,49 @@ static __device__ __forceinline__ void dot_tile_x2_fast(
                 const unsigned v2a = (planes.two >> (4 * i)) & 15u;
                 const unsigned c6a0 = (v4a & 15u) | ((v2a & 3u) << 4);
                 const unsigned c6a1 = (v4a >> 4) | ((v2a & 12u) << 2);
-                f6a = fmaf(u6_to_f32_fast(c6a0), x2[i].x, fmaf(u6_to_f32_fast(c6a1), x2[i].y, f6a));
+                f6a = fmaf(u6_64(c6a0), x2[i].x, fmaf(u6_64(c6a1), x2[i].y, f6a));
                 const unsigned v4b = (planes.hi >> (8 * i)) & 255u;
                 const unsigned v2b = (planes.two >> (4 * (i + 4))) & 15u;
                 const unsigned c6b0 = (v4b & 15u) | ((v2b & 3u) << 4);
                 const unsigned c6b1 = (v4b >> 4) | ((v2b & 12u) << 2);
-                f6b = fmaf(u6_to_f32_fast(c6b0), x2[i + 4].x, fmaf(u6_to_f32_fast(c6b1), x2[i + 4].y, f6b));
+                f6b = fmaf(u6_64(c6b0), x2[i + 4].x, fmaf(u6_64(c6b1), x2[i + 4].y, f6b));
             }
-            low += fmaf(-63.0f, sum_x, 2.0f * (f6a + f6b));
+            low += fmaf(-191.0f, sum_x, 2.0f * (f6a + f6b));
             return;
         }
         if (fb == 3u) {
+            auto u3_8 = [](unsigned u) -> float {
+                return __uint_as_float(0x41000000u | (u << 20));
+            };
             float f3a = 0.0f, f3b = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; i += 2) {
                 const unsigned c0a = ((planes.two >> (4 * i)) & 3u) | (((planes.one >> (2 * i)) & 1u) << 2);
                 const unsigned c0b = ((planes.two >> (4 * i + 2)) & 3u) | (((planes.one >> (2 * i + 1)) & 1u) << 2);
-                f3a = fmaf(u6_to_f32_fast(c0a), x2[i].x, fmaf(u6_to_f32_fast(c0b), x2[i].y, f3a));
+                f3a = fmaf(u3_8(c0a), x2[i].x, fmaf(u3_8(c0b), x2[i].y, f3a));
                 const unsigned c1a = ((planes.two >> (4 * (i + 1))) & 3u) | (((planes.one >> (2 * (i + 1))) & 1u) << 2);
                 const unsigned c1b = ((planes.two >> (4 * (i + 1) + 2)) & 3u) | (((planes.one >> (2 * (i + 1) + 1)) & 1u) << 2);
-                f3b = fmaf(u6_to_f32_fast(c1a), x2[i + 1].x, fmaf(u6_to_f32_fast(c1b), x2[i + 1].y, f3b));
+                f3b = fmaf(u3_8(c1a), x2[i + 1].x, fmaf(u3_8(c1b), x2[i + 1].y, f3b));
             }
-            low += fmaf(-7.0f, sum_x, 2.0f * (f3a + f3b));
+            low += fmaf(-23.0f, sum_x, 2.0f * (f3a + f3b));
             return;
         }
         if (fb & 4u) {
             float f4a = 0.0f, f4b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const unsigned id0 = (planes.lo >> (8 * i)) & 255u;
-                f4a = fmaf(u6_to_f32_fast(id0 & 15u), x2[i].x, fmaf(u6_to_f32_fast(id0 >> 4), x2[i].y, f4a));
-                const unsigned id1 = (planes.hi >> (8 * i)) & 255u;
-                f4b = fmaf(u6_to_f32_fast(id1 & 15u), x2[i + 4].x, fmaf(u6_to_f32_fast(id1 >> 4), x2[i + 4].y, f4b));
-            }
-            low += fmaf(-15.0f, sum_x, 2.0f * (f4a + f4b));
+            accumulate_f4_pairs(planes.lo, &x2[0], f4a, f4b, std::integer_sequence<int, 0, 1, 2, 3>{});
+            accumulate_f4_pairs(planes.hi, &x2[4], f4a, f4b, std::integer_sequence<int, 0, 1, 2, 3>{});
+            low += fmaf(-47.0f, sum_x, 2.0f * (f4a + f4b));
         }
         if (fb & 2u) {
             float f2a = 0.0f, f2b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                f2a = fmaf(u6_to_f32_fast((planes.two >> (4 * i)) & 3u), x2[i].x,
-                           fmaf(u6_to_f32_fast((planes.two >> (4 * i + 2)) & 3u), x2[i].y, f2a));
-                f2b = fmaf(u6_to_f32_fast((planes.two >> (4 * (i + 1))) & 3u), x2[i + 1].x,
-                           fmaf(u6_to_f32_fast((planes.two >> (4 * (i + 1) + 2)) & 3u), x2[i + 1].y, f2b));
-            }
-            const float d2 = fmaf(-3.0f, sum_x, 2.0f * (f2a + f2b));
+            accumulate_f2_pairs(planes.two, x2, f2a, f2b, std::integer_sequence<int, 0, 1, 2, 3, 4, 5, 6, 7>{});
+            const float d2 = fmaf(-11.0f, sum_x, 2.0f * (f2a + f2b));
             if (fb >= 4u) high += d2;
             else low += d2;
         }
         if (fb & 1u) {
-            auto x_sign = [](float xv, unsigned bit) -> float {
-                return __uint_as_float(__float_as_uint(xv) ^ (((~bit) & 1u) << 31));
-            };
             float f1a = 0.0f, f1b = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; i += 2) {
-                f1a += x_sign(x2[i].x, planes.one >> (2 * i));
-                f1a += x_sign(x2[i].y, planes.one >> (2 * i + 1));
-                f1b += x_sign(x2[i + 1].x, planes.one >> (2 * (i + 1)));
-                f1b += x_sign(x2[i + 1].y, planes.one >> (2 * (i + 1) + 1));
-            }
+            accumulate_f1_pairs(~planes.one, x2, f1a, f1b, std::integer_sequence<int, 0, 1, 2, 3, 4, 5, 6, 7>{});
             if (fb == 1u) low += f1a + f1b;
             else high += f1a + f1b;
         }
@@ -967,7 +993,14 @@ static __device__ __forceinline__ void dot_tile_f32_fast(
     const unsigned (&states)[8], Planes planes, unsigned fb, Weights w,
     float &coarse, float &low, float &high) {
     float2 x2[8];
-    if ((FullTile || valid >= 16u) && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
+    if constexpr (FullTile) {
+        const float4 *v = reinterpret_cast<const float4 *>(x);
+        float4 a = v[0], b = v[1], c = v[2], d = v[3];
+        x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
+        x2[2] = {b.x, b.y}; x2[3] = {b.z, b.w};
+        x2[4] = {c.x, c.y}; x2[5] = {c.z, c.w};
+        x2[6] = {d.x, d.y}; x2[7] = {d.z, d.w};
+    } else if (valid >= 16u && (reinterpret_cast<uintptr_t>(x) & 15u) == 0u) {
         const float4 *v = reinterpret_cast<const float4 *>(x);
         float4 a = v[0], b = v[1], c = v[2], d = v[3];
         x2[0] = {a.x, a.y}; x2[1] = {a.z, a.w};
@@ -1199,6 +1232,34 @@ static __device__ __forceinline__ uint32_t select_bank_val_u32(
     }
 }
 
+template<int NC_STATIC, unsigned... Is>
+static __device__ __forceinline__ void extract_states_win64_impl(
+    uint32_t win_hi, uint32_t win_lo, unsigned (&states)[8], std::integer_sequence<unsigned, Is...>) {
+    constexpr unsigned end0_off = unsigned(NC_STATIC) >> 3;
+    auto one = [&](auto idx_tag) {
+        constexpr unsigned i = decltype(idx_tag)::value;
+        constexpr unsigned rel_end = 16u + (((i + 1u) * unsigned(NC_STATIC)) >> 3) - end0_off;
+        if constexpr (rel_end == 16u) {
+            states[i] = win_hi >> 16;
+        } else if constexpr (rel_end < 32u) {
+            states[i] = (win_hi >> (32u - rel_end)) & 0xffffu;
+        } else if constexpr (rel_end == 32u) {
+            states[i] = win_hi & 0xffffu;
+        } else {
+            states[i] = __funnelshift_r(win_lo, win_hi, 64u - rel_end) & 0xffffu;
+        }
+    };
+    (one(std::integral_constant<unsigned, Is>{}), ...);
+}
+
+template<int NC_STATIC>
+static __device__ __forceinline__ void extract_states_win64(
+    uint32_t w0, uint32_t w1, uint32_t w2, unsigned off, unsigned (&states)[8]) {
+    const uint32_t win_hi = __funnelshift_l(w1, w0, off);
+    const uint32_t win_lo = __funnelshift_l(w2, w1, off);
+    extract_states_win64_impl<NC_STATIC>(win_hi, win_lo, states, std::make_integer_sequence<unsigned, 8u>{});
+}
+
 // Single warp-coalesced sweep across two consecutive FullTile tiles via warp-private staging SMEM (or register-only shuffle).
 template<int NC_STATIC, int FB_STATIC>
 static __device__ __forceinline__ void load_tile_pair_coalesced(
@@ -1298,11 +1359,13 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
         planes = Planes{};
         planes.two = (lane < 16u) ? ((N + r < 32u) ? f_v0 : f_v1) : ((TW + N + r < 64u) ? f_v1 : f_v2);
 
-        const unsigned end0 = ((8u * r + 1u) * unsigned(NC_STATIC)) >> 3;
-        const unsigned wi_min = (end0 - 1u) >> 5;
-        const unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
-        const unsigned idx1 = wi_min;
-        const unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
+        constexpr unsigned end0_off = unsigned(NC_STATIC) >> 3;
+        const int start0 = int(r * unsigned(NC_STATIC) + end0_off) - 16;
+        const int base_wi_s = start0 >> 5;
+        const unsigned off = unsigned(start0) & 31u;
+        const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+        const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+        const unsigned idx2 = (idx1 + 1u < N) ? (idx1 + 1u) : 0u;
         // t0 coarse [0..N-1] lies in v0; t1 coarse [TW..TW+N-1] lies wholly in v1 (offsets TW-32 .. TW-32+N-1 < 32).
         const unsigned c1_off = TW - 32u;
         auto shf_c = [&](unsigned idx) -> uint32_t {
@@ -1310,18 +1373,7 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
             const uint32_t c1 = __shfl_sync(full, v1, c1_off + idx);
             return (lane < 16u) ? c0 : c1;
         };
-        const uint32_t w0 = shf_c(idx0);
-        const uint32_t w1 = shf_c(idx1);
-        const uint32_t w2 = shf_c(idx2);
-        #pragma unroll
-        for (unsigned i = 0u; i < 8u; ++i) {
-            const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
-            const unsigned wi = (end_i - 1u) >> 5;
-            const bool step = (wi != wi_min);
-            const uint32_t curr = step ? w2 : w1;
-            const uint32_t prev = step ? w1 : w0;
-            states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
-        }
+        extract_states_win64<NC_STATIC>(shf_c(idx0), shf_c(idx1), shf_c(idx2), off, states);
         return;
     }
     constexpr unsigned N = unsigned(NC_STATIC >> 1);
@@ -1439,62 +1491,26 @@ static __device__ __forceinline__ void load_tile_pair_coalesced(
             states[i] = __funnelshift_r(curr, prev, 28u - 4u * i) & 0xffffu;
         }
     } else {
-        const unsigned end0 = ((8u * r + 1u) * unsigned(NC_STATIC)) >> 3;
+        constexpr unsigned end0_off = unsigned(NC_STATIC) >> 3;
+        const int start0 = int(r * unsigned(NC_STATIC) + end0_off) - 16;
+        const int base_wi_s = start0 >> 5;
+        const unsigned off = unsigned(start0) & 31u;
+        const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
+        const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
         auto fp_c = [&](unsigned c_idx) -> uint32_t {
             return fetch_pair(
                 std::integral_constant<unsigned, 0u>{}, std::integral_constant<unsigned, N>{},
                 std::integral_constant<unsigned, TW>{}, std::integral_constant<unsigned, TW + N>{},
                 c_idx, TW + c_idx);
         };
-        if constexpr (NC_STATIC == 16 || NC_STATIC == 18 || NC_STATIC == 20 || NC_STATIC == 24) {
-            const int base_wi_s = (int(end0) - 16) >> 5;
-            const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
-            const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
-            const uint32_t w0 = fp_c(idx0);
-            const uint32_t w1 = fp_c(idx1);
-            #pragma unroll
-            for (unsigned i = 0u; i < 8u; ++i) {
-                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
-                const int wi = int((end_i - 1u) >> 5);
-                const bool step = (wi != base_wi_s);
-                const uint32_t curr = step ? w1 : w0;
-                states[i] = __funnelshift_r(curr, w0, (32u - end_i) & 31u) & 0xffffu;
-            }
-        } else if constexpr (NC_STATIC == 40 || NC_STATIC == 48 || (NC_STATIC > 0 && NC_STATIC <= 36)) {
-            const unsigned wi_min = (end0 - 1u) >> 5;
-            const unsigned idx0 = wi_min ? (wi_min - 1u) : (N - 1u);
-            const unsigned idx1 = wi_min;
-            const unsigned idx2 = (wi_min + 1u < N) ? (wi_min + 1u) : 0u;
-            const uint32_t w0 = fp_c(idx0);
-            const uint32_t w1 = fp_c(idx1);
-            const uint32_t w2 = fp_c(idx2);
-            #pragma unroll
-            for (unsigned i = 0u; i < 8u; ++i) {
-                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
-                const unsigned wi = (end_i - 1u) >> 5;
-                const bool step = (wi != wi_min);
-                const uint32_t curr = step ? w2 : w1;
-                const uint32_t prev = step ? w1 : w0;
-                states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
-            }
-        } else {
-            const int base_wi_s = (int(end0) - 16) >> 5;
-            const unsigned idx0 = (base_wi_s < 0) ? (N - 1u) : unsigned(base_wi_s);
-            const unsigned idx1 = (idx0 + 1u < N) ? (idx0 + 1u) : 0u;
+        const uint32_t w0 = fp_c(idx0);
+        const uint32_t w1 = fp_c(idx1);
+        uint32_t w2 = 0u;
+        if constexpr (NC_STATIC != 16 && NC_STATIC != 18 && NC_STATIC != 24) {
             const unsigned idx2 = (idx1 + 1u < N) ? (idx1 + 1u) : 0u;
-            const uint32_t w0 = fp_c(idx0);
-            const uint32_t w1 = fp_c(idx1);
-            const uint32_t w2 = fp_c(idx2);
-            #pragma unroll
-            for (unsigned i = 0u; i < 8u; ++i) {
-                const unsigned end_i = ((8u * r + i + 1u) * unsigned(NC_STATIC)) >> 3;
-                const int wi = int((end_i - 1u) >> 5);
-                const unsigned d = unsigned(wi - base_wi_s);
-                const uint32_t curr = (d == 0u) ? w0 : ((d == 1u) ? w1 : w2);
-                const uint32_t prev = (d <= 1u) ? w0 : w1;
-                states[i] = __funnelshift_r(curr, prev, (32u - end_i) & 31u) & 0xffffu;
-            }
+            w2 = fp_c(idx2);
         }
+        extract_states_win64<NC_STATIC>(w0, w1, w2, off, states);
     }
 }
 

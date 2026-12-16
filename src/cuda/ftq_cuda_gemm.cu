@@ -1060,7 +1060,7 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
             const bool bad_tail = std::is_same<X, float>::value &&
                                   (tr_count > sm_count) && (rem > 0u) && (rem <= sm_count / 3u) && (pairs >= 64u);
             const bool want_splitk = std::is_same<X, float>::value
-                ? (((tr_count < sm_count || bad_tail) && pairs >= 32u) || (tr_count < sm_count && pairs >= 16u))
+                ? (((tr_count <= sm_count || bad_tail) && pairs >= 32u) || (tr_count <= sm_count && pairs >= 16u))
                 : (tr_count < sm_count * 3u && pairs >= 16u && tr_count * pairs >= 2048u);
             if (want_splitk) {
                 const unsigned want = std::is_same<X, float>::value
@@ -1076,8 +1076,13 @@ ftq_status launch_gemv_h2(Weights v, unsigned pr, const X *x, unsigned nx,
                     bool acquired = false;
                     FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, tr_count, split_k, 16u, &sk, &acquired, stream));
                     if (acquired) {
-                        return dispatch_gemv_h2_rate<true, 4>(
-                            v, dim3(tr_count, split_k), x, nx, y, ny, stream, sk.partials, sk.counters);
+                        const bool use_sk_w8 = std::is_same<X, float>::value && (pairs >= split_k * 8u) &&
+                                               (uint64_t(tr_count) * uint64_t(split_k) <= uint64_t(sm_count) * 4ull);
+                        return use_sk_w8
+                            ? dispatch_gemv_h2_rate<true, 8>(
+                                  v, dim3(tr_count, split_k), x, nx, y, ny, stream, sk.partials, sk.counters)
+                            : dispatch_gemv_h2_rate<true, 4>(
+                                  v, dim3(tr_count, split_k), x, nx, y, ny, stream, sk.partials, sk.counters);
                     }
                 }
             }

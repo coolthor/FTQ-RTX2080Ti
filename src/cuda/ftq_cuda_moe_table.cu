@@ -761,8 +761,12 @@ void launch_moe_gemv_f32(
     bool skip_missing, cudaStream_t stream) {
     const dim3 g((tr_dec + 1u) / 2u, n_pairs);
     const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
+    const bool x_aligned16 = (d_x_rot != nullptr) ||
+        (((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u) &&
+         (n_x_slots == 1u || (x_slot_s & 3) == 0) &&
+         (n_pairs <= top_k || (x_tok_s & 3) == 0));
     const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
-                              rot_in_uniform && (tbl->has_rot_in || eff_cols == tbl->pc_max);
+                              rot_in_uniform && (tbl->has_rot_in || eff_cols == tbl->pc_max) && x_aligned16;
     auto launch = [&](auto rate, auto ft) {
         constexpr int NC = decltype(rate)::nc;
         constexpr int FB = decltype(rate)::fb;
@@ -798,8 +802,12 @@ void launch_moe_gemv_h2(
     const unsigned gx = (tr_dec + rows_per_cta - 1u) / rows_per_cta;
     const dim3 g(gx, n_pairs);
     const bool rot_in_uniform = (!tbl->has_rot_in) || tbl->uniform_all_rot_in;
+    const bool x_aligned16 = (d_x_rot != nullptr) ||
+        (((reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u) &&
+         (n_x_slots == 1u || (x_slot_s & 3) == 0) &&
+         (n_pairs <= top_k || (x_tok_s & 3) == 0));
     const bool full_aligned = tbl->uniform_fixed && ((tbl->pc_max % 32u) == 0u) &&
-                              rot_in_uniform && (tbl->has_rot_in || eff_cols == tbl->pc_max);
+                              rot_in_uniform && (tbl->has_rot_in || eff_cols == tbl->pc_max) && x_aligned16;
     if (!d_x_rot && !d_y_rot && full_aligned && tbl->uniform_lut_h2 != nullptr && n_pairs <= 65535u) {
         const bool fast_w8 = (tbl->pc_max >= 1024u) && (uint64_t(tr_dec) * n_pairs <= uint64_t(sm_count) * 6u);
         const bool ok = fast_w8

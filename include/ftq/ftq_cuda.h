@@ -288,6 +288,32 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
     float *d_y,
     void *cuda_stream);
 
+#define FTQ_HAS_CUDA_MOE_WEIGHTED_REDUCE 1
+
+/* Routed MoE GEMM with fused per-slot FP32 weighting, top-k reduction across slots, and optional FP32 residual add:
+ *   y[t, o] = (d_residual ? d_residual[t, o] : 0) + sum_{s=0..top_k-1} d_probs[t, s] * (W_{id[t,s]} * d_x[t, sx])[o]
+ * Output layout is [n_tokens, rows] FP32 (y_row_stride_bytes == 0 means tight rows * 4B).
+ * d_probs layout is [n_tokens, top_k] FP32 (0 strides mean tight: slot=4B, token=top_k*slot).
+ * Optional d_residual layout is [n_tokens, rows] FP32 (NULL disables residual add; stride must be 0).
+ * Missing experts (id < 0 or unmapped slot) contribute 0.0f.
+ * desc->y_slot_stride_bytes and desc->y_token_stride_bytes must be 0.
+ * Returns FTQ_ERROR_UNSUPPORTED for rotated, non-FP16-safe, or non-uniform-LUT tables. */
+FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
+    ftq_cuda_ctx *ctx,
+    const ftq_cuda_moe_table *tbl,
+    const ftq_moe_gemm_desc *desc,
+    const int32_t *d_ids,
+    const int32_t *d_expert_to_slot,
+    const float *d_x,
+    const float *d_probs,
+    uint64_t probs_slot_stride_bytes,
+    uint64_t probs_token_stride_bytes,
+    const float *d_residual,
+    uint64_t residual_row_stride_bytes,
+    float *d_y,
+    uint64_t y_row_stride_bytes,
+    void *cuda_stream);
+
 #ifdef __cplusplus
 }
 #endif
