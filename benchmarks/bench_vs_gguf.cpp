@@ -105,18 +105,8 @@ struct GgufEncoded {
 };
 
 struct RowMetrics {
-    std::string gguf_name;
-    std::string ftq_name;
-    double g_bpw = 0.0;
-    double f_bpw = 0.0;
-    double g_sqnr = 0.0;
-    double f_sqnr = 0.0;
-    double g_err_pct = 0.0;
-    double f_err_pct = 0.0;
-    double gguf_decode_ms = 0.0;
-    double ftq_decode_ms = 0.0;
-    double gguf_prefill_ms = 0.0;
-    double ftq_prefill_ms = 0.0;
+    std::string name;
+    double bpw, sqnr, err_pct, decode_ms, prefill_ms;
 };
 
 struct ColSpec {
@@ -148,21 +138,9 @@ std::string fmt_d(double v, int prec) {
     return oss.str();
 }
 
-std::string fmt_signed(double v, int prec) {
-    std::ostringstream oss;
-    oss << std::showpos << std::fixed << std::setprecision(prec) << v;
-    return oss.str();
-}
-
 std::string fmt_ms(double v, int prec) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(prec) << v << " ms";
-    return oss.str();
-}
-
-std::string fmt_x(double v) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2) << v << 'x';
     return oss.str();
 }
 
@@ -234,31 +212,6 @@ double compute_rel_err_pct(const float *y_ref, const float *y_hat, size_t n) {
         den += double(y_ref[i]) * double(y_ref[i]);
     }
     return 100.0 * std::sqrt(num / (den + 1e-30));
-}
-
-// Match llama.cpp/src/llama-quant.cpp fallback_type_for() when cols % blck_size != 0.
-ggml_type gguf_fallback_type(ggml_type target_type, uint32_t cols) {
-    const ggml_type_traits *tr = ggml_get_type_traits(target_type);
-    if ((cols % uint32_t(tr->blck_size)) == 0u) return target_type;
-    switch (target_type) {
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ4_XS: return GGML_TYPE_IQ4_NL;
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:  return GGML_TYPE_Q4_0;
-        case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
-        case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
-        case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
-        default:               return target_type;
-    }
 }
 
 std::vector<uint8_t> serialize_ftq_blob(const ftq_tensor &tv) {
@@ -333,8 +286,7 @@ FtqEncoded prepare_ftq_matrix(const ShapeKey &s, uint16_t rate_q3, uint32_t flag
     return out;
 }
 
-GgufEncoded prepare_gguf_matrix(const ShapeKey &s, ggml_type requested_type, const std::vector<float> &w_ref) {
-    const ggml_type eff = gguf_fallback_type(requested_type, s.cols);
+GgufEncoded prepare_gguf_matrix(const ShapeKey &s, ggml_type eff, const std::vector<float> &w_ref) {
     const ggml_type_traits *tr = ggml_get_type_traits(eff);
     if ((s.cols % uint32_t(tr->blck_size)) != 0u) {
         std::fprintf(stderr, "Shape (%u,%u) incompatible with %s\n", s.rows, s.cols, ggml_type_name(eff));
@@ -755,62 +707,22 @@ void print_model_table(const std::string &title, const char *gpu_desc, const Con
 #endif
 
     const std::vector<ColSpec> cols = {
-        {"GGUF", 7, true},
-        {"FTQ", 13, true},
-        {"G-BPW", 5, false},
-        {"F-BPW", 5, false},
-        {"G-SQNR", 6, false},
-        {"F-SQNR", 6, false},
-        {"dSQNR", 6, false},
-        {"G-Err%", 6, false},
-        {"F-Err%", 6, false},
-        {"GGUF Decode", 11, false},
-        {"FTQ Decode", 10, false},
-        {"Decode x", 8, false},
-        {"GGUF Prefill", 12, false},
-        {"FTQ Prefill", 11, false},
-        {"Prefill x", 9, false},
+        {"Format", 13, true}, {"BPW", 5, false}, {"SQNR", 6, false},
+        {"L2%", 6, false}, {"Decode", 11, false}, {"Prefill", 11, false},
     };
     print_rule(cols);
     std::vector<std::string> headers;
     for (const auto &c : cols) headers.push_back(c.header);
     print_row(cols, headers);
     print_rule(cols);
-
-    double sum_dsqnr = 0.0, sum_log_decode = 0.0, sum_log_prefill = 0.0;
     for (const RowMetrics &r : rows) {
-        const double dsqnr = r.f_sqnr - r.g_sqnr;
-        const double decode_speedup = r.gguf_decode_ms / r.ftq_decode_ms;
-        const double prefill_speedup = r.gguf_prefill_ms / r.ftq_prefill_ms;
-        sum_dsqnr += dsqnr;
-        sum_log_decode += std::log(decode_speedup);
-        sum_log_prefill += std::log(prefill_speedup);
-        print_row(cols, {
-            r.gguf_name,
-            r.ftq_name,
-            fmt_d(r.g_bpw, 3),
-            fmt_d(r.f_bpw, 3),
-            fmt_d(r.g_sqnr, 2),
-            fmt_d(r.f_sqnr, 2),
-            fmt_signed(dsqnr, 2),
-            fmt_d(r.g_err_pct, 2),
-            fmt_d(r.f_err_pct, 2),
-            fmt_ms(r.gguf_decode_ms, 2),
-            fmt_ms(r.ftq_decode_ms, 2),
-            fmt_x(decode_speedup),
-            fmt_ms(r.gguf_prefill_ms, 1),
-            fmt_ms(r.ftq_prefill_ms, 1),
-            fmt_x(prefill_speedup),
-        });
+        print_row(cols, {r.name, fmt_d(r.bpw, 3), fmt_d(r.sqnr, 2), fmt_d(r.err_pct, 2),
+                         fmt_ms(r.decode_ms, 2), fmt_ms(r.prefill_ms, 1)});
     }
     print_rule(cols);
-    const double n = double(rows.size());
-    std::printf("Units: SQNR/dSQNR in dB (parameter-weighted model weights), Err%% in M=1 core-layer relative L2%%, "
-                "Decode (M=1) and Prefill (M=%u) in ms per full-model forward pass (cold VRAM).\n",
-                cfg.prefill);
+    std::printf("Units: effective bpw, weight SQNR in dB, relative L2 error at M=1, "
+                "decode and prefill (M=%u) in ms per schedule-scaled forward pass.\n", cfg.prefill);
     if (!note.empty()) std::printf("Note: %s\n", note.c_str());
-    std::printf("Summary: Mean dSQNR = %+.2f dB | Geomean Speedup: Decode = %.2fx, Prefill = %.2fx\n\n",
-                sum_dsqnr / n, std::exp(sum_log_decode / n), std::exp(sum_log_prefill / n));
     std::fflush(stdout);
 }
 
@@ -881,7 +793,6 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
         double prefill_ms = 0.0;
         WeightedTotals tot;
     };
-    std::map<uint16_t, FtqTimingCache> ftq_res_cache;
 
     auto tally_qwen4 = [&](const auto &get_q, WeightedTotals &tot) {
         tot.add(s_8192_2048, get_q(s_8192_2048), 40);
@@ -926,10 +837,16 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
             tc.decode_ms = (30.0 * deltanet_decode.us_per_layer + 10.0 * attn_decode.us_per_layer) / 1000.0;
             tc.prefill_ms = (30.0 * deltanet_prefill.us_per_layer + 10.0 * attn_prefill.us_per_layer) / 1000.0;
             tally_qwen4([&](const ShapeKey &s) -> const MatrixQuality & { return mp.at(s).q; }, tc.tot);
-            ftq_res_cache[pair.ftq_rate_q3] = tc;
+            const char *lut = pair.ftq_rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 ? "F16" : "I8";
+            results.push_back({"FTQ_" + fmt_d(double(pair.ftq_rate_q3) / 8.0, 3) + "_" + lut,
+                               tc.tot.bpw(), tc.tot.sqnr_db(), tc.err_pct, tc.decode_ms, tc.prefill_ms});
             ftq_cache.emplace(pair.ftq_rate_q3, std::move(mp));
         }
 
+        // FTQ measurements stand on their own even when this GGUF type cannot run.
+        if (std::any_of(shapes.begin(), shapes.end(), [&](const ShapeKey &s) {
+                return s.cols % ggml_blck_size(pair.gguf_type) != 0;
+            })) continue;
         std::map<ShapeKey, GgufEncoded> gmp;
         for (const ShapeKey &s : shapes) gmp.emplace(s, prepare_gguf_matrix(s, pair.gguf_type, w_ref.at(s)));
         LayerWeights dn_lw, at_lw;
@@ -955,23 +872,9 @@ void run_qwen4(ggml_backend_t backend, const char *gpu_desc, const Config &cfg,
 
         WeightedTotals g_tot;
         tally_qwen4([&](const ShapeKey &s) -> const MatrixQuality & { return gmp.at(s).q; }, g_tot);
-        const FtqTimingCache &ftc = ftq_res_cache.at(pair.ftq_rate_q3);
-
-        RowMetrics rm;
-        rm.gguf_name = upper_gguf_name(pair.gguf_type);
-        const char *lut_tag = (pair.ftq_rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? "F16" : "I8";
-        rm.ftq_name = "FTQ_" + fmt_d(double(pair.ftq_rate_q3) / 8.0, 3) + "_" + lut_tag;
-        rm.g_bpw = g_tot.bpw();
-        rm.f_bpw = ftc.tot.bpw();
-        rm.g_sqnr = g_tot.sqnr_db();
-        rm.f_sqnr = ftc.tot.sqnr_db();
-        rm.g_err_pct = deltanet_decode.err_pct;
-        rm.f_err_pct = ftc.err_pct;
-        rm.gguf_decode_ms = (30.0 * deltanet_decode.us_per_layer + 10.0 * attn_decode.us_per_layer) / 1000.0;
-        rm.ftq_decode_ms = ftc.decode_ms;
-        rm.gguf_prefill_ms = (30.0 * deltanet_prefill.us_per_layer + 10.0 * attn_prefill.us_per_layer) / 1000.0;
-        rm.ftq_prefill_ms = ftc.prefill_ms;
-        results.push_back(std::move(rm));
+        results.push_back({upper_gguf_name(pair.gguf_type), g_tot.bpw(), g_tot.sqnr_db(),
+                           deltanet_decode.err_pct, (30.0 * deltanet_decode.us_per_layer + 10.0 * attn_decode.us_per_layer) / 1000.0,
+                           (30.0 * deltanet_prefill.us_per_layer + 10.0 * attn_prefill.us_per_layer) / 1000.0});
     }
 
     print_model_table("Qwen4-35B-A3B (30x DeltaNet+MoE + 10x Attn+MoE, E=256 top8)",
@@ -1021,7 +924,6 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
         double prefill_ms = 0.0;
         WeightedTotals tot;
     };
-    std::map<uint16_t, FtqTimingCache> ftq_res_cache;
 
     auto tally_inkling = [&](const auto &get_q, WeightedTotals &tot) {
         tot.add(s_3072_2304, get_q(s_3072_2304), 48);
@@ -1055,10 +957,16 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
             tc.decode_ms = (48.0 * decode_res.us_per_layer) / 1000.0;
             tc.prefill_ms = (48.0 * prefill_res.us_per_layer) / 1000.0;
             tally_inkling([&](const ShapeKey &s) -> const MatrixQuality & { return mp.at(s).q; }, tc.tot);
-            ftq_res_cache[pair.ftq_rate_q3] = tc;
+            const char *lut = pair.ftq_rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3 ? "F16" : "I8";
+            results.push_back({"FTQ_" + fmt_d(double(pair.ftq_rate_q3) / 8.0, 3) + "_" + lut,
+                               tc.tot.bpw(), tc.tot.sqnr_db(), tc.err_pct, tc.decode_ms, tc.prefill_ms});
             ftq_cache.emplace(pair.ftq_rate_q3, std::move(mp));
         }
 
+        // FTQ measurements stand on their own even when this GGUF type cannot run.
+        if (std::any_of(shapes.begin(), shapes.end(), [&](const ShapeKey &s) {
+                return s.cols % ggml_blck_size(pair.gguf_type) != 0;
+            })) continue;
         std::map<ShapeKey, GgufEncoded> gmp;
         for (const ShapeKey &s : shapes) gmp.emplace(s, prepare_gguf_matrix(s, pair.gguf_type, w_ref.at(s)));
         LayerWeights lw;
@@ -1074,28 +982,14 @@ void run_inkling2(ggml_backend_t backend, const char *gpu_desc, const Config &cf
 
         WeightedTotals g_tot;
         tally_inkling([&](const ShapeKey &s) -> const MatrixQuality & { return gmp.at(s).q; }, g_tot);
-        const FtqTimingCache &ftc = ftq_res_cache.at(pair.ftq_rate_q3);
-
-        RowMetrics rm;
-        rm.gguf_name = upper_gguf_name(pair.gguf_type);
-        const char *lut_tag = (pair.ftq_rate_q3 >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? "F16" : "I8";
-        rm.ftq_name = "FTQ_" + fmt_d(double(pair.ftq_rate_q3) / 8.0, 3) + "_" + lut_tag;
-        rm.g_bpw = g_tot.bpw();
-        rm.f_bpw = ftc.tot.bpw();
-        rm.g_sqnr = g_tot.sqnr_db();
-        rm.f_sqnr = ftc.tot.sqnr_db();
-        rm.g_err_pct = decode_res.err_pct;
-        rm.f_err_pct = ftc.err_pct;
-        rm.gguf_decode_ms = (48.0 * decode_res.us_per_layer) / 1000.0;
-        rm.ftq_decode_ms = ftc.decode_ms;
-        rm.gguf_prefill_ms = (48.0 * prefill_res.us_per_layer) / 1000.0;
-        rm.ftq_prefill_ms = ftc.prefill_ms;
-        results.push_back(std::move(rm));
+        results.push_back({upper_gguf_name(pair.gguf_type), g_tot.bpw(), g_tot.sqnr_db(),
+                           decode_res.err_pct, (48.0 * decode_res.us_per_layer) / 1000.0,
+                           (48.0 * prefill_res.us_per_layer) / 1000.0});
     }
 
     print_model_table("Inkling-2-Mini (24 phys -> 48 loop visits, E=128 top8)",
                       gpu_desc, cfg, dist_label, hadamard_on, w8_on, results,
-                      "For K=1152 (experts.w2), GGUF QK_K=256 types fall back per llama-quantize (IQ*->IQ4_NL, Q2_K/Q3_K->Q4_0, Q4_K->Q5_0, Q5_K->Q5_1, Q6_K->Q8_0); FTQ runs natively (1152 % 128 == 0).");
+                      "Only GGUF types native to all projections are included. No format substitution.");
 }
 
 Config parse_args(int argc, char **argv) {

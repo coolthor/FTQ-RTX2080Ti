@@ -12,7 +12,10 @@ import numpy as np
 import torch
 import ftq
 
-UNIQUE_RATES_Q3 = [12, 14, 16, 18, 20, 21, 24, 27, 34, 36, 44, 52, 64]
+MODEL_RATES_Q3 = {
+    "qwen4": [12, 14, 16, 18, 20, 21, 24, 27, 34, 36, 44, 52, 64],
+    "inkling2-mini": [12, 14, 16, 18, 20, 21, 24, 27, 34, 36, 44, 52, 64],
+}
 
 MODEL_SHAPES: dict[str, list[tuple[int, int]]] = {
     "qwen4": [
@@ -45,10 +48,11 @@ def _compute_cache_key(args: argparse.Namespace, shapes: list[tuple[int, int]]) 
     script_path = pathlib.Path(__file__).resolve()
     ftq_file = getattr(ftq, "__file__", None)
     payload = {
-        "version": 1,
+        "version": 2,
+        "refine_iters": args.refine_iters,
         "model": args.model,
         "shapes": shapes,
-        "rates_q3": UNIQUE_RATES_Q3,
+        "rates_q3": MODEL_RATES_Q3[args.model],
         "dist": args.dist,
         "seed": args.seed,
         "hadamard": bool(args.hadamard),
@@ -96,9 +100,13 @@ def main() -> None:
     ap.add_argument("--hadamard", "--rot", action="store_true", help="Enable dual FWHT-128 Hadamard rotation (disabled by default)")
     ap.add_argument("--no-hadamard", "--no-rot", action="store_false", dest="hadamard", help=argparse.SUPPRESS)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--refine-iters", type=int, default=ftq.FTQ_DEFAULT_REFINE_ITERS,
+                    help="Scale and fine-step passes (default: %(default)s)")
     ap.add_argument("--force", action="store_true", help="Regenerate blobs even when manifest.json matches")
     args = ap.parse_args()
 
+    if not 1 <= args.refine_iters <= 0xFFFFFFFF:
+        ap.error("--refine-iters must be a positive uint32")
     shapes = MODEL_SHAPES[args.model]
     cache_key = _compute_cache_key(args, shapes)
     if args.out_dir:
@@ -136,12 +144,13 @@ def main() -> None:
         w_dev = torch.from_numpy(w_np).to("cuda")
 
         print(f"=== {args.model} shape ({rows}, {cols}) ===", flush=True)
-        for q3 in UNIQUE_RATES_Q3:
+        for q3 in MODEL_RATES_Q3[args.model]:
             out_path = out_dir / f"ftq_r{q3}_{rows}x{cols}.ftq"
             t0 = time.perf_counter()
             ten = ftq.encode_torch(
                 w_dev,
                 rate_q3=q3,
+                refine_iters=args.refine_iters,
                 hadamard=args.hadamard,
                 lut_kind=ftq.FTQ_LUT_DEFAULT,
             )
@@ -155,6 +164,7 @@ def main() -> None:
 
     manifest = {
         "cache_key": cache_key,
+        "refine_iters": args.refine_iters,
         "model": args.model,
         "dist": args.dist,
         "seed": args.seed,
@@ -172,7 +182,7 @@ def main() -> None:
     tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp_manifest, out_dir / "manifest.json")
 
-    print(f"Done ({len(shapes)} shapes x {len(UNIQUE_RATES_Q3)} rates) in {time.perf_counter() - t_all:.1f} s")
+    print(f"Done ({len(shapes)} shapes x {len(MODEL_RATES_Q3[args.model])} rates) in {time.perf_counter() - t_all:.1f} s")
 
 
 if __name__ == "__main__":
