@@ -149,10 +149,11 @@ void ftq_decode_row_pairs_f32(uint tile_w, uint r, uint nc, uint fb, float fine_
     }
 }
 
-// Uniform-safe decode for 8 pairs (handles tiles_per_row tail inside 32-lane subgroup cleanly).
-void ftq_decode_pairs_uniform_guard(uint tile_w, bool tile_valid, uint r, uint nc, uint fb, float fine_delta,
-                                    uint lut_shift, uint lut_mask, bool use_sg32,
-                                    out vec2 pairs[8]) {
+// Uniform-safe decode for 8 pairs with compile-time fine-bits specialization.
+// spec_fb_mode: 0 = fb==0, 1 = fb==1, 2 = fb==2, >=3 = generic fb.
+void ftq_decode_pairs_uniform_guard_fb(uint tile_w, bool tile_valid, uint r, uint nc, uint fb, uint spec_fb_mode,
+                                       float fine_delta, uint lut_shift, uint lut_mask, bool use_sg32,
+                                       out vec2 pairs[8]) {
     uint st[8];
     if (nc == 32u && use_sg32) {
         uint lane = gl_SubgroupInvocationID;
@@ -171,6 +172,50 @@ void ftq_decode_pairs_uniform_guard(uint tile_w, bool tile_valid, uint r, uint n
 
     if (!tile_valid) {
         for (uint p = 0u; p < 8u; ++p) pairs[p] = vec2(0.0);
+        return;
+    }
+
+    if (spec_fb_mode == 0u) {
+        for (uint p = 0u; p < 8u; ++p) {
+            uint h = st[p] * FTQ_FIB_HASH;
+            uint packed_h2 = sm_lut_h2[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+            precise vec2 v = unpackHalf2x16(packed_h2);
+            pairs[p] = v;
+        }
+        return;
+    }
+
+    if (spec_fb_mode == 1u) {
+        uint plane_w = tile_w + (nc >> 1u);
+        uint w16_pair = blob[plane_w + (r >> 1u)];
+        uint f1_m = ((r & 1u) != 0u) ? (w16_pair >> 16u) : (w16_pair & 0xFFFFu);
+        precise float bias = 0.5;
+        for (uint p = 0u; p < 8u; ++p) {
+            uint h = st[p] * FTQ_FIB_HASH;
+            uint packed_h2 = sm_lut_h2[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+            precise vec2 v = unpackHalf2x16(packed_h2);
+            uint fw = f1_m >> (2u * p);
+            uvec2 u = uvec2(fw, fw >> 1u) & 1u;
+            precise vec2 diff = vec2(u) - vec2(bias);
+            precise vec2 add_f = diff * vec2(fine_delta);
+            pairs[p] = v + add_f;
+        }
+        return;
+    }
+
+    if (spec_fb_mode == 2u) {
+        uint f2_w = blob[tile_w + (nc >> 1u) + r];
+        precise float bias = 1.5;
+        for (uint p = 0u; p < 8u; ++p) {
+            uint h = st[p] * FTQ_FIB_HASH;
+            uint packed_h2 = sm_lut_h2[(h >> lut_shift) & lut_mask] ^ (h & 0x80008000u);
+            precise vec2 v = unpackHalf2x16(packed_h2);
+            uint fw = f2_w >> (4u * p);
+            uvec2 u = uvec2(fw, fw >> 2u) & 3u;
+            precise vec2 diff = vec2(u) - vec2(bias);
+            precise vec2 add_f = diff * vec2(fine_delta);
+            pairs[p] = v + add_f;
+        }
         return;
     }
 
@@ -203,6 +248,14 @@ void ftq_decode_pairs_uniform_guard(uint tile_w, bool tile_valid, uint r, uint n
         }
         pairs[p] = v;
     }
+}
+
+// Uniform-safe decode for 8 pairs (handles tiles_per_row tail inside 32-lane subgroup cleanly).
+void ftq_decode_pairs_uniform_guard(uint tile_w, bool tile_valid, uint r, uint nc, uint fb, float fine_delta,
+                                    uint lut_shift, uint lut_mask, bool use_sg32,
+                                    out vec2 pairs[8]) {
+    ftq_decode_pairs_uniform_guard_fb(tile_w, tile_valid, r, nc, fb, 3u, fine_delta,
+                                      lut_shift, lut_mask, use_sg32, pairs);
 }
 
 #endif // FTQ_TILE_DECODE_GLSL

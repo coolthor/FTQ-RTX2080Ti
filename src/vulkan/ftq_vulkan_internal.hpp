@@ -179,10 +179,12 @@ struct PipelineKey {
     uint32_t spec1     = 0;
     uint32_t spec2     = 0;
     uint32_t spec3     = 0;
+    uint32_t spec4     = 0;
+    uint32_t spec5     = 0;
 
     bool operator==(const PipelineKey &o) const {
         return shader_id == o.shader_id && spec0 == o.spec0 && spec1 == o.spec1 &&
-               spec2 == o.spec2 && spec3 == o.spec3;
+               spec2 == o.spec2 && spec3 == o.spec3 && spec4 == o.spec4 && spec5 == o.spec5;
     }
 };
 
@@ -196,6 +198,8 @@ struct PipelineKeyHash {
         mix(k.spec1);
         mix(k.spec2);
         mix(k.spec3);
+        mix(k.spec4);
+        mix(k.spec5);
         return h;
     }
 };

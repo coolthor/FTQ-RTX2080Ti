@@ -10,6 +10,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
 layout(constant_id = 1) const uint SPEC_X_IS_ROT   = 0u;
 layout(constant_id = 2) const uint SPEC_Y_IS_ROT   = 0u;
+layout(constant_id = 3) const uint SPEC_SHFL_X     = 1u;
 
 layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
     uint blob[];
@@ -214,6 +215,7 @@ void main() {
     uint n_iters = (valid_tiles + 7u) >> 3u;
     uint t_idx = 2u * sg + (lane >> 4u);
     uint r = lane & 15u;
+    uint half_base = lane & 16u;
 
     for (uint it = 0u; it < n_iters; ++it) {
         uint tc = it * 8u + t_idx;
@@ -224,8 +226,21 @@ void main() {
         ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
                                        sl_lut_shift, sl_lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
 
-        if (tile_valid) {
-            uint col_base = tc * 16u;
+        uint col_base = tc * 16u;
+        if (SPEC_SUBGROUP32 != 0u && SPEC_SHFL_X != 0u) {
+            for (uint m = 0u; m < m_len; ++m) {
+                uint xb = sm_x_off[m] + col_base;
+                float xr = (tile_valid && (col_base + r < eff_cols)) ? x_data[xb + r] : 0.0;
+                for (uint p = 0u; p < 8u; ++p) {
+                    float x0 = subgroupShuffle(xr, half_base + 2u * p + 0u);
+                    float x1 = subgroupShuffle(xr, half_base + 2u * p + 1u);
+                    if (tile_valid) {
+                        acc[m] = fma(pairs[p].x, x0, acc[m]);
+                        acc[m] = fma(pairs[p].y, x1, acc[m]);
+                    }
+                }
+            }
+        } else if (tile_valid) {
             bool full_tile = (col_base + 16u <= eff_cols);
             for (uint m = 0u; m < m_len; ++m) {
                 uint xb = sm_x_off[m] + col_base;

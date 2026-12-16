@@ -286,6 +286,8 @@ ftq_status dispatch_gemv_or_gemm_raw(
     const uint32_t sg32 = use_sg32_vk(ctx) ? 1u : 0u;
     const uint32_t rt_spec = w->is_row_tile ? 1u : 0u;
     const uint32_t nc_mode = (!w->is_var_rate && !w->is_row_tile && w->static_nc == 32u) ? 1u : 0u;
+    const uint32_t fb_mode = (!w->is_var_rate && !w->is_row_tile && w->static_fb <= 2u) ? w->static_fb : 3u;
+    const uint32_t shfl_x = (sg32 != 0u && ctx->info.vendor_id != 0x106Bu) ? 1u : 0u;
     const uint32_t out_rows = w->has_rot_out ? w->pr : w->fmt.rows;
     const uint32_t lut_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
@@ -340,12 +342,12 @@ ftq_status dispatch_gemv_or_gemm_raw(
         push.lut_kind = w->fmt.lut_kind;
         push.batch_m = batch;
 
-        uint32_t specs[4] = {sg32, rt_spec, spec_batch, nc_mode};
+        uint32_t specs[6] = {sg32, rt_spec, spec_batch, nc_mode, fb_mode, shfl_x};
         VkDescriptorBufferInfo binds[4] = {b_blob.info, b_lut.info, b_x.info, b_y.info};
         uint32_t gy = w->is_row_tile ? out_rows : (w->pr / 16u);
         return encoder_bind_and_dispatch(
             enc, is_f16_io ? ShaderId::GemvF16 : ShaderId::GemvF32, LayoutKind::Core8,
-            specs, 4u, binds, 4u, &push, sizeof(push), 1u, gy, 1u);
+            specs, 6u, binds, 4u, &push, sizeof(push), 1u, gy, 1u);
     }
 
     struct PushGemm {
@@ -394,13 +396,14 @@ ftq_status dispatch_gemv_or_gemm_raw(
     push.lut_kind = w->fmt.lut_kind;
     push.batch_m = batch;
 
-    uint32_t specs[3] = {sg32, rt_spec, nc_mode};
+    const uint32_t tile_m32 = (batch <= 32u) ? 1u : 0u;
+    uint32_t specs[5] = {sg32, rt_spec, nc_mode, fb_mode, tile_m32};
     VkDescriptorBufferInfo binds[4] = {b_blob.info, b_lut.info, b_x.info, b_y.info};
-    uint32_t gx = (batch + 31u) / 32u;
-    uint32_t gy = w->is_row_tile ? ((out_rows + 31u) / 32u) : (((w->pr / 16u) + 1u) / 2u);
+    uint32_t gx = tile_m32 ? ((batch + 31u) / 32u) : ((batch + 63u) / 64u);
+    uint32_t gy = w->is_row_tile ? ((out_rows + 63u) / 64u) : (((w->pr / 16u) + 3u) / 4u);
     return encoder_bind_and_dispatch(
         enc, ShaderId::GemmTiledF32, LayoutKind::Core8,
-        specs, 3u, binds, 4u, &push, sizeof(push), gx, gy, 1u);
+        specs, 5u, binds, 4u, &push, sizeof(push), gx, gy, 1u);
 }
 
 ftq_status encode_dense_single_branch(

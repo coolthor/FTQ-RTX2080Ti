@@ -136,5 +136,6 @@ void main() {
     if (tid == 0u) {
         totals[pc.totals_off_elems + 0u] = run_til;
         totals[pc.totals_off_elems + 1u] = run_pos;
+        totals[pc.totals_off_elems + 2u] = (pc.n_pairs >= run_pos) ? (pc.n_pairs - run_pos) : 0u;
     }
 }

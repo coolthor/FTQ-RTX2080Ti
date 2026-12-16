@@ -126,12 +126,13 @@ ftq_status dispatch_moe_table_gemm(
     ftq_vulkan_encoder *enc, const ftq_vulkan_moe_table *tbl, const ValidatedMoeDesc &v,
     ftq_vulkan_buffer ids, ftq_vulkan_buffer e2s, ftq_vulkan_buffer x,
     ftq_vulkan_buffer y_dst, uint32_t y_slot_s, uint32_t y_tok_s, uint32_t y_span_bytes,
-    bool keep_rot_out) {
+    bool keep_rot_out, ftq_vulkan_buffer *out_totals = nullptr) {
     (void)y_span_bytes;
+    if (out_totals) *out_totals = ftq_vulkan_buffer_null();
     if (v.n_pairs == 0u) return FTQ_OK;
     ftq_vulkan_ctx *ctx = enc->owner;
     const uint32_t sg32 = use_sg32_vk(ctx) ? 1u : 0u;
-    const bool use_gemv = (v.n_tokens <= 8u);
+    const bool use_gemv = (v.n_pairs <= tbl->n_slots * 8u);
     const uint32_t tile_m = use_gemv ? 8u : 32u;
 
     auto bind_or_dummy = [&](ftq_vulkan_buffer b, uint64_t span, SsboBinding *out_b) -> ftq_status {
@@ -192,6 +193,7 @@ ftq_status dispatch_moe_table_gemm(
         enc, ShaderId::MoeRouteMap, LayoutKind::Core8,
         nullptr, 0u, rbinds, 6u, &rpush, sizeof(rpush), 1u, 1u, 1u));
     encoder_compute_barrier(enc);
+    if (out_totals) *out_totals = b_totals;
 
     SsboBinding sb_blob{}, sb_lut{};
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, tbl->blob_buf, tbl->blob_buf.size, 8u, &sb_blob));
@@ -252,6 +254,7 @@ ftq_status dispatch_moe_table_gemm(
             &sg32, 1u, pbinds, 8u, &ppush, sizeof(ppush),
             tbl->pc_max / 128u, (v.n_pairs + 3u) / 4u, 1u));
         encoder_compute_barrier(enc);
+    if (out_totals) *out_totals = b_totals;
         x_use = b_xrot;
     }
 
@@ -297,18 +300,21 @@ ftq_status dispatch_moe_table_gemm(
     gpush.y_slot_s = y_slot_s;
     gpush.y_tok_s = y_tok_s;
 
-    uint32_t gspecs[3] = {sg32, tbl->any_rot_in ? 1u : 0u, do_post_rot ? 1u : 0u};
+    const uint32_t shfl_x = (sg32 != 0u && ctx->info.vendor_id != 0x106Bu) ? 1u : 0u;
+    uint32_t gspecs[4] = {sg32, tbl->any_rot_in ? 1u : 0u, do_post_rot ? 1u : 0u, shfl_x};
     VkDescriptorBufferInfo gbinds[8] = {
         sb_blob.info, sb_lut.info, sb_smeta.info, sb_tiles.info,
         sb_totals.info, sb_sorted.info, sb_xu.info, sb_yu.info
     };
+    const uint32_t max_tiles = std::min(v.n_pairs, tbl->n_slots + v.n_pairs / tile_m);
     const uint32_t gy = use_gemv ? (tbl->pr_max / 16u) : ((tbl->pr_max + 31u) / 32u);
     FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
         enc, use_gemv ? ShaderId::MoeGemv : ShaderId::MoeGemm, LayoutKind::Core8,
-        gspecs, 3u, gbinds, 8u, &gpush, sizeof(gpush), v.n_pairs, gy, 1u));
+        gspecs, use_gemv ? 4u : 3u, gbinds, 8u, &gpush, sizeof(gpush), max_tiles, gy, 1u));
 
     if (do_post_rot) {
         encoder_compute_barrier(enc);
+    if (out_totals) *out_totals = b_totals;
         SsboBinding sb_yout{};
         FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, y_dst, y_dst.size, 4u, &sb_yout));
 
@@ -358,7 +364,8 @@ ftq_status dispatch_moe_table_gemm(
 ftq_status dispatch_moe_zero_missing(
     ftq_vulkan_encoder *enc, const ftq_vulkan_moe_table *tbl, const ValidatedMoeDesc &v,
     uint32_t out_rows, ftq_vulkan_buffer ids, ftq_vulkan_buffer e2s,
-    ftq_vulkan_buffer y_dst, uint32_t y_slot_s, uint32_t y_tok_s) {
+    ftq_vulkan_buffer y_dst, uint32_t y_slot_s, uint32_t y_tok_s,
+    ftq_vulkan_buffer totals_guard = ftq_vulkan_buffer_null()) {
     if (v.n_pairs == 0u || out_rows == 0u) return FTQ_OK;
     ftq_vulkan_ctx *ctx = enc->owner;
     auto bind_or_dummy = [&](ftq_vulkan_buffer b, uint64_t span, SsboBinding *out_b) -> ftq_status {
@@ -369,25 +376,29 @@ ftq_status dispatch_moe_zero_missing(
         }
         return make_ssbo_binding(ctx, b, std::max<uint64_t>(span, 4u), 4u, out_b);
     };
-    SsboBinding sb_ids{}, sb_e2s{}, sb_smeta{}, sb_y{};
+    SsboBinding sb_ids{}, sb_e2s{}, sb_smeta{}, sb_y{}, sb_totals{};
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, ids, v.ids_span, 4u, &sb_ids));
     FTQ_VK_RETURN_IF_ERR(bind_or_dummy(e2s, v.e2s_span, &sb_e2s));
     ftq_vulkan_buffer smeta_buf = ftq_vulkan_buffer_make(tbl->slot_meta_buf.buffer, 0u, tbl->slot_meta_buf.size);
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, smeta_buf, smeta_buf.size, 16u, &sb_smeta));
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, y_dst, y_dst.size, 4u, &sb_y));
+    const bool has_guard = (totals_guard.buffer != VK_NULL_HANDLE);
+    FTQ_VK_RETURN_IF_ERR(bind_or_dummy(totals_guard, has_guard ? 16u : 4u, &sb_totals));
     struct ZeroPush {
         uint32_t ids_off_elems, e2s_off_elems, y_off_elems;
         uint32_t top_k, n_tokens, n_slots, n_logical, out_rows;
         uint32_t ids_slot_s, ids_tok_s, y_slot_s, y_tok_s;
+        uint32_t totals_off_elems, has_totals_guard;
     } zpush{
         sb_ids.byte_delta / 4u, sb_e2s.byte_delta / 4u, sb_y.byte_delta / 4u,
         v.top_k, v.n_tokens, tbl->n_slots, v.n_logical_experts, out_rows,
-        v.ids_slot_s, v.ids_tok_s, y_slot_s, y_tok_s
+        v.ids_slot_s, v.ids_tok_s, y_slot_s, y_tok_s,
+        has_guard ? static_cast<uint32_t>(sb_totals.byte_delta / 4u) : 0u, has_guard ? 1u : 0u
     };
-    VkDescriptorBufferInfo zbinds[4] = {sb_ids.info, sb_e2s.info, sb_smeta.info, sb_y.info};
+    VkDescriptorBufferInfo zbinds[5] = {sb_ids.info, sb_e2s.info, sb_smeta.info, sb_y.info, sb_totals.info};
     return encoder_bind_and_dispatch(
         enc, ShaderId::MoeZeroMissing, LayoutKind::Core8,
-        nullptr, 0u, zbinds, 4u, &zpush, sizeof(zpush),
+        nullptr, 0u, zbinds, 5u, &zpush, sizeof(zpush),
         (out_rows + 255u) / 256u, v.n_pairs, 1u);
 }
 
@@ -639,11 +650,12 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_moe_gemm_f32(
     FTQ_VK_RETURN_IF_ERR(validate_moe_desc_and_buffers(
         enc->owner, tbl, desc, out_rows, ids, expert_to_slot, x, y, true, &v));
     if (v.n_tokens == 0u) return FTQ_OK;
+    ftq_vulkan_buffer b_totals{};
     FTQ_VK_RETURN_IF_ERR(dispatch_moe_table_gemm(
         enc, tbl, v, ids, expert_to_slot, x, y, v.y_slot_s, v.y_tok_s,
-        static_cast<uint32_t>(v.y_span), keep_rot_out));
+        static_cast<uint32_t>(v.y_span), keep_rot_out, &b_totals));
     if ((desc->flags & FTQ_MOE_SKIP_MISSING) == 0u) {
-        FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s));
+        FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s, b_totals));
     }
     return FTQ_OK;
 }
@@ -705,11 +717,12 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
     if (v.n_tokens == 0u) return FTQ_OK;
 
     if (!is_glu && epilogue->bias_kind == FTQ_BIAS_NONE) {
+        ftq_vulkan_buffer b_totals{};
         FTQ_VK_RETURN_IF_ERR(dispatch_moe_table_gemm(
             enc, tbl, v, ids, expert_to_slot, x, y, v.y_slot_s, v.y_tok_s,
-            static_cast<uint32_t>(v.y_span), false));
+            static_cast<uint32_t>(v.y_span), false, &b_totals));
         if ((desc->flags & FTQ_MOE_SKIP_MISSING) == 0u) {
-            FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s));
+            FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s, b_totals));
         }
         return FTQ_OK;
     }
@@ -725,9 +738,10 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
         y_up_slot_s = tbl->rows;
         y_up_tok_s  = v.top_k * tbl->rows;
     }
+    ftq_vulkan_buffer b_totals{};
     FTQ_VK_RETURN_IF_ERR(dispatch_moe_table_gemm(
         enc, tbl, v, ids, expert_to_slot, x, y_up, y_up_slot_s, y_up_tok_s,
-        static_cast<uint32_t>(y_up.size), false));
+        static_cast<uint32_t>(y_up.size), false, &b_totals));
 
     ftq_vulkan_buffer y_gate = ftq_vulkan_buffer_null();
     uint32_t y_gate_slot_s = out_rows;
@@ -751,7 +765,9 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_moe_gemm_f32_with_epilogue(
         expert_to_slot, smeta_buf,
         y, v.y_slot_s, v.y_tok_s));
     if ((desc->flags & FTQ_MOE_SKIP_MISSING) == 0u) {
-        FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s));
+        FTQ_VK_RETURN_IF_ERR(dispatch_moe_zero_missing(
+            enc, tbl, v, out_rows, ids, expert_to_slot, y, v.y_slot_s, v.y_tok_s,
+            (tbl_gate == nullptr) ? b_totals : ftq_vulkan_buffer_null()));
     }
     return FTQ_OK;
 }

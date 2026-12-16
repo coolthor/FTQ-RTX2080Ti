@@ -161,9 +161,6 @@ void main() {
     uint rt_tile_bytes = sl_nc + 16u * sl_fb;
     uint rt_row_pitch = (sl_pc / 128u) * rt_tile_bytes;
     uint payload_b = sl_payload_w << 2u;
-    float rt_rs = (is_row_tile && rt_row_idx < eff_rows)
-        ? ftq_read_scale(sl_scales_b, sl_scale_kind, rt_row_idx)
-        : 0.0;
 
     uint xml = tid >> 2u;
     uint xkl0 = (tid & 3u) * 16u;
@@ -180,17 +177,13 @@ void main() {
             ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
                                            sl_lut_shift, sl_lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
 
-            uint out_row = tr * 16u + r;
-            float rs = (tile_valid && out_row < eff_rows)
-                ? ftq_read_scale(sl_scales_b, sl_scale_kind, out_row)
-                : 0.0;
             uint wn = tr_local * 16u + r;
             uint wk0 = kt * 16u;
             uint c0_tile = tc * 16u;
             for (uint p = 0u; p < 8u; ++p) {
                 uint c = c0_tile + 2u * p;
-                sm_W[wn][wk0 + 2u * p + 0u] = (tile_valid && c < eff_cols) ? (pairs[p].x * rs) : 0.0;
-                sm_W[wn][wk0 + 2u * p + 1u] = (tile_valid && c + 1u < eff_cols) ? (pairs[p].y * rs) : 0.0;
+                sm_W[wn][wk0 + 2u * p + 0u] = (tile_valid && c < eff_cols) ? pairs[p].x : 0.0;
+                sm_W[wn][wk0 + 2u * p + 1u] = (tile_valid && c + 1u < eff_cols) ? pairs[p].y : 0.0;
             }
         } else {
             uint blk = kb >> 7u;
@@ -204,8 +197,8 @@ void main() {
                     uint gc = kb + k_sm0 + 2u * p;
                     vec2 vp = ftq_row128_decode_pair(tile_byte_off, g, p,
                                                      sl_nc, sl_fb, sl_fine_delta, sl_lut_shift, sl_lut_mask);
-                    sm_W[wl][k_sm0 + 2u * p + 0u] = (gc < eff_cols) ? (vp.x * rt_rs) : 0.0;
-                    sm_W[wl][k_sm0 + 2u * p + 1u] = (gc + 1u < eff_cols) ? (vp.y * rt_rs) : 0.0;
+                    sm_W[wl][k_sm0 + 2u * p + 0u] = (gc < eff_cols) ? vp.x : 0.0;
+                    sm_W[wl][k_sm0 + 2u * p + 1u] = (gc + 1u < eff_cols) ? vp.y : 0.0;
                 }
             } else {
                 for (uint i = 0u; i < 16u; ++i) sm_W[wl][k_sm0 + i] = 0.0;
@@ -247,15 +240,17 @@ void main() {
 
     uint tm = tid >> 4u;
     uint tn = tid & 15u;
+    float rs0 = (n_base + tn < eff_rows) ? ftq_read_scale(sl_scales_b, sl_scale_kind, n_base + tn) : 0.0;
+    float rs1 = (n_base + tn + 16u < eff_rows) ? ftq_read_scale(sl_scales_b, sl_scale_kind, n_base + tn + 16u) : 0.0;
     for (uint mi = 0u; mi < 4u; ++mi) {
         uint lm = tm + 8u * mi;
         if (lm < m_len) {
             uint ybase = sm_y_off[lm];
             if (n_base + tn < eff_rows) {
-                y_data[ybase + n_base + tn] = acc[mi][0];
+                y_data[ybase + n_base + tn] = acc[mi][0] * rs0;
             }
             if (n_base + tn + 16u < eff_rows) {
-                y_data[ybase + n_base + tn + 16u] = acc[mi][1];
+                y_data[ybase + n_base + tn + 16u] = acc[mi][1] * rs1;
             }
         }
     }

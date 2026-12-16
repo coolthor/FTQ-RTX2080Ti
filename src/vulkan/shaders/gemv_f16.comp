@@ -14,6 +14,8 @@ layout(constant_id = 0) const uint SPEC_SUBGROUP32  = 1u;
 layout(constant_id = 1) const uint SPEC_IS_ROW_TILE = 0u;
 layout(constant_id = 2) const uint SPEC_BATCH_M     = 1u;
 layout(constant_id = 3) const uint SPEC_NC_MODE     = 0u;
+layout(constant_id = 4) const uint SPEC_FB_MODE     = 3u;
+layout(constant_id = 5) const uint SPEC_SHFL_X      = 1u;
 
 layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
     uint blob[];
@@ -207,6 +209,7 @@ void main() {
 
     uint t_idx = 2u * sg + (lane >> 4u);
     uint r = lane & 15u;
+    uint half_base = lane & 16u;
 
     for (uint it = 0u; it < n_iters; ++it) {
         uint tc = it * 8u + t_idx;
@@ -214,11 +217,25 @@ void main() {
         uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
 
         vec2 pairs[8];
-        ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
-                                       pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+        ftq_decode_pairs_uniform_guard_fb(tile_w, tile_valid, r, nc, fb, SPEC_FB_MODE, fine_delta,
+                                          pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
 
-        if (tile_valid) {
-            uint col_base = tc * 16u;
+        uint col_base = tc * 16u;
+        if (SPEC_SUBGROUP32 != 0u && SPEC_SHFL_X != 0u) {
+            for (uint m = 0u; m < SPEC_BATCH_M; ++m) {
+                bool active_m = tile_valid && (m < pc.batch_m);
+                uint xb = pc.x_off_elems + m * pc.x_stride_elems + col_base;
+                float xr = (active_m && (col_base + r < pc.cols)) ? float(x_data[xb + r]) : 0.0;
+                for (uint p = 0u; p < 8u; ++p) {
+                    float x0 = subgroupShuffle(xr, half_base + 2u * p + 0u);
+                    float x1 = subgroupShuffle(xr, half_base + 2u * p + 1u);
+                    if (active_m) {
+                        acc[m] = fma(pairs[p].x, x0, acc[m]);
+                        acc[m] = fma(pairs[p].y, x1, acc[m]);
+                    }
+                }
+            }
+        } else if (tile_valid) {
             bool full_tile = (col_base + 16u <= pc.cols);
             for (uint m = 0u; m < SPEC_BATCH_M; ++m) {
                 if (m < pc.batch_m) {

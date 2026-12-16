@@ -21,6 +21,10 @@ layout(set = 0, binding = 3, std430) writeonly buffer YBuf {
     float y_data[];
 };
 
+layout(set = 0, binding = 4, std430) readonly buffer TotalsBuf {
+    uint totals[];
+};
+
 layout(push_constant) uniform Push {
     uint ids_off_elems;
     uint e2s_off_elems;
@@ -34,9 +38,12 @@ layout(push_constant) uniform Push {
     uint ids_tok_s;
     uint y_slot_s;
     uint y_tok_s;
+    uint totals_off_elems;
+    uint has_totals_guard;
 } pc;
 
 void main() {
+    if (pc.has_totals_guard != 0u && totals[pc.totals_off_elems + 2u] == 0u) return;
     uint r = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
     uint p = gl_WorkGroupID.y;
     if (r >= pc.out_rows) return;

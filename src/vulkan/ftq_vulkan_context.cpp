@@ -857,7 +857,7 @@ ftq_status validate_2d_buffer_span(const ftq_vulkan_ctx *ctx, ftq_vulkan_buffer 
 
 ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_kind,
                         const uint32_t *spec_vals, uint32_t n_spec, PipelineBundle *out_bundle) {
-    if (!ctx || !out_bundle || n_spec > 4u) return FTQ_ERROR_INVALID_ARG;
+    if (!ctx || !out_bundle || n_spec > 6u) return FTQ_ERROR_INVALID_ARG;
     size_t sid = static_cast<size_t>(shader);
     if (sid >= static_cast<size_t>(ShaderId::Count)) return FTQ_ERROR_INVALID_ARG;
 
@@ -867,6 +867,8 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
     if (n_spec > 1u) key.spec1 = spec_vals[1];
     if (n_spec > 2u) key.spec2 = spec_vals[2];
     if (n_spec > 3u) key.spec3 = spec_vals[3];
+    if (n_spec > 4u) key.spec4 = spec_vals[4];
+    if (n_spec > 5u) key.spec5 = spec_vals[5];
 
     std::lock_guard<std::mutex> lock(ctx->pipe_mu);
     VkPipelineLayout pl = (layout_kind == LayoutKind::Core8) ? ctx->pl_core8 : ctx->pl_ext12;
@@ -892,8 +894,8 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
         }
     }
 
-    VkSpecializationMapEntry entries[4]{};
-    uint32_t data[4]{};
+    VkSpecializationMapEntry entries[6]{};
+    uint32_t data[6]{};
     for (uint32_t i = 0; i < n_spec; ++i) {
         entries[i].constantID = i;
         entries[i].offset = i * sizeof(uint32_t);

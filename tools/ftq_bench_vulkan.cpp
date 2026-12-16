@@ -73,6 +73,11 @@ struct VkBenchEnv {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t qfi = 0;
     VkCommandPool cpool = VK_NULL_HANDLE;
+    VkQueryPool qpool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    double timestamp_period_ns = 0.0;
+    bool use_gpu_timestamps = false;
     VkPhysicalDeviceMemoryProperties mp{};
     ftq_vulkan_ctx *ctx = nullptr;
     ftq_vulkan_encoder *enc = nullptr;
@@ -85,8 +90,13 @@ struct VkBenchEnv {
         scratch_buf.destroy();
         if (enc) ftq_vulkan_encoder_destroy(enc);
         if (ctx) ftq_vulkan_destroy(ctx);
-        if (cpool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, cpool, nullptr);
-        if (dev != VK_NULL_HANDLE) vkDestroyDevice(dev, nullptr);
+        if (dev != VK_NULL_HANDLE) {
+            if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, nullptr);
+            if (qpool != VK_NULL_HANDLE) vkDestroyQueryPool(dev, qpool, nullptr);
+            if (cmd != VK_NULL_HANDLE && cpool != VK_NULL_HANDLE) vkFreeCommandBuffers(dev, cpool, 1u, &cmd);
+            if (cpool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, cpool, nullptr);
+            vkDestroyDevice(dev, nullptr);
+        }
         if (inst != VK_NULL_HANDLE) vkDestroyInstance(inst, nullptr);
     }
 
@@ -239,6 +249,12 @@ bool init_vulkan_env(const ftq_bench::BenchConfig &cfg, VkBenchEnv &env) {
     if (qfi == UINT32_MAX) return false;
     env.qfi = qfi;
 
+    VkPhysicalDeviceProperties pd_props{};
+    vkGetPhysicalDeviceProperties(env.pd, &pd_props);
+    const bool ts_ok = pd_props.limits.timestampComputeAndGraphics &&
+                       qfs[qfi].timestampValidBits > 0u &&
+                       pd_props.limits.timestampPeriod > 0.0f;
+
     uint32_t nde = 0;
     vkEnumerateDeviceExtensionProperties(env.pd, nullptr, &nde, nullptr);
     std::vector<VkExtensionProperties> dexts(nde);
@@ -295,6 +311,28 @@ bool init_vulkan_env(const ftq_bench::BenchConfig &cfg, VkBenchEnv &env) {
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     cpci.queueFamilyIndex = qfi;
     if (vkCreateCommandPool(env.dev, &cpci, nullptr, &env.cpool) != VK_SUCCESS) return false;
+
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = env.cpool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1u;
+    if (vkAllocateCommandBuffers(env.dev, &cbai, &env.cmd) != VK_SUCCESS) return false;
+
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(env.dev, &fci, nullptr, &env.fence) != VK_SUCCESS) return false;
+
+    if (ts_ok) {
+        VkQueryPoolCreateInfo qpci{};
+        qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 2u;
+        if (vkCreateQueryPool(env.dev, &qpci, nullptr, &env.qpool) == VK_SUCCESS) {
+            env.timestamp_period_ns = double(pd_props.limits.timestampPeriod);
+            env.use_gpu_timestamps = true;
+        }
+    }
 
     ftq_vulkan_external_device_desc ed{};
     ftq_vulkan_external_device_desc_init(&ed);
@@ -355,42 +393,49 @@ ftq_bench::TimingStats bench_vk_op(VkBenchEnv &env, const ftq_bench::BenchConfig
             vkFreeCommandBuffers(env.dev, env.cpool, 1u, &fcmd);
         }
 
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = env.cpool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1u;
-        vkAllocateCommandBuffers(env.dev, &cbai, &cmd);
+        if (vkResetCommandBuffer(env.cmd, 0u) != VK_SUCCESS) return false;
+        if (vkResetFences(env.dev, 1u, &env.fence) != VK_SUCCESS) return false;
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
-        if (ftq_vulkan_encoder_begin(env.enc, cmd) != FTQ_OK) return false;
+        if (vkBeginCommandBuffer(env.cmd, &bi) != VK_SUCCESS) return false;
+        if (env.use_gpu_timestamps) {
+            vkCmdResetQueryPool(env.cmd, env.qpool, 0u, 2u);
+            vkCmdWriteTimestamp(env.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, env.qpool, 0u);
+        }
+        if (ftq_vulkan_encoder_begin(env.enc, env.cmd) != FTQ_OK) return false;
         if (env.scratch_buf.buf != VK_NULL_HANDLE) {
             ftq_vulkan_encoder_set_scratch(env.enc, env.scratch_buf.slice());
         }
         if (fn(env.enc) != FTQ_OK) return false;
         ftq_vulkan_encoder_end(env.enc);
-        vkEndCommandBuffer(cmd);
+        if (env.use_gpu_timestamps) {
+            vkCmdWriteTimestamp(env.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, env.qpool, 1u);
+        }
+        if (vkEndCommandBuffer(env.cmd) != VK_SUCCESS) return false;
 
-        VkFence fence = VK_NULL_HANDLE;
-        VkFenceCreateInfo fci{};
-        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        vkCreateFence(env.dev, &fci, nullptr, &fence);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1u;
-        si.pCommandBuffers = &cmd;
+        si.pCommandBuffers = &env.cmd;
 
         auto t0 = std::chrono::steady_clock::now();
-        vkQueueSubmit(env.queue, 1u, &si, fence);
-        vkWaitForFences(env.dev, 1u, &fence, VK_TRUE, UINT64_MAX);
+        if (vkQueueSubmit(env.queue, 1u, &si, env.fence) != VK_SUCCESS) return false;
+        if (vkWaitForFences(env.dev, 1u, &env.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
         auto t1 = std::chrono::steady_clock::now();
         ftq_vulkan_encoder_retire(env.enc);
-        vkDestroyFence(env.dev, fence, nullptr);
-        vkFreeCommandBuffers(env.dev, env.cpool, 1u, &cmd);
-        *out_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+        double measured_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        if (env.use_gpu_timestamps) {
+            uint64_t ts[2] = {0u, 0u};
+            VkResult qr = vkGetQueryPoolResults(
+                env.dev, env.qpool, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            if (qr == VK_SUCCESS && ts[1] > ts[0]) {
+                measured_us = double(ts[1] - ts[0]) * env.timestamp_period_ns * 1e-3;
+            }
+        }
+        *out_us = measured_us;
         return true;
     };
 
@@ -407,8 +452,9 @@ ftq_bench::TimingStats bench_vk_op(VkBenchEnv &env, const ftq_bench::BenchConfig
 }
 
 int run_vk_row_tile(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
-    std::printf("\n[Vulkan] ROW_TILE Embedding Lookup (%s, vocab=%u, dim=%u, cold_mb=%u, iters=%u)\n",
-                env.dinfo.device_name, cfg.vocab, cfg.dim, cfg.cold_mb, cfg.iters);
+    std::printf("\n[Vulkan] ROW_TILE Embedding Lookup (%s, timing=%s, vocab=%u, dim=%u, cold_mb=%u, iters=%u)\n",
+                env.dinfo.device_name, env.use_gpu_timestamps ? "gpu_ts" : "wall",
+                cfg.vocab, cfg.dim, cfg.cold_mb, cfg.iters);
     uint32_t max_b = 1u;
     for (uint32_t b : cfg.batches) max_b = std::max(max_b, b);
     VkBuf dst_buf;
@@ -457,8 +503,9 @@ int run_vk_row_tile(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
 int run_vk_dense(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     const uint32_t rows = cfg.moe_rows;
     const uint32_t cols = cfg.moe_cols;
-    std::printf("\n[Vulkan] Dense GEMV/GEMM (%s, R=%u, C=%u, cold_mb=%u, iters=%u)\n",
-                env.dinfo.device_name, rows, cols, cfg.cold_mb, cfg.iters);
+    std::printf("\n[Vulkan] Dense GEMV/GEMM (%s, timing=%s, R=%u, C=%u, cold_mb=%u, iters=%u)\n",
+                env.dinfo.device_name, env.use_gpu_timestamps ? "gpu_ts" : "wall",
+                rows, cols, cfg.cold_mb, cfg.iters);
     const std::vector<uint32_t> dense_batches = {1u, 2u, 4u, 8u, 32u, 128u};
     const uint32_t max_b = 128u;
     auto x_host = ftq_bench::make_f32_vec(size_t(max_b) * cols, 0xD3E5E001ULL);
@@ -500,8 +547,9 @@ int run_vk_dense(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
 int run_vk_moe_rot(VkBenchEnv &env, const ftq_bench::BenchConfig &cfg) {
     const uint32_t rows = cfg.moe_rows;
     const uint32_t cols = cfg.moe_cols;
-    std::printf("\n[Vulkan] MoE Grouped GEMM (%s, E=%u, top_k=%u, R=%u, C=%u, cold_mb=%u, iters=%u)\n",
-                env.dinfo.device_name, cfg.experts, cfg.top_k, rows, cols, cfg.cold_mb, cfg.iters);
+    std::printf("\n[Vulkan] MoE Grouped GEMM (%s, timing=%s, E=%u, top_k=%u, R=%u, C=%u, cold_mb=%u, iters=%u)\n",
+                env.dinfo.device_name, env.use_gpu_timestamps ? "gpu_ts" : "wall",
+                cfg.experts, cfg.top_k, rows, cols, cfg.cold_mb, cfg.iters);
     uint32_t max_nt = 1u;
     for (uint32_t nt : cfg.tokens) max_nt = std::max(max_nt, nt);
     auto x_host = ftq_bench::make_f32_vec(size_t(max_nt) * cfg.top_k * cols, 0xBEEF1u);
