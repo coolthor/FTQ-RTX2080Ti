@@ -18,6 +18,7 @@ option(FTQ_BUILD_TESTS  "Build unit tests" ON)
 option(FTQ_BUILD_TOOLS  "Build ftq-cli tool" ON)
 option(FTQ_ENABLE_METAL "Build Metal backend (macOS Apple Silicon)" ${FTQ_DEFAULT_METAL})
 option(FTQ_ENABLE_CUDA  "Build CUDA backend (NVIDIA GPU)" OFF)
+option(FTQ_ENABLE_VULKAN "Build Vulkan backend (cross-platform GPU)" OFF)
 option(FTQ_VERIFY_I8_OVERFLOW "Scan tensor payloads on load to verify reconstructed INT8 values fit in [-127, 127] when fine_bits >= 1 permits theoretical overflow" OFF)
 option(FTQ_CUDA_LINEINFO "Generate CUDA device line info (-lineinfo)" ON)
 
@@ -251,6 +252,58 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
     target_link_libraries(ftq_cuda PRIVATE ${FTQ_GPU_LINK_TARGET})
 endif()
 
+# Optional Cross-Platform Vulkan Backend
+set(FTQ_VULKAN_SOURCES
+    src/vulkan/ftq_vulkan_context.cpp
+    src/vulkan/ftq_vulkan_encoder.cpp
+    src/vulkan/ftq_vulkan_tensor.cpp
+    src/vulkan/ftq_vulkan_fwht.cpp
+    src/vulkan/ftq_vulkan_decode.cpp
+)
+set(FTQ_VULKAN_SHADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_f16.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_cols.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/fwht128_cols_f16.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_f32.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_f16.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/precompute_i8_row_params.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/decode_i8.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/check_i8_overflow.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/get_rows.comp
+)
+if(FTQ_ENABLE_VULKAN AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/ftq_vulkan_context.cpp")
+    find_package(Vulkan REQUIRED)
+    include(FTQVulkanShaders)
+    ftq_vulkan_compile_shaders(
+        FTQ_VULKAN_SPV_CPP
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/common"
+        ${FTQ_VULKAN_SHADERS}
+    )
+    add_library(ftq_vulkan SHARED ${FTQ_VULKAN_SOURCES} ${FTQ_VULKAN_SPV_CPP})
+    set_target_properties(ftq_vulkan PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH}"
+    )
+    target_include_directories(ftq_vulkan PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    target_include_directories(ftq_vulkan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan
+        ${CMAKE_CURRENT_BINARY_DIR}/vulkan_spv
+    )
+    target_compile_definitions(ftq_vulkan PRIVATE FTQ_BUILDING_VULKAN_DLL
+        INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_VULKAN_DLL>)
+    ftq_apply_flags(ftq_vulkan)
+    target_link_libraries(ftq_vulkan PRIVATE ${FTQ_GPU_LINK_TARGET} Vulkan::Vulkan)
+endif()
+
 if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_cli.cpp")
     add_executable(ftq-cli tools/ftq_cli.cpp)
     ftq_apply_warn_flags(ftq-cli)
@@ -357,6 +410,18 @@ if(FTQ_BUILD_TESTS)
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
     endif()
+    if(TARGET ftq_vulkan)
+        ftq_add_test_suite_obj(ftq_test_vulkan_core_obj tests/vulkan/test_vulkan_core.cpp)
+        target_link_libraries(ftq_test_vulkan_core_obj PRIVATE ftq_vulkan Vulkan::Vulkan)
+        ftq_add_ctest_suite(test_ftq_vulkan_core ftq_test_vulkan_core ftq_test_vulkan_core_obj ftq_vulkan Vulkan::Vulkan)
+        set_tests_properties(test_ftq_vulkan_core PROPERTIES
+            LABELS "vulkan;smoke;full"
+            RESOURCE_LOCK gpu
+        )
+        list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_vulkan_core_obj>)
+        target_compile_definitions(test_ftq PRIVATE FTQ_WITH_VULKAN=1)
+        target_link_libraries(test_ftq PRIVATE ftq_vulkan Vulkan::Vulkan)
+    endif()
     target_sources(test_ftq PRIVATE ${FTQ_TEST_OBJECTS})
 
     set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
@@ -400,6 +465,9 @@ if(FTQ_BUILD_TESTS)
     if(TARGET test_ftq_metal)
         add_dependencies(ftq_smoke test_ftq_metal)
     endif()
+    if(TARGET test_ftq_vulkan_core)
+        add_dependencies(ftq_smoke test_ftq_vulkan_core)
+    endif()
 endif()
 
 set(FTQ_INSTALL_TARGETS)
@@ -414,6 +482,9 @@ if(TARGET ftq_metal)
 endif()
 if(TARGET ftq_cuda)
     list(APPEND FTQ_INSTALL_TARGETS ftq_cuda)
+endif()
+if(TARGET ftq_vulkan)
+    list(APPEND FTQ_INSTALL_TARGETS ftq_vulkan)
 endif()
 if(TARGET ftq-cli)
     list(APPEND FTQ_INSTALL_TARGETS ftq-cli)
@@ -434,7 +505,7 @@ if(FTQ_INSTALL_TARGETS)
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ftq
     )
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ftqConfig.cmake"
-        "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/ftqTargets.cmake\")\n")
+        "include(CMakeFindDependencyMacro)\nfind_dependency(Threads)\nif(${FTQ_ENABLE_VULKAN})\n    find_dependency(Vulkan)\nendif()\ninclude(\"\${CMAKE_CURRENT_LIST_DIR}/ftqTargets.cmake\")\n")
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/ftqConfigVersion.cmake"
         VERSION ${PROJECT_VERSION}

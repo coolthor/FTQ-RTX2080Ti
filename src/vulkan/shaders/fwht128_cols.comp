@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer SrcBuf {
+    float src[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer DstBuf {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint signs_out_byte_off;
+    uint src_off_elems;
+    uint dst_off_elems;
+    uint pr;
+    uint pc_cols;
+    uint out_rows;
+    uint out_cols;
+    uint dst_stride_elems;
+} pc;
+
+shared float sm[32][129];
+shared float sm_fwht[8][128];
+
+#include "common/ftq_fwht.glsl"
+
+float load_out_sign(uint i) {
+    uint byte_idx = pc.signs_out_byte_off + (i >> 3u);
+    uint w = blob[byte_idx >> 2u];
+    uint b = (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+    return ((b >> (i & 7u)) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint row_base = gl_WorkGroupID.x * 128u;
+    uint col_base = gl_WorkGroupID.y * 32u;
+
+    if (col_base + lane < pc.pc_cols) {
+        for (uint r = sg; r < 128u; r += 4u) {
+            sm[lane][r] = src[pc.src_off_elems + (row_base + r) * pc.pc_cols + col_base + lane];
+        }
+    }
+    barrier();
+
+    vec4 sign;
+    for (uint j = 0u; j < 4u; ++j) {
+        sign[j] = load_out_sign(row_base + lane + 32u * j);
+    }
+
+    for (uint k = 0u; k < 8u; ++k) {
+        uint c = 8u * sg + k;
+        bool active_c = (col_base + c < pc.pc_cols);
+        vec4 v = active_c ? vec4(sm[c][lane], sm[c][lane + 32u], sm[c][lane + 64u], sm[c][lane + 96u]) : vec4(0.0);
+        if (SPEC_SUBGROUP32 != 0u) {
+            v = fwht128_step_subgroup32(v, lane);
+        } else {
+            v = fwht128_step_smem(v, sg, lane);
+        }
+        if (active_c) {
+            v *= sign;
+            sm[c][lane]       = v.x;
+            sm[c][lane + 32u] = v.y;
+            sm[c][lane + 64u] = v.z;
+            sm[c][lane + 96u] = v.w;
+        }
+    }
+    barrier();
+
+    uint col = col_base + lane;
+    if (col < pc.out_cols) {
+        uint max_r = (pc.out_rows > row_base) ? min(128u, pc.out_rows - row_base) : 0u;
+        for (uint r = sg; r < max_r; r += 4u) {
+            dst[pc.dst_off_elems + (row_base + r) * pc.dst_stride_elems + col] = sm[lane][r];
+        }
+    }
+}

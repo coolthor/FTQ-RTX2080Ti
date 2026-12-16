@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+
+layout(set = 0, binding = 0, std430) buffer DataBuf {
+    float16_t data[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer SignsBuf {
+    uint signs[];
+};
+
+layout(push_constant) uniform Push {
+    uint data_off_elems;
+    uint signs_byte_off;
+    uint step;
+    uint line_stride;
+    uint flags;
+    uint lines;
+    uint blocks_per_line;
+    uint pad0;
+} pc;
+
+shared float sm_fwht[8][128];
+
+#include "common/ftq_fwht.glsl"
+
+float load_sign_bit(uint i) {
+    uint byte_idx = pc.signs_byte_off + (i >> 3u);
+    uint w = signs[byte_idx >> 2u];
+    uint b = (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+    return ((b >> (i & 7u)) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint bx, by;
+    if (pc.lines == 1u) {
+        bx = gl_WorkGroupID.x * 8u + grp;
+        by = 0u;
+    } else {
+        bx = gl_WorkGroupID.x;
+        by = gl_WorkGroupID.y * 8u + grp;
+    }
+    bool active_grp = (bx < pc.blocks_per_line) && (by < pc.lines);
+
+    uint index = bx * 128u + lane;
+    bool pre_sign = (pc.flags & 1u) != 0u;
+    bool has_signs = (pc.flags & 2u) != 0u;
+
+    vec4 v = vec4(0.0);
+    vec4 sign = vec4(1.0);
+    if (active_grp) {
+        uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = index + 32u * j;
+            if (has_signs) sign[j] = load_sign_bit(i);
+            v[j] = float(data[base + j * 32u * pc.step]);
+        }
+        if (has_signs && pre_sign) v *= sign;
+    }
+
+    if (SPEC_SUBGROUP32 != 0u) {
+        v = fwht128_step_subgroup32(v, lane);
+    } else {
+        v = fwht128_step_smem(v, grp, lane);
+    }
+
+    if (active_grp) {
+        if (has_signs && !pre_sign) v *= sign;
+        uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
+        for (uint j = 0u; j < 4u; ++j) {
+            data[base + j * 32u * pc.step] = float16_t(v[j]);
+        }
+    }
+}
