@@ -109,9 +109,15 @@ cmake --build ../llama-ftq/build --target llama-server -j 4
 
 ## Native Support for Irregular Tensor Shapes
 
-Inkling-2-Mini's `experts.w2` has an inner dimension of `1152`. It fits FTQ's 16-column tiles exactly. GGUF formats that require 256-column blocks fall back to a different type on this projection.
+**Why does a row of 1,152 weights matter?** Each row of Inkling-2-Mini’s `experts.w2` must contain a whole number of quantization blocks.
 
-`Q4_0`, `IQ4_NL`, `Q5_0` and `Q8_0` support this shape natively. The 13 types below require a fallback in llama.cpp. The table reports the fallback storage cost for `experts.w2` alone. All 13 are excluded from Inkling quality and performance comparisons.
+| Format | How one row splits | Native support |
+| --- | --- | --- |
+| FTQ · 16 columns per tile | 1,152 = 72 × 16 | All 57 rates fit |
+| 13 of the 17 tested GGUF types · 256 weights per block | 1,152 = 4 × 256 **+ 128 left over** | Unsupported at this width |
+| Q4_0, IQ4_NL, Q5_0, Q8_0 · 32 weights per block | 1,152 = 36 × 32 | All four fit |
+
+For the 13 unsupported types, llama.cpp substitutes another type on this projection. This changes the storage cost. We exclude those substitutions from both quality and timing charts.
 
 <details>
 <summary>Which GGUF types require a fallback at K=1152?</summary>
