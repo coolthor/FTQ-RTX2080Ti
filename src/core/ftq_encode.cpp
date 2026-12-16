@@ -249,6 +249,7 @@ struct BeamCand {
 };
 
 struct WorkerScratch {
+    float    *open_cost; /* adaptive only, saved before the fixed-boundary pass */
     float    *cost;    /* 65536 (EXACT) */
     float    *ncost;   /* 65536 (EXACT) */
     float    *gmin;    /* 65536 (EXACT) */
@@ -434,14 +435,187 @@ static double pack_and_recon_tile_impl(const StateTable &st, const uint16_t stat
     return se;
 }
 
+// The original traceback has already been consumed when the search starts.
+// Each pair emits at least two bits, so at most 16384 predecessor groups
+// need an argmin. This leaves room for all integer costs in the old bp area.
+struct ClosureScratch {
+    static constexpr uint32_t S = 65536, G = S / 4, K = 4 * FTQ_LUT_MAX_ENTRIES;
+    int64_t error[128][K], potential[S], a[S], b[S];
+    uint8_t arg[128][G];
+};
+static_assert(sizeof(ClosureScratch) <= 128u * 65536u, "closure exceeds traceback storage");
+
+struct ClosureTarget {
+    uint32_t budget, stride, cols;
+    const float *src, *scales;
+};
+
+template <uint32_t N>
+static void adaptive_closure(const StateTable &st, const float *y, const float *weight,
+                             uint32_t nc, uint32_t fb, float delta, WorkerScratch &ws,
+                             const ClosureTarget &target, uint16_t *states) {
+    using Cost = int64_t;
+    constexpr Cost unit = Cost(1) << 40, inf = Cost(1) << 60;
+    constexpr uint32_t S = ClosureScratch::S;
+    constexpr uint32_t width = N == 64 ? 128 : 16;
+    auto &work = *::new (static_cast<void *>(ws.bp)) ClosureScratch;
+    Cost *p = work.potential, *cost = work.a, *next = work.b;
+    const float max_f = float((1u << fb) - 1u);
+    const float inv = fb && delta > 0 ? 1.f / delta : 0.f;
+    const int half_step = st.use_i8_lut && fb ? (int)std::lrintf(delta * 32.f) : 0;
+    uint32_t bits[N], prev = 0;
+    Cost upper = 0;
+    for (uint32_t j = 0; j < N; ++j) {
+        const uint32_t end = ftq_internal::ftq_pair_end_bit(j, nc);
+        bits[j] = end - prev;
+        prev = end;
+        auto error = [&](float c, int q, uint32_t i) {
+            const float rec = quant_fine_one(c, y[i], fb, delta, inv, max_f * .5f, max_f,
+                                             st.use_i8_lut, q, half_step, nullptr);
+            const double diff = double(rec) - y[i];
+            return weight[i] * diff * diff;
+        };
+        for (uint32_t m = 0; m < st.lut_entries; ++m) {
+            const float a = st.lut_a[m], b = st.lut_b[m];
+            const int qa = st.lut_a_i8[m], qb = st.lut_b_i8[m];
+            const double ea[] = {error(a, qa, 2*j), error(-a, -qa, 2*j)};
+            const double eb[] = {error(b, qb, 2*j+1), error(-b, -qb, 2*j+1)};
+            for (unsigned sign = 0; sign < 4; ++sign) {
+                const double v = ea[sign >> 1] + eb[sign & 1];
+                // Keep the baseline for extreme inputs. Even 128 steps then sum
+                // to less than 2^59, leaving headroom for potentials and inf.
+                if (!(v >= 0 && v < 4096)) return;
+                work.error[j][4*m+sign] = Cost(v * unit);
+            }
+        }
+        upper += work.error[j][st.signed_pair_index[states[j]]];
+    }
+    if (!upper) return;
+    std::fill_n(cost, S, Cost(0));
+    for (uint32_t j = N; j-- > 0;) {
+        const uint32_t H = 1u << bits[j], G = S / H;
+        for (uint32_t g = 0; g < G; ++g) {
+            Cost best = inf;
+            for (uint32_t k = g*H; k < (g+1)*H; ++k)
+                best = std::min(best, cost[k] + work.error[j][st.signed_pair_index[k]]);
+            for (uint32_t h = 0; h < H; ++h) next[g+h*G] = best;
+        }
+        std::swap(cost, next);
+    }
+    uint32_t seed = 0;
+    Cost seed_cost = inf;
+    for (uint32_t s = 0; s < S; ++s) {
+        const float open = ws.open_cost[s];
+        if (!(open >= 0 && open < 524288)) return;
+        const Cost forward = Cost(double(open) * unit);
+        if (forward + cost[s] < seed_cost) {
+            seed = s;
+            seed_cost = forward + cost[s];
+        }
+        p[s] = (forward - cost[s]) / 2;
+    }
+
+    // Compare the actual scaled reconstructions. Row scales can differ inside
+    // a 16x16 tile. Exclude unrotated padding from the acceptance criterion.
+    auto loss = [&](const uint16_t *path) {
+        float rec[2*N];
+        pack_and_recon_tile_impl<N>(st, path, y, weight, nc, fb, delta, nullptr, rec, nullptr, nullptr);
+        double sum = 0;
+        for (uint32_t i = 0; i < 2*N; ++i) {
+            const uint32_t r = i / width, c = i % width;
+            if (c >= target.cols || !weight[i]) continue;
+            const float decoded = target.scales[r] * rec[i];
+            const double diff = double(decoded) - target.src[(size_t)r * target.stride + c];
+            sum += weight[i] * diff * diff;
+        }
+        return sum;
+    };
+    double best_loss = loss(states);
+    const uint32_t original = states[N-1];
+    // A node permits endpoints with (state & mask) == value. Minimizing
+    // p(start) + path_cost - p(end) over independent endpoints lower-bounds
+    // every closed path in the node, since its potentials cancel.
+    struct Node { Cost bound; uint32_t mask, value; };
+    Node pending[34] = {};
+    uint32_t count = 1;
+    bool retry = false;
+    for (uint32_t pass = 1; pass < target.budget && count; ++pass) {
+        Node node{};
+        if (retry) {
+            node = {0, S-1, seed};
+            retry = false;
+        } else {
+            uint32_t pick = 0;
+            for (uint32_t i = 1; i < count; ++i) {
+                const auto &a = pending[i], &b = pending[pick];
+                if (a.bound < b.bound || (a.bound == b.bound &&
+                    (a.mask < b.mask || (a.mask == b.mask && a.value < b.value)))) pick = i;
+            }
+            node = pending[pick];
+            pending[pick] = pending[--count];
+            if (node.bound >= upper) break;
+        }
+        for (uint32_t s = 0; s < S; ++s)
+            cost[s] = (s & node.mask) == node.value ? p[s] : inf;
+        for (uint32_t j = 0; j < N; ++j) {
+            const uint32_t H = 1u << bits[j], G = S / H;
+            for (uint32_t g = 0; g < G; ++g) {
+                Cost best = cost[g];
+                uint8_t arg = 0;
+                for (uint32_t h = 1; h < H; ++h) {
+                    const Cost v = cost[g+h*G];
+                    if (v < best) { best = v; arg = (uint8_t)h; }
+                }
+                work.arg[j][g] = arg;
+                for (uint32_t k = g*H; k < (g+1)*H; ++k)
+                    next[k] = best + work.error[j][st.signed_pair_index[k]];
+            }
+            std::swap(cost, next);
+        }
+        uint32_t end = 0;
+        Cost lb = inf;
+        for (uint32_t s = 0; s < S; ++s) {
+            if ((s & node.mask) == node.value && cost[s] - p[s] < lb) {
+                lb = cost[s] - p[s];
+                end = s;
+            }
+        }
+        if (lb >= upper) continue;
+        uint16_t path[N];
+        uint32_t cur = end;
+        for (uint32_t j = N; j-- > 0;) {
+            path[j] = (uint16_t)cur;
+            const uint32_t g = cur >> bits[j];
+            cur = g | (uint32_t(work.arg[j][g]) << (16u - bits[j]));
+        }
+        if (cur == end) {
+            upper = lb;
+            const double candidate = loss(path);
+            if (candidate < best_loss) {
+                best_loss = candidate;
+                std::copy_n(path, N, states);
+            }
+        } else {
+            // Split on a differing bit. The children partition this subset.
+            // At most one net new pending node per pass, with a cap of 32.
+            const uint32_t diff = cur ^ end, bit = diff & (0u - diff);
+            pending[count++] = {lb, node.mask | bit, node.value};
+            pending[count++] = {lb, node.mask | bit, node.value | bit};
+            retry = !node.mask && seed != original;
+        }
+    }
+}
+
 template <uint32_t N_PAIRS>
 static double viterbi_exact_tile_impl(const StateTable &st,
                                       const float *y, const float *w_imp,
                                       uint32_t nc, uint32_t fb, float fine_delta,
                                       WorkerScratch &ws,
                                       uint8_t *out_tile_bytes, float *recon_out,
-                                      double *delta_num_out, double *delta_den_out) {
+                                      double *delta_num_out, double *delta_den_out,
+                                      const ClosureTarget *target = nullptr) {
     uint32_t ring_s = viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, -1, false, ws);
+    if (target) std::copy_n(ws.cost, 65536u, ws.open_cost);
     viterbi_exact_pass<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, (int32_t)ring_s, true, ws);
 
     uint16_t states[N_PAIRS];
@@ -454,6 +628,7 @@ static double viterbi_exact_tile_impl(const StateTable &st,
         uint32_t top = ws.bp[(size_t)j * 65536u + cur];
         cur = (cur >> f) | (top << (16u - f));
     }
+    if (target) adaptive_closure<N_PAIRS>(st, y, w_imp, nc, fb, fine_delta, ws, *target, states);
     return pack_and_recon_tile_impl<N_PAIRS>(st, states, y, w_imp, nc, fb, fine_delta,
                                              out_tile_bytes, recon_out, delta_num_out, delta_den_out);
 }
@@ -696,8 +871,8 @@ struct EncodeCtx {
 
 static size_t compute_worker_scratch_bytes(uint32_t quality, uint32_t pc, bool has_ldlq) {
     size_t bytes = 0;
-    if (quality == FTQ_QUALITY_EXACT) {
-        bytes = (size_t)65536u * (3u * sizeof(float) + 129u * sizeof(uint8_t)) + 4096u;
+    if (quality == FTQ_QUALITY_EXACT || ftq_internal::closure_budget(quality)) {
+        bytes = ftq_internal::exact_worker_bytes(quality);
     } else {
         uint32_t beam = (quality == FTQ_QUALITY_FAST) ? 512u : 2048u;
         bytes = (size_t)beam * (2u * sizeof(uint16_t) + 2u * sizeof(float) +
@@ -717,7 +892,10 @@ static WorkerScratch bind_worker_scratch(uint8_t *base, uint32_t quality, uint32
         u = (u + 63u) & ~(uintptr_t)63u;
         p = reinterpret_cast<uint8_t *>(u);
     };
-    if (quality == FTQ_QUALITY_EXACT) {
+    if (quality == FTQ_QUALITY_EXACT || ftq_internal::closure_budget(quality)) {
+        if (ftq_internal::closure_budget(quality)) {
+            align64(); ws.open_cost = reinterpret_cast<float *>(p); p += 65536u * sizeof(float);
+        }
         align64(); ws.cost  = reinterpret_cast<float *>(p); p += 65536u * sizeof(float);
         align64(); ws.ncost = reinterpret_cast<float *>(p); p += 65536u * sizeof(float);
         align64(); ws.gmin  = reinterpret_cast<float *>(p); p += 65536u * sizeof(float);
@@ -817,18 +995,32 @@ static void encode_tile_row_task(void *vctx, uint32_t begin, uint32_t end, uint3
                     }
                 }
                 uint8_t *tile_out = (it + 1u == iters) ? (tr_payload + (size_t)tc * tile_bytes) : nullptr;
+                // Auto-fit static fine deltas trigger a separate locked encode.
+                // Spend the budget only once, on the pass retained by the caller.
+                const bool refit = !(c->fmt->flags & FTQ_FLAG_VAR_RATE) && rs.fine_bits && !c->fmt->fine_delta;
+                ClosureTarget target{};
+                if (ws.open_cost && tile_out && !refit) {
+                    target.budget = ftq_internal::closure_budget(c->opts->quality);
+                    target.stride = c->pc;
+                    const uint32_t col = tc * tile_cols_block;
+                    const uint32_t cols = c->fmt->flags & FTQ_FLAG_ROT_IN_128 ? c->pc : c->fmt->cols;
+                    target.cols = cols > col ? std::min(tile_cols_block, cols - col) : 0u;
+                    target.src = (c->U_ldlq ? ws.w_work : c->stored_weights + (size_t)row0 * c->pc) + col;
+                    target.scales = c->row_scales + row0;
+                }
+                const ClosureTarget *search = target.budget && target.cols ? &target : nullptr;
                 if (c->row_tile) {
-                    if (c->opts->quality == FTQ_QUALITY_EXACT) {
+                    if (ws.cost) {
                         viterbi_exact_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                     ws, tile_out, recon, &dnum, &dden);
+                                                     ws, tile_out, recon, &dnum, &dden, search);
                     } else {
                         viterbi_beam_tile_impl<64u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
                                                     c->beam, ws, tile_out, recon, &dnum, &dden);
                     }
                 } else {
-                    if (c->opts->quality == FTQ_QUALITY_EXACT) {
+                    if (ws.cost) {
                         viterbi_exact_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
-                                                      ws, tile_out, recon, &dnum, &dden);
+                                                      ws, tile_out, recon, &dnum, &dden, search);
                     } else {
                         viterbi_beam_tile_impl<128u>(*c->st, y, wimp, rs.nc, rs.fine_bits, delta,
                                                      c->beam, ws, tile_out, recon, &dnum, &dden);
@@ -916,7 +1108,7 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     } else {
         ftq_encode_opts_init(&opts);
     }
-    if (opts.quality > FTQ_QUALITY_FAST || opts.weight_kind > FTQ_WEIGHT_LDLQ) return FTQ_ERROR_INVALID_ARG;
+    if ((opts.quality > FTQ_QUALITY_FAST && !ftq_internal::closure_budget(opts.quality)) || opts.weight_kind > FTQ_WEIGHT_LDLQ) return FTQ_ERROR_INVALID_ARG;
 
     ftq_buffer_sizes sz{};
     st = ftq_encode_sizes(fmt, opts.row_rates_q3, &sz);

@@ -38,6 +38,15 @@ pub const FTQ_LUT_VER_V1: u16 = 1;
 pub const FTQ_SCALE_FP16: u8 = 0;
 pub const FTQ_SCALE_FP32: u8 = 1;
 
+pub const FTQ_QUALITY_ADAPTIVE_6: u32 = 0x10006;
+pub const FTQ_QUALITY_ADAPTIVE_32: u32 = 0x10020;
+pub const fn ftq_quality_adaptive(budget: u32) -> u32 {
+    match budget {
+        0 => FTQ_QUALITY_EXACT,
+        2..=32 => 0x10000 + budget,
+        _ => u32::MAX,
+    }
+}
 pub const FTQ_QUALITY_EXACT: u32 = 0;
 pub const FTQ_QUALITY_BALANCED: u32 = 1;
 pub const FTQ_QUALITY_FAST: u32 = 2;

@@ -697,8 +697,10 @@ FTQ_API ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt,
         uint32_t qual = opts ? opts->quality : FTQ_QUALITY_EXACT;
         bool has_ldlq = opts && (opts->weight_kind == FTQ_WEIGHT_LDLQ);
         size_t per_worker = 0;
-        if (qual == FTQ_QUALITY_EXACT) {
-            per_worker = (size_t)(65536u * (3u * sizeof(float) + 129u * sizeof(uint8_t)) + 4096u);
+        if (qual == FTQ_QUALITY_EXACT || ftq_internal::closure_budget(qual)) {
+            per_worker = ftq_internal::exact_worker_bytes(qual);
+        } else if (qual > FTQ_QUALITY_FAST) {
+            return FTQ_ERROR_INVALID_ARG;
         } else {
             size_t beam = (qual == FTQ_QUALITY_FAST) ? 512u : 2048u;
             per_worker = beam * (2u * sizeof(uint16_t) + 2u * sizeof(float) + 128u * sizeof(uint32_t) + 64u * 8u) + 4096u;

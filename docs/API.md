@@ -15,6 +15,32 @@
 - `size_t ftq_lut_byte_size(uint8_t lut_kind)` — Returns `2048` (`FTQ_LUT_INT8_1024`, default `< 5.500 bpw`), `1024` (`FTQ_LUT_INT8_512`), `4096` (`FTQ_LUT_FP16_1024`, default `>= 5.500 bpw`), or `2048` (`FTQ_LUT_FP16_512`). Callers passing a custom INT8 LUT at `rate_q3 >= 44` after `ftq_format_init` must set `fmt.lut_kind` explicitly (`ftq_format_init` selects default from `rate_q3`, including `FTQ_FLAG_VAR_RATE` tensors via base `fmt.rate_q3`).
 - `const void *ftq_builtin_lut_resolve(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version)` — Resolves a versioned built-in codebook pointer (e.g., `FTQ_LUT_ID_GAUSS_FIB`, `FTQ_LUT_VER_V1`); `ftq_tensor.lut` is always non-NULL in memory.
 
+### Budgeted adaptive closure (CPU encoder)
+
+Set `opts.quality = ftq_quality_adaptive(6)` before querying workspace and encoding.
+C++ callers can pass the same value as the quality argument. Rust exposes
+`sys::ftq_quality_adaptive(6)`. Presets `FTQ_QUALITY_ADAPTIVE_6` and
+`FTQ_QUALITY_ADAPTIVE_32` select the same budgets. In Python use
+`ftq.encode(weights, bpw=2, closure_budget=6)` with the default EXACT quality.
+This option applies to the native CPU encoder only. The separate
+`encode_torch` implementation retains its original two passes.
+
+Budget zero selects unchanged EXACT. Values 2 through 32 cap extra passes per
+tile after scale and fine-step refinement. Other budgets are invalid. One
+reverse pass and one bounded forward pass are mandatory for nontrivial
+searches. Every additional subset or fixed-state retry consumes one pass.
+The encoder can stop early when the lower bounds cannot improve the best
+closed cost. Workspace grows by 256 KiB per worker. The payload format,
+decoder, and existing quality values are unchanged.
+
+The solver searches the normalized, importance-weighted objective with pair
+costs rounded down to multiples of 2^-40. Extreme costs outside its integer
+range retain the EXACT path. A candidate must also improve the scaled,
+weighted reconstruction error for this tile in the stored domain. With
+rotations this includes transformed padding. With LDLQ the target includes
+local error feedback, so this check does not guarantee a lower end-to-end
+loss. Exhausting the budget provides no global optimality guarantee.
+
 ### Encode / Decode / Inference / Serialization
 - `ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *opts, const float *src, ptrdiff_t src_row_stride_bytes, ftq_encode_out *out, const ftq_exec *exec)`
 - `ftq_status ftq_decode_f32(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, float *dst, ptrdiff_t dst_row_stride_bytes, uint32_t decode_flags, const ftq_exec *exec)`

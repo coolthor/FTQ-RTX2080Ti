@@ -71,6 +71,8 @@ FTQ_LUT_VER_V1 = 1
 FTQ_SCALE_FP16 = 0
 FTQ_SCALE_FP32 = 1
 
+FTQ_QUALITY_ADAPTIVE_6 = 0x10006
+FTQ_QUALITY_ADAPTIVE_32 = 0x10020
 FTQ_QUALITY_EXACT = 0
 FTQ_QUALITY_BALANCED = 1
 FTQ_QUALITY_FAST = 2
@@ -1036,6 +1038,7 @@ def encode(
     rot_out: Optional[bool] = None,
     row_tile: bool = False,
     quality: int = FTQ_QUALITY_EXACT,
+    closure_budget: int = 0,
     lut_kind: Optional[int] = None,
     scale_kind: int = FTQ_SCALE_FP16,
     fit_custom_lut: bool = False,
@@ -1045,6 +1048,13 @@ def encode(
     pool: Optional[ThreadPool] = None,
     sign_seed: int = 0x243F6A8885A308D3,
 ) -> Tensor:
+    if (not isinstance(closure_budget, (int, np.integer)) or isinstance(closure_budget, bool)
+            or (closure_budget != 0 and not 2 <= closure_budget <= 32)):
+        raise ValueError("closure_budget must be 0 or an integer from 2 through 32")
+    if closure_budget:
+        if quality != FTQ_QUALITY_EXACT:
+            raise ValueError("closure_budget requires FTQ_QUALITY_EXACT")
+        quality = 0x10000 + int(closure_budget)
     if fit_custom_lut and custom_lut is not None:
         raise ValueError("fit_custom_lut=True and custom_lut=... are mutually exclusive")
     w = np.ascontiguousarray(weights, dtype=np.float32)
@@ -1196,6 +1206,8 @@ __all__ = [
     "FTQ_QUALITY_FAST",
     "FTQ_QUALITY_BALANCED",
     "FTQ_QUALITY_EXACT",
+    "FTQ_QUALITY_ADAPTIVE_6",
+    "FTQ_QUALITY_ADAPTIVE_32",
     "FTQ_WEIGHT_NONE",
     "FTQ_WEIGHT_DIAG",
     "FTQ_WEIGHT_LDLQ",

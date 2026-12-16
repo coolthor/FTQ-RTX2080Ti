@@ -153,6 +153,15 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
 #define FTQ_QUALITY_BALANCED 1u  /* 2-pass beam-2048 tail-biting Viterbi (~8x faster encode, ~0.02 dB delta) */
 #define FTQ_QUALITY_FAST     2u  /* 2-pass beam-512 tail-biting Viterbi (~25x faster encode, ~0.06 dB delta) */
 
+/* CPU full-state search with a per-tile cap on additional passes.
+ * 0 preserves EXACT. Invalid budgets yield an invalid quality value. */
+#define FTQ_QUALITY_ADAPTIVE_6  0x10006u
+#define FTQ_QUALITY_ADAPTIVE_32 0x10020u
+static inline uint32_t ftq_quality_adaptive(uint32_t budget) {
+    if (budget == 0u) return FTQ_QUALITY_EXACT;
+    return (budget >= 2u && budget <= 32u) ? 0x10000u + budget : UINT32_MAX;
+}
+
 /* Encoder importance / curvature weighting mode */
 #define FTQ_WEIGHT_NONE      0u  /* Uniform MSE */
 #define FTQ_WEIGHT_DIAG      1u  /* Per-input-column importance / Hessian diagonal: float[cols] */

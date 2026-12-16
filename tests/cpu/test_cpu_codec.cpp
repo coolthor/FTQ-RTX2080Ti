@@ -77,6 +77,66 @@ int check_variable_size_bound() {
     return 0;
 }
 
+int check_adaptive_closure() {
+    ftq_format fmt{};
+    ftq_format_init(&fmt, 16, 16, 8);
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    size_t base = 0, bytes = 0, align = 0;
+    CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt, &opts, 2, &base, &align) == FTQ_OK, "exact scratch");
+    CHECK(ftq_quality_adaptive(0) == FTQ_QUALITY_EXACT &&
+          ftq_quality_adaptive(6) == FTQ_QUALITY_ADAPTIVE_6 &&
+          ftq_quality_adaptive(32) == FTQ_QUALITY_ADAPTIVE_32, "adaptive presets");
+    for (uint32_t q : {3u, 0x10000u, 0x10001u, 0x10021u, ftq_quality_adaptive(1), ftq_quality_adaptive(33)}) {
+        opts.quality = q;
+        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt, &opts, 2, &bytes, &align) == FTQ_ERROR_INVALID_ARG,
+              "invalid adaptive quality");
+    }
+    for (unsigned b = 2; b <= 32; ++b) {
+        opts.quality = ftq_quality_adaptive(b);
+        CHECK(ftq_workspace_size(FTQ_OP_ENCODE, &fmt, &opts, 2, &bytes, &align) == FTQ_OK &&
+              bytes == base + 2 * 65536 * sizeof(float), "adaptive scratch independent of budget");
+    }
+
+    ftq_test::Rng rng;
+    ftq::ThreadPool pool(2);
+    std::vector<float> w(4 * 128), decoded(w.size()), importance(128);
+    for (auto &v : w) v = rng.grand();
+    for (unsigned i = 0; i < 128; ++i) importance[i] = std::ldexp(float(i % 9), 100);
+    opts.weight_kind = FTQ_WEIGHT_DIAG;
+    opts.weights_imp = importance.data();
+    bool improved = false;
+    for (uint16_t rate : {8, 17, 23, 24, 32, 40, 48, 56, 64}) {
+        opts.quality = FTQ_QUALITY_EXACT;
+        const auto encode = [&](ftq::ThreadPool *workers) {
+            return ftq::encode_f32(w.data(), 4, 128, rate, FTQ_FLAG_ROW_TILE, opts.quality, workers, &opts);
+        };
+        const auto ref = encode(nullptr);
+        opts.quality = FTQ_QUALITY_ADAPTIVE_6;
+        const auto enc = encode(&pool);
+        CHECK(enc.scales == ref.scales && enc.fmt.fine_delta == ref.fmt.fine_delta,
+              "adaptive must not change scale or fine-delta refinement");
+        if (rate == 8 || rate == 48) {
+            CHECK(enc.payload == encode(nullptr).payload, "adaptive worker determinism");
+        }
+        auto loss = [&](const ftq::OwnedTensor &t) {
+            auto tv = t.view();
+            if (ftq_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
+            double sum = 0;
+            for (size_t i = 0; i < w.size(); ++i) {
+                double d = double(w[i]) - decoded[i];
+                sum += d*d*importance[i % 128];
+            }
+            return sum;
+        };
+        const double a = loss(ref), b = loss(enc);
+        CHECK(b >= 0 && b <= a, "adaptive weighted reconstruction regressed");
+        improved |= b < a;
+    }
+    CHECK(improved, "adaptive must improve at least one weighted input");
+    return 0;
+}
+
 int check_exact_fixed_boundary() {
     ftq_test::Rng rng;
     std::vector<float> w(128), decoded(128);
@@ -147,6 +207,7 @@ int ftq_test_cpu_codec(void) {
     errors += check_variable_size_bound();
     errors += check_external_up();
     errors += check_exact_fixed_boundary();
+    errors += check_adaptive_closure();
     if (errors) return 1;
     ftq_test::Rng rng;
     printf("FTQ v%s (ABI %u) | CPU ISA mask = 0x%x\n", ftq_version_string(), ftq_abi_version(), ftq_cpu_features());

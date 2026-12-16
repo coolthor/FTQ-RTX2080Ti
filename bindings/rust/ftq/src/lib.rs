@@ -597,6 +597,24 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_quality_roundtrip() {
+        let w = gen_normal(16 * 16, 17);
+        for budget in [0, 1, 2, 6, 32, 33] {
+            let opts = EncodeOptions {
+                quality: sys::ftq_quality_adaptive(budget),
+                ..Default::default()
+            };
+            let result = OwnedTensor::encode_f32(&w, 16, 16, &opts, None);
+            if budget == 1 || budget == 33 {
+                assert_eq!(result.err(), Some(Error::InvalidArg));
+            } else {
+                let decoded = result.unwrap().decode_f32().unwrap();
+                assert!(decoded.iter().all(|x| x.is_finite()));
+            }
+        }
+    }
+
+    #[test]
     fn variable_rates_follow_padded_output_rows() {
         let weights = gen_normal(17 * 16, 17);
         for (rot_out, count) in [(false, 2), (true, 8)] {

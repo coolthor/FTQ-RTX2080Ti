@@ -11,6 +11,16 @@
 
 namespace ftq_internal {
 
+static inline uint32_t closure_budget(uint32_t quality) {
+    return quality >= ftq_quality_adaptive(2u) && quality <= FTQ_QUALITY_ADAPTIVE_32
+        ? quality - 0x10000u : 0u;
+}
+
+static inline size_t exact_worker_bytes(uint32_t quality) {
+    // Three cost vectors, group argmins, 128 traceback rows and optional open costs.
+    return 65536u * ((3u + (closure_budget(quality) != 0u)) * sizeof(float) + 129u) + 4096u;
+}
+
 /* ---------- Alignment & Padding Helpers ---------- */
 static inline bool safe_mul_size(size_t a, size_t b, size_t *out) {
     if (a != 0u && b > (size_t)-1 / a) return false;
