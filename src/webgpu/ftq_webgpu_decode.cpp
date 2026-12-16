@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+#include "ftq_webgpu_internal.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using namespace ftq_webgpu_internal;
+
+namespace {
+
+bool decode_use_subgroups(const ftq_webgpu_ctx *ctx) {
+    if ((ctx->features & FTQ_WEBGPU_FEAT_SUBGROUPS) == 0u) return false;
+    const char *env = std::getenv("FTQ_WEBGPU_NO_SUBGROUPS");
+    return !(env && std::strcmp(env, "1") == 0);
+}
+
+struct UniformConvertCfg {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t src_stride_elems;
+    uint32_t dst_stride_elems;
+    uint32_t src_elem_shift;
+    uint32_t dst_elem_shift;
+    uint32_t total_u32_words;
+    uint32_t pad0;
+};
+static_assert(sizeof(UniformConvertCfg) == 32u, "UniformConvertCfg must be 32 bytes");
+
+bool check_tensor_overlap(const ftq_webgpu_tensor *w, WGPUBuffer buf) {
+    return buf == w->payload || buf == w->scales || buf == w->lut_h2 ||
+           (w->signs_in && buf == w->signs_in) || (w->signs_out && buf == w->signs_out) ||
+           (w->row_rates && buf == w->row_rates);
+}
+
+ftq_status encode_pack_f32_to_f16_strided(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer src, uint64_t src_off, uint64_t src_span, uint32_t src_stride_elems,
+    WGPUBuffer dst, uint64_t dst_off, uint64_t dst_span, uint32_t dst_stride_elems,
+    uint32_t rows, uint32_t cols) {
+    AlignedBinding ab_src{}, ab_dst{};
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    if (!make_aligned_binding(src_off, src_span, wgpuBufferGetSize(src), align, 4u, &ab_src) ||
+        !make_aligned_binding(dst_off, dst_span, wgpuBufferGetSize(dst), align, 2u, &ab_dst)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    const uint32_t total_words = uint32_t(ab_dst.size / 4ull);
+    UniformConvertCfg ucfg{};
+    ucfg.rows = rows;
+    ucfg.cols = cols;
+    ucfg.src_stride_elems = src_stride_elems;
+    ucfg.dst_stride_elems = dst_stride_elems;
+    ucfg.src_elem_shift = ab_src.elem_shift;
+    ucfg.dst_elem_shift = ab_dst.elem_shift;
+    ucfg.total_u32_words = total_words;
+
+    CachedPipeline cp{};
+    ftq_status st = get_pipeline(ctx, PipelineKey{kPipePackF32ToF16Pairs, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[3] = {src, dst, ubuf};
+    uint64_t offs[3] = {ab_src.offset, ab_dst.offset, 0ull};
+    uint64_t szs[3] = {ab_src.size, ab_dst.size, sizeof(ucfg)};
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 3u,
+                          (total_words + 255u) / 256u, 1u, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+ftq_status encode_fwht_impl(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_data, size_t off_data,
+    uint32_t batch, uint32_t padded_width,
+    WGPUBuffer buf_signs, size_t off_signs, int pre_sign,
+    size_t elem_size) {
+    if (!ctx || !enc) return FTQ_ERROR_INVALID_ARG;
+    if (padded_width == 0u || (padded_width & 127u) != 0u) return FTQ_ERROR_BAD_SHAPE;
+    if (batch == 0u) return FTQ_OK;
+    if (!buf_data) return FTQ_ERROR_INVALID_ARG;
+    if (!buf_signs && off_signs != 0u) return FTQ_ERROR_INVALID_ARG;
+    if ((off_data & (elem_size - 1u)) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+
+    size_t data_bytes = 0u, row_bytes = 0u;
+    if (!ftq_internal::safe_mul_size(padded_width, elem_size, &row_bytes) ||
+        !ftq_internal::safe_mul_size(batch, row_bytes, &data_bytes)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    const uint64_t data_buf_sz = wgpuBufferGetSize(buf_data);
+    if (off_data > data_buf_sz || data_bytes > data_buf_sz - off_data) return FTQ_ERROR_BUFFER_TOO_SMALL;
+
+    const uint64_t signs_bytes = uint64_t(padded_width / 8u);
+    if (buf_signs) {
+        if ((off_signs & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+        const uint64_t signs_buf_sz = wgpuBufferGetSize(buf_signs);
+        if (off_signs > signs_buf_sz || signs_bytes > signs_buf_sz - off_signs) {
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+        if (buf_signs == buf_data &&
+            ftq_internal::byte_ranges_overlap(off_data, data_bytes, off_signs, signs_bytes)) {
+            return FTQ_ERROR_INVALID_ARG;
+        }
+    }
+
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    AlignedBinding ab_signs{0ull, 16ull, 0u};
+    if (buf_signs) {
+        if (!make_aligned_binding(off_signs, signs_bytes, wgpuBufferGetSize(buf_signs), align, 4u, &ab_signs)) {
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+    }
+
+    // For F16 with 2-byte-only offset (off_data % 4 == 2), stage into 4B-aligned F32 scratch, run F32 FWHT, and pack back race-free!
+    if (elem_size == 2u && (off_data & 3u) != 0u) {
+        const uint64_t f32_bytes = uint64_t(batch) * uint64_t(padded_width) * sizeof(float);
+        WGPUBuffer tmp = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
+                                       f32_bytes, nullptr);
+        if (!tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+        ftq_status st = encode_f16_to_f32_pad(ctx, enc, buf_data, off_data, padded_width,
+                                              tmp, batch, padded_width, padded_width);
+        if (st == FTQ_OK) {
+            st = encode_fwht_impl(ctx, enc, tmp, 0u, batch, padded_width, buf_signs, off_signs, pre_sign, 4u);
+        }
+        if (st == FTQ_OK) {
+            st = encode_pack_f32_to_f16_strided(
+                ctx, enc, tmp, 0u, f32_bytes, padded_width,
+                buf_data, off_data, data_bytes, padded_width, batch, padded_width);
+        }
+        wgpuBufferRelease(tmp);
+        return st;
+    }
+
+    AlignedBinding ab_data{};
+    if (!make_aligned_binding(off_data, data_bytes, data_buf_sz, align, 4u, &ab_data)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    const uint32_t blocks_per_line = padded_width / 128u;
+    const uint64_t total_blocks = uint64_t(batch) * uint64_t(blocks_per_line);
+    if (total_blocks > uint64_t(UINT32_MAX)) return FTQ_ERROR_BAD_SHAPE;
+
+    UniformFwhtCfg ucfg{};
+    ucfg.batch = batch;
+    ucfg.padded_width = padded_width;
+    ucfg.blocks_per_line = blocks_per_line;
+    ucfg.line_stride_elems = padded_width;
+    ucfg.pre_sign = pre_sign ? 1u : 0u;
+    ucfg.has_signs = buf_signs ? 1u : 0u;
+    ucfg.data_word_shift = ab_data.elem_shift;
+    ucfg.signs_word_shift = ab_signs.elem_shift;
+
+    CachedPipeline cp{};
+    const bool use_sg = decode_use_subgroups(ctx);
+    const uint32_t kind = (elem_size == 4u)
+        ? (use_sg ? kPipeFwhtBatchF32Sg : kPipeFwhtBatchF32)
+        : (use_sg ? kPipeFwhtBatchF16Sg : kPipeFwhtBatchF16);
+    ftq_status st = get_pipeline(ctx, PipelineKey{kind, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[3] = {buf_data, buf_signs ? buf_signs : ctx->dummy_u32, ubuf};
+    uint64_t offs[3] = {ab_data.offset, ab_signs.offset, 0ull};
+    uint64_t szs[3] = {ab_data.size, ab_signs.size, sizeof(ucfg)};
+    const uint32_t gx = uint32_t((total_blocks + 3ull) / 4ull);
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 3u, gx, 1u, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+ftq_status encode_decode_to_f32_internal(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_dst, size_t off_dst, uint32_t dst_stride_elems,
+    uint32_t out_rows, uint32_t out_cols, bool keep_rot) {
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    size_t dst_span = 0u;
+    if (!compute_2d_span(out_rows, out_cols, sizeof(float), ptrdiff_t(dst_stride_elems) * 4, &dst_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    AlignedBinding ab_dst{};
+    if (!make_aligned_binding(off_dst, dst_span, wgpuBufferGetSize(buf_dst), align, 4u, &ab_dst)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    UniformDecodeCfg ucfg{};
+    ucfg.tiles_per_row = w->is_row_tile ? (w->pc / FTQ_ROW_TILE_COLS) : (w->pc / 16u);
+    ucfg.valid_rows = out_rows;
+    ucfg.valid_cols = out_cols;
+    ucfg.pr = w->pr;
+    ucfg.pc = w->pc;
+    ucfg.out_stride_elems = dst_stride_elems;
+    ucfg.out_elem_shift = ab_dst.elem_shift;
+    ucfg.keep_rotated = keep_rot ? 1u : 0u;
+    ucfg.lut_shift = lut_shift_for(w->lut_entries);
+    ucfg.lut_mask = w->lut_entries - 1u;
+    ucfg.nc = w->static_nc;
+    ucfg.fb = w->static_fb;
+    ucfg.tile_bytes = w->row_tile_bytes;
+    ucfg.fine_delta = w->row_tile_delta;
+    ucfg.rot_in = (!keep_rot && w->signs_in) ? 1u : 0u;
+
+    const uint32_t kind = w->is_row_tile
+        ? kPipeDecodeRowTileF32
+        : ((!keep_rot && w->signs_in) ? kPipeDecodeF32RotIn : kPipeDecodeF32Stored);
+
+    CachedPipeline cp{};
+    ftq_status st = get_pipeline(ctx, PipelineKey{kind, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[7] = {
+        w->payload,
+        w->row_rates ? w->row_rates : ctx->dummy_u32,
+        w->lut_h2,
+        w->scales,
+        w->signs_in ? w->signs_in : ctx->dummy_u32,
+        buf_dst,
+        ubuf,
+    };
+    uint64_t offs[7] = {0ull, 0ull, 0ull, 0ull, 0ull, ab_dst.offset, 0ull};
+    uint64_t szs[7] = {
+        w->payload_bytes,
+        w->row_rates ? w->row_rates_bytes : 16ull,
+        w->lut_bytes,
+        w->scales_bytes,
+        w->signs_in ? ((w->signs_in_bytes + 3ull) & ~3ull) : 16ull,
+        ab_dst.size,
+        sizeof(ucfg),
+    };
+
+    uint32_t gx = 1u, gy = 1u;
+    if (w->is_row_tile) {
+        gx = w->pc / FTQ_ROW_TILE_COLS;
+        gy = (out_rows + 3u) / 4u;
+    } else if (!keep_rot && w->signs_in) {
+        gx = w->pc / 128u;
+        gy = w->pr / 16u;
+    } else {
+        gx = (ucfg.tiles_per_row + 7u) / 8u;
+        gy = w->pr / 16u;
+    }
+
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 7u, gx, gy, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+} // namespace
+
+namespace ftq_webgpu_internal {
+
+ftq_status encode_pack_f32_to_f16_pub(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer src, uint64_t src_off, uint64_t src_span, uint32_t src_stride_elems,
+    WGPUBuffer dst, uint64_t dst_off, uint64_t dst_span, uint32_t dst_stride_elems,
+    uint32_t rows, uint32_t cols) {
+    return encode_pack_f32_to_f16_strided(
+        ctx, enc, src, src_off, src_span, src_stride_elems,
+        dst, dst_off, dst_span, dst_stride_elems, rows, cols);
+}
+
+ftq_status encode_f32_strided_pad(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_src, uint64_t off_src, uint32_t ld_src_elems,
+    WGPUBuffer buf_dst, uint64_t off_dst, uint32_t ld_dst_elems,
+    uint32_t rows, uint32_t valid_cols, uint32_t dst_cols_lim) {
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    size_t src_span = 0u, dst_span = 0u;
+    if (!compute_2d_span(rows, valid_cols, sizeof(float), ptrdiff_t(ld_src_elems) * 4, &src_span) ||
+        !compute_2d_span(rows, dst_cols_lim, sizeof(float), ptrdiff_t(ld_dst_elems) * 4, &dst_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    AlignedBinding ab_src{}, ab_dst{};
+    if (!make_aligned_binding(off_src, src_span, wgpuBufferGetSize(buf_src), align, 4u, &ab_src) ||
+        !make_aligned_binding(off_dst, dst_span, wgpuBufferGetSize(buf_dst), align, 4u, &ab_dst)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    UniformConvertCfg ucfg{};
+    ucfg.rows = rows;
+    ucfg.cols = valid_cols;
+    ucfg.src_stride_elems = ld_src_elems;
+    ucfg.dst_stride_elems = ld_dst_elems;
+    ucfg.src_elem_shift = ab_src.elem_shift;
+    ucfg.dst_elem_shift = ab_dst.elem_shift;
+    ucfg.total_u32_words = dst_cols_lim;
+
+    CachedPipeline cp{};
+    ftq_status st = get_pipeline(ctx, PipelineKey{kPipeF32StridedPad, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[3] = {buf_src, buf_dst, ubuf};
+    uint64_t offs[3] = {ab_src.offset, ab_dst.offset, 0ull};
+    uint64_t szs[3] = {ab_src.size, ab_dst.size, sizeof(ucfg)};
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 3u,
+                          (dst_cols_lim + 63u) / 64u, (rows + 3u) / 4u, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+ftq_status encode_fwht128_cols_f32(ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+                                  WGPUBuffer buf_mat, uint64_t mat_off, uint64_t mat_bytes,
+                                  WGPUBuffer buf_signs, uint32_t pr, uint32_t pc) {
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    AlignedBinding ab_mat{};
+    if (!make_aligned_binding(mat_off, mat_bytes, wgpuBufferGetSize(buf_mat), align, 4u, &ab_mat)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    UniformFwhtCfg ucfg{};
+    ucfg.batch = pr;
+    ucfg.padded_width = pc;
+    ucfg.blocks_per_line = pr / 128u;
+    ucfg.line_stride_elems = pc;
+    ucfg.pre_sign = 0u;
+    ucfg.has_signs = buf_signs ? 1u : 0u;
+    ucfg.data_word_shift = ab_mat.elem_shift;
+    ucfg.signs_word_shift = 0u;
+
+    CachedPipeline cp{};
+    ftq_status st = get_pipeline(ctx, PipelineKey{kPipeFwhtColsF32, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[3] = {buf_mat, buf_signs ? buf_signs : ctx->dummy_u32, ubuf};
+    uint64_t offs[3] = {ab_mat.offset, 0ull, 0ull};
+    uint64_t szs[3] = {ab_mat.size, buf_signs ? wgpuBufferGetSize(buf_signs) : 16ull, sizeof(ucfg)};
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 3u, (pc + 15u) / 16u, pr / 128u, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+ftq_status encode_f16_to_f32_pad(ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+                                 WGPUBuffer buf_src, uint64_t off_src, uint32_t ld_src_elems,
+                                 WGPUBuffer buf_dst, uint32_t batch, uint32_t valid_cols, uint32_t pc) {
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    size_t src_span = 0u;
+    if (!compute_2d_span(batch, valid_cols, 2u, ptrdiff_t(ld_src_elems) * 2, &src_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    AlignedBinding ab_src{};
+    if (!make_aligned_binding(off_src, src_span, wgpuBufferGetSize(buf_src), align, 2u, &ab_src)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    const uint64_t dst_bytes = uint64_t(batch) * uint64_t(pc) * sizeof(float);
+    UniformConvertCfg ucfg{};
+    ucfg.rows = batch;
+    ucfg.cols = valid_cols;
+    ucfg.src_stride_elems = ld_src_elems;
+    ucfg.dst_stride_elems = pc;
+    ucfg.src_elem_shift = ab_src.elem_shift;
+    ucfg.dst_elem_shift = 0u;
+
+    CachedPipeline cp{};
+    ftq_status st = get_pipeline(ctx, PipelineKey{kPipeF16ToF32Pad, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[3] = {buf_src, buf_dst, ubuf};
+    uint64_t offs[3] = {ab_src.offset, 0ull, 0ull};
+    uint64_t szs[3] = {ab_src.size, dst_bytes, sizeof(ucfg)};
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 3u,
+                          (pc + 63u) / 64u, (batch + 3u) / 4u, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+} // namespace ftq_webgpu_internal
+
+extern "C" {
+
+ftq_status ftq_webgpu_encode_decode_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes,
+    uint32_t decode_flags) {
+    if (!ctx || !w || w->owner != ctx || !enc || !buf_dst) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
+    if ((off_dst & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (check_tensor_overlap(w, buf_dst)) return FTQ_ERROR_INVALID_ARG;
+
+    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(out_cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+    const uint32_t stride_elems = uint32_t(eff_stride / ptrdiff_t(sizeof(float)));
+
+    size_t dst_span = 0u;
+    if (!compute_2d_span(out_rows, out_cols, sizeof(float), eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+    const uint64_t buf_sz = wgpuBufferGetSize(buf_dst);
+    if (off_dst > buf_sz || dst_span > buf_sz - off_dst) return FTQ_ERROR_BUFFER_TOO_SMALL;
+
+    if (!keep_rot && w->signs_out) {
+        // Decode full [pr, pc] into scratch, run column-wise inverse FWHT-128, then copy [out_rows, out_cols].
+        const uint64_t tmp_bytes = uint64_t(w->pr) * uint64_t(w->pc) * sizeof(float);
+        WGPUBuffer tmp = create_buffer(ctx->device, WGPUBufferUsage_Storage, tmp_bytes, nullptr);
+        if (!tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+        st = encode_decode_to_f32_internal(ctx, w, enc, tmp, 0u, w->pc, w->pr, w->pc, false);
+        if (st == FTQ_OK) {
+            st = encode_fwht128_cols_f32(ctx, enc, tmp, 0u, tmp_bytes, w->signs_out, w->pr, w->pc);
+        }
+        if (st == FTQ_OK) {
+            st = encode_f32_strided_pad(ctx, enc, tmp, 0u, w->pc, buf_dst, off_dst, stride_elems,
+                                        out_rows, out_cols, out_cols);
+        }
+        wgpuBufferRelease(tmp);
+        return st;
+    }
+
+    return encode_decode_to_f32_internal(ctx, w, enc, buf_dst, off_dst, stride_elems, out_rows, out_cols, keep_rot);
+}
+
+ftq_status ftq_webgpu_encode_decode_f16(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes,
+    uint32_t decode_flags) {
+    if (!ctx || !w || w->owner != ctx || !enc || !buf_dst) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
+    if ((off_dst & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (check_tensor_overlap(w, buf_dst)) return FTQ_ERROR_INVALID_ARG;
+
+    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(out_cols) * sizeof(uint16_t))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(uint16_t), out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+    const uint32_t stride_elems = uint32_t(eff_stride / ptrdiff_t(sizeof(uint16_t)));
+
+    size_t dst_span = 0u;
+    if (!compute_2d_span(out_rows, out_cols, sizeof(uint16_t), eff_stride, &dst_span)) return FTQ_ERROR_BAD_SHAPE;
+    const uint64_t buf_sz = wgpuBufferGetSize(buf_dst);
+    if (off_dst > buf_sz || dst_span > buf_sz - off_dst) return FTQ_ERROR_BUFFER_TOO_SMALL;
+
+    // Direct race-free stored F16 path when unrotated (or KEEP_ROTATED), 16x16, 4B-aligned offset, and even stride/cols.
+    const bool direct_f16 = !w->is_row_tile && (keep_rot || (!w->signs_in && !w->signs_out)) &&
+                            ((off_dst & 3u) == 0u) && ((stride_elems & 1u) == 0u) && ((out_cols & 1u) == 0u);
+    if (direct_f16) {
+        const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+        AlignedBinding ab_dst{};
+        if (!make_aligned_binding(off_dst, dst_span, buf_sz, align, 2u, &ab_dst)) return FTQ_ERROR_BUFFER_TOO_SMALL;
+        UniformDecodeCfg ucfg{};
+        ucfg.tiles_per_row = w->pc / 16u;
+        ucfg.valid_rows = out_rows;
+        ucfg.valid_cols = out_cols;
+        ucfg.pr = w->pr;
+        ucfg.pc = w->pc;
+        ucfg.out_stride_elems = stride_elems;
+        ucfg.out_elem_shift = ab_dst.elem_shift;
+        ucfg.keep_rotated = 1u;
+        ucfg.lut_shift = lut_shift_for(w->lut_entries);
+        ucfg.lut_mask = w->lut_entries - 1u;
+        CachedPipeline cp{};
+        st = get_pipeline(ctx, PipelineKey{kPipeDecodeF16Stored, 0, 0, 0, 0, 0, 0}, &cp);
+        if (st != FTQ_OK) return st;
+        WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+        if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+        WGPUBuffer bufs[7] = {w->payload, w->row_rates, w->lut_h2, w->scales, ctx->dummy_u32, buf_dst, ubuf};
+        uint64_t offs[7] = {0ull, 0ull, 0ull, 0ull, 0ull, ab_dst.offset, 0ull};
+        uint64_t szs[7] = {w->payload_bytes, w->row_rates_bytes, w->lut_bytes, w->scales_bytes, 16ull, ab_dst.size, sizeof(ucfg)};
+        st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 7u,
+                              (ucfg.tiles_per_row + 7u) / 8u, w->pr / 16u, 1u);
+        wgpuBufferRelease(ubuf);
+        return st;
+    }
+
+    // General path: decode full F32 into scratch (with ROT_IN/ROT_OUT if requested), then race-free pack to F16.
+    const uint32_t dec_rows = (!keep_rot && w->signs_out) ? w->pr : out_rows;
+    const uint32_t dec_cols = (!keep_rot && w->signs_out) ? w->pc : out_cols;
+    const uint64_t tmp_bytes = uint64_t(dec_rows) * uint64_t(dec_cols) * sizeof(float);
+    WGPUBuffer tmp = create_buffer(ctx->device, WGPUBufferUsage_Storage, tmp_bytes, nullptr);
+    if (!tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+    st = encode_decode_to_f32_internal(ctx, w, enc, tmp, 0u, dec_cols, dec_rows, dec_cols, keep_rot);
+    if (st == FTQ_OK && !keep_rot && w->signs_out) {
+        st = encode_fwht128_cols_f32(ctx, enc, tmp, 0u, tmp_bytes, w->signs_out, w->pr, w->pc);
+    }
+    if (st == FTQ_OK) {
+        st = encode_pack_f32_to_f16_strided(
+            ctx, enc, tmp, 0u, tmp_bytes, dec_cols,
+            buf_dst, off_dst, dst_span, stride_elems, out_rows, out_cols);
+    }
+    wgpuBufferRelease(tmp);
+    return st;
+}
+
+ftq_status ftq_webgpu_encode_fwht128_batch_f32(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_data, size_t off_data,
+    uint32_t batch, uint32_t padded_width,
+    WGPUBuffer buf_signs, size_t off_signs, int pre_sign) {
+    return encode_fwht_impl(ctx, enc, buf_data, off_data, batch, padded_width,
+                            buf_signs, off_signs, pre_sign, sizeof(float));
+}
+
+ftq_status ftq_webgpu_encode_fwht128_batch_f16(
+    ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
+    WGPUBuffer buf_data, size_t off_data,
+    uint32_t batch, uint32_t padded_width,
+    WGPUBuffer buf_signs, size_t off_signs, int pre_sign) {
+    return encode_fwht_impl(ctx, enc, buf_data, off_data, batch, padded_width,
+                            buf_signs, off_signs, pre_sign, sizeof(uint16_t));
+}
+
+ftq_status ftq_webgpu_encode_get_rows_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w, WGPUCommandEncoder enc,
+    WGPUBuffer buf_row_ids, size_t off_row_ids, uint32_t n_rows,
+    WGPUBuffer buf_dst, size_t off_dst, ptrdiff_t dst_row_stride_bytes) {
+    if (!ctx || !w || w->owner != ctx || !enc) return FTQ_ERROR_INVALID_ARG;
+    if (!w->is_row_tile && w->signs_out) return FTQ_ERROR_UNSUPPORTED;
+    if (n_rows == 0u) return FTQ_OK;
+    if (!buf_row_ids || !buf_dst) return FTQ_ERROR_INVALID_ARG;
+    if ((off_row_ids & 3u) != 0u || (off_dst & 3u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    if (check_tensor_overlap(w, buf_dst)) return FTQ_ERROR_INVALID_ARG;
+
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), w->fmt.cols, n_rows);
+    if (st != FTQ_OK) return st;
+
+    size_t ids_span = 0u, dst_span = 0u;
+    if (!ftq_internal::safe_mul_size(n_rows, sizeof(int32_t), &ids_span) ||
+        !compute_2d_span(n_rows, w->fmt.cols, sizeof(float), eff_stride, &dst_span)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    const uint64_t ids_buf_sz = wgpuBufferGetSize(buf_row_ids);
+    const uint64_t dst_buf_sz = wgpuBufferGetSize(buf_dst);
+    if (off_row_ids > ids_buf_sz || ids_span > ids_buf_sz - off_row_ids ||
+        off_dst > dst_buf_sz || dst_span > dst_buf_sz - off_dst) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    if (buf_row_ids == buf_dst &&
+        ftq_internal::byte_ranges_overlap(off_row_ids, ids_span, off_dst, dst_span)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
+
+    const uint32_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    AlignedBinding ab_ids{}, ab_dst{};
+    if (!make_aligned_binding(off_row_ids, ids_span, ids_buf_sz, align, 4u, &ab_ids) ||
+        !make_aligned_binding(off_dst, dst_span, dst_buf_sz, align, 4u, &ab_dst)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+
+    UniformGetRowsCfg ucfg{};
+    ucfg.rows = w->fmt.rows;
+    ucfg.cols = w->fmt.cols;
+    ucfg.pc = w->pc;
+    ucfg.nc = w->static_nc;
+    ucfg.fb = w->static_fb;
+    ucfg.tile_bytes = w->row_tile_bytes;
+    ucfg.fine_delta = w->row_tile_delta;
+    ucfg.lut_shift = lut_shift_for(w->lut_entries);
+    ucfg.lut_mask = w->lut_entries - 1u;
+    ucfg.rot_in = w->signs_in ? 1u : 0u;
+    ucfg.dst_stride_elems = uint32_t(eff_stride / ptrdiff_t(sizeof(float)));
+    ucfg.n_rows_gather = n_rows;
+    ucfg.ids_word_shift = ab_ids.elem_shift;
+    ucfg.dst_word_shift = ab_dst.elem_shift;
+
+    const bool use_sg = w->is_row_tile && decode_use_subgroups(ctx);
+    const uint32_t kind = w->is_row_tile
+        ? (use_sg ? kPipeGetRowsRowTileF32Sg : kPipeGetRowsRowTileF32)
+        : kPipeGetRowsTile16F32;
+    CachedPipeline cp{};
+    st = get_pipeline(ctx, PipelineKey{kind, 0, 0, 0, 0, 0, 0}, &cp);
+    if (st != FTQ_OK) return st;
+    WGPUBuffer ubuf = create_uniform_buffer(ctx->device, ucfg);
+    if (!ubuf) return FTQ_ERROR_OUT_OF_MEMORY;
+
+    WGPUBuffer bufs[8] = {
+        w->payload,
+        w->row_rates ? w->row_rates : ctx->dummy_u32,
+        w->lut_h2,
+        w->scales,
+        w->signs_in ? w->signs_in : ctx->dummy_u32,
+        buf_row_ids,
+        buf_dst,
+        ubuf,
+    };
+    uint64_t offs[8] = {0ull, 0ull, 0ull, 0ull, 0ull, ab_ids.offset, ab_dst.offset, 0ull};
+    uint64_t szs[8] = {
+        w->payload_bytes,
+        w->row_rates ? w->row_rates_bytes : 16ull,
+        w->lut_bytes,
+        w->scales_bytes,
+        w->signs_in ? ((w->signs_in_bytes + 3ull) & ~3ull) : 16ull,
+        ab_ids.size,
+        ab_dst.size,
+        sizeof(ucfg),
+    };
+    const uint32_t gx = w->is_row_tile ? (w->pc / FTQ_ROW_TILE_COLS) : ((w->pc + 127u) / 128u);
+    const uint32_t gy = (n_rows + 3u) / 4u;
+    st = dispatch_compute(ctx->device, enc, cp, bufs, offs, szs, 8u, gx, gy, 1u);
+    wgpuBufferRelease(ubuf);
+    return st;
+}
+
+/* ---------- Synchronous Wrappers ---------- */
+
+ftq_status ftq_webgpu_decode_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w,
+    float *dst, ptrdiff_t dst_row_stride_bytes, uint32_t decode_flags) {
+    if (!ctx || !w || w->owner != ctx || !dst) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
+
+    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(out_cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+
+    const uint64_t tight_bytes = uint64_t(out_rows) * uint64_t(out_cols) * sizeof(float);
+    WGPUBuffer gpu_out = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, tight_bytes, nullptr);
+    WGPUBuffer staging = create_buffer(ctx->device, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, tight_bytes, nullptr);
+    if (!gpu_out || !staging) {
+        if (gpu_out) wgpuBufferRelease(gpu_out);
+        if (staging) wgpuBufferRelease(staging);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
+    st = ftq_webgpu_encode_decode_f32(ctx, w, enc, gpu_out, 0u, 0, decode_flags);
+    if (st == FTQ_OK) {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, gpu_out, 0u, staging, 0u, (tight_bytes + 3ull) & ~3ull);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    wgpuCommandEncoderRelease(enc);
+
+    if (st == FTQ_OK) {
+        if (eff_stride == ptrdiff_t(size_t(out_cols) * sizeof(float))) {
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), dst);
+        } else {
+            std::vector<float> tmp(size_t(out_rows) * size_t(out_cols));
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), tmp.data());
+            if (st == FTQ_OK) {
+                auto *d8 = reinterpret_cast<uint8_t *>(dst);
+                for (uint32_t r = 0u; r < out_rows; ++r) {
+                    std::memcpy(d8 + size_t(r) * size_t(eff_stride),
+                                tmp.data() + size_t(r) * out_cols, size_t(out_cols) * sizeof(float));
+                }
+            }
+        }
+    }
+    wgpuBufferRelease(gpu_out);
+    wgpuBufferRelease(staging);
+    return st;
+}
+
+ftq_status ftq_webgpu_decode_f16(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w,
+    uint16_t *dst, ptrdiff_t dst_row_stride_bytes, uint32_t decode_flags) {
+    if (!ctx || !w || w->owner != ctx || !dst) return FTQ_ERROR_INVALID_ARG;
+    if ((decode_flags & ~(FTQ_DECODE_KEEP_ROTATED | FTQ_DECODE_PADDED)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    const bool keep_rot = (decode_flags & FTQ_DECODE_KEEP_ROTATED) != 0u;
+    const bool padded = (decode_flags & FTQ_DECODE_PADDED) != 0u;
+    if (padded && !keep_rot) return FTQ_ERROR_INVALID_ARG;
+
+    const uint32_t out_rows = padded ? w->pr : w->fmt.rows;
+    const uint32_t out_cols = padded ? w->pc : w->fmt.cols;
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(out_cols) * sizeof(uint16_t))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(uint16_t), out_cols, out_rows);
+    if (st != FTQ_OK) return st;
+
+    const uint64_t tight_bytes = uint64_t(out_rows) * uint64_t(out_cols) * sizeof(uint16_t);
+    const uint64_t aligned_bytes = (tight_bytes + 3ull) & ~3ull;
+    WGPUBuffer gpu_out = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, aligned_bytes, nullptr);
+    WGPUBuffer staging = create_buffer(ctx->device, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, aligned_bytes, nullptr);
+    if (!gpu_out || !staging) {
+        if (gpu_out) wgpuBufferRelease(gpu_out);
+        if (staging) wgpuBufferRelease(staging);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
+    st = ftq_webgpu_encode_decode_f16(ctx, w, enc, gpu_out, 0u, 0, decode_flags);
+    if (st == FTQ_OK) {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, gpu_out, 0u, staging, 0u, aligned_bytes);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    wgpuCommandEncoderRelease(enc);
+
+    if (st == FTQ_OK) {
+        if (eff_stride == ptrdiff_t(size_t(out_cols) * sizeof(uint16_t))) {
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), dst);
+        } else {
+            std::vector<uint16_t> tmp(size_t(out_rows) * size_t(out_cols));
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), tmp.data());
+            if (st == FTQ_OK) {
+                auto *d8 = reinterpret_cast<uint8_t *>(dst);
+                for (uint32_t r = 0u; r < out_rows; ++r) {
+                    std::memcpy(d8 + size_t(r) * size_t(eff_stride),
+                                tmp.data() + size_t(r) * out_cols, size_t(out_cols) * sizeof(uint16_t));
+                }
+            }
+        }
+    }
+    wgpuBufferRelease(gpu_out);
+    wgpuBufferRelease(staging);
+    return st;
+}
+
+ftq_status ftq_webgpu_fwht128_batch_f32(
+    ftq_webgpu_ctx *ctx, float *data, uint32_t batch, uint32_t padded_width,
+    const uint8_t *packed_signs, int pre_sign) {
+    if (!ctx || !data) return FTQ_ERROR_INVALID_ARG;
+    if (padded_width == 0u || (padded_width & 127u) != 0u) return FTQ_ERROR_BAD_SHAPE;
+    if (batch == 0u) return FTQ_OK;
+    const uint64_t bytes = uint64_t(batch) * uint64_t(padded_width) * sizeof(float);
+    WGPUBuffer gpu = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, bytes, data);
+    WGPUBuffer staging = create_buffer(ctx->device, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, bytes, nullptr);
+    WGPUBuffer sb = packed_signs ? create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, padded_width / 8u, packed_signs) : nullptr;
+    if (!gpu || !staging || (packed_signs && !sb)) {
+        if (gpu) wgpuBufferRelease(gpu);
+        if (staging) wgpuBufferRelease(staging);
+        if (sb) wgpuBufferRelease(sb);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
+    ftq_status st = ftq_webgpu_encode_fwht128_batch_f32(ctx, enc, gpu, 0u, batch, padded_width, sb, 0u, pre_sign);
+    if (st == FTQ_OK) {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, gpu, 0u, staging, 0u, bytes);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    wgpuCommandEncoderRelease(enc);
+    if (st == FTQ_OK) st = provider_map_read_sync(ctx->device, staging, 0u, size_t(bytes), data);
+    wgpuBufferRelease(gpu);
+    wgpuBufferRelease(staging);
+    if (sb) wgpuBufferRelease(sb);
+    return st;
+}
+
+ftq_status ftq_webgpu_fwht128_batch_f16(
+    ftq_webgpu_ctx *ctx, uint16_t *data, uint32_t batch, uint32_t padded_width,
+    const uint8_t *packed_signs, int pre_sign) {
+    if (!ctx || !data) return FTQ_ERROR_INVALID_ARG;
+    if (padded_width == 0u || (padded_width & 127u) != 0u) return FTQ_ERROR_BAD_SHAPE;
+    if (batch == 0u) return FTQ_OK;
+    const uint64_t bytes = uint64_t(batch) * uint64_t(padded_width) * sizeof(uint16_t);
+    WGPUBuffer gpu = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, bytes, data);
+    WGPUBuffer staging = create_buffer(ctx->device, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, bytes, nullptr);
+    WGPUBuffer sb = packed_signs ? create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, padded_width / 8u, packed_signs) : nullptr;
+    if (!gpu || !staging || (packed_signs && !sb)) {
+        if (gpu) wgpuBufferRelease(gpu);
+        if (staging) wgpuBufferRelease(staging);
+        if (sb) wgpuBufferRelease(sb);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
+    ftq_status st = ftq_webgpu_encode_fwht128_batch_f16(ctx, enc, gpu, 0u, batch, padded_width, sb, 0u, pre_sign);
+    if (st == FTQ_OK) {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, gpu, 0u, staging, 0u, bytes);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    wgpuCommandEncoderRelease(enc);
+    if (st == FTQ_OK) st = provider_map_read_sync(ctx->device, staging, 0u, size_t(bytes), data);
+    wgpuBufferRelease(gpu);
+    wgpuBufferRelease(staging);
+    if (sb) wgpuBufferRelease(sb);
+    return st;
+}
+
+ftq_status ftq_webgpu_get_rows_f32(
+    ftq_webgpu_ctx *ctx, const ftq_webgpu_tensor *w,
+    const int32_t *row_ids, uint32_t n_rows,
+    float *dst, ptrdiff_t dst_row_stride_bytes) {
+    if (!ctx || !w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
+    if (!w->is_row_tile && w->signs_out) return FTQ_ERROR_UNSUPPORTED;
+    if (n_rows == 0u) return FTQ_OK;
+    if (!row_ids || !dst) return FTQ_ERROR_INVALID_ARG;
+
+    const ptrdiff_t eff_stride = (dst_row_stride_bytes == 0)
+        ? ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))
+        : dst_row_stride_bytes;
+    ftq_status st = ftq_internal::validate_row_stride_bytes(eff_stride, sizeof(float), w->fmt.cols, n_rows);
+    if (st != FTQ_OK) return st;
+
+    const uint64_t ids_bytes = uint64_t(n_rows) * sizeof(int32_t);
+    const uint64_t tight_bytes = uint64_t(n_rows) * uint64_t(w->fmt.cols) * sizeof(float);
+    WGPUBuffer b_ids = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, ids_bytes, row_ids);
+    WGPUBuffer b_dst = create_buffer(ctx->device, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, tight_bytes, nullptr);
+    WGPUBuffer staging = create_buffer(ctx->device, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, tight_bytes, nullptr);
+    if (!b_ids || !b_dst || !staging) {
+        if (b_ids) wgpuBufferRelease(b_ids);
+        if (b_dst) wgpuBufferRelease(b_dst);
+        if (staging) wgpuBufferRelease(staging);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx->device, nullptr);
+    st = ftq_webgpu_encode_get_rows_f32(ctx, w, enc, b_ids, 0u, n_rows, b_dst, 0u, 0);
+    if (st == FTQ_OK) {
+        wgpuCommandEncoderCopyBufferToBuffer(enc, b_dst, 0u, staging, 0u, tight_bytes);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        st = provider_submit_and_wait(ctx->device, ctx->queue, cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+    wgpuCommandEncoderRelease(enc);
+
+    if (st == FTQ_OK) {
+        if (eff_stride == ptrdiff_t(size_t(w->fmt.cols) * sizeof(float))) {
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), dst);
+        } else {
+            std::vector<float> tmp(size_t(n_rows) * size_t(w->fmt.cols));
+            st = provider_map_read_sync(ctx->device, staging, 0u, size_t(tight_bytes), tmp.data());
+            if (st == FTQ_OK) {
+                auto *d8 = reinterpret_cast<uint8_t *>(dst);
+                for (uint32_t r = 0u; r < n_rows; ++r) {
+                    std::memcpy(d8 + size_t(r) * size_t(eff_stride),
+                                tmp.data() + size_t(r) * w->fmt.cols, size_t(w->fmt.cols) * sizeof(float));
+                }
+            }
+        }
+    }
+    wgpuBufferRelease(b_ids);
+    wgpuBufferRelease(b_dst);
+    wgpuBufferRelease(staging);
+    return st;
+}
+
+} // extern "C"

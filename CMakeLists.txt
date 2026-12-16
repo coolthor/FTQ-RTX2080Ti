@@ -18,6 +18,9 @@ option(FTQ_BUILD_TESTS  "Build unit tests" ON)
 option(FTQ_BUILD_TOOLS  "Build ftq-cli tool" ON)
 option(FTQ_ENABLE_METAL "Build Metal backend (macOS Apple Silicon)" ${FTQ_DEFAULT_METAL})
 option(FTQ_ENABLE_CUDA  "Build CUDA backend (NVIDIA GPU)" OFF)
+option(FTQ_ENABLE_WEBGPU "Build WebGPU backend (wgpu-native / Dawn)" OFF)
+set(FTQ_WEBGPU_PROVIDER "wgpu-native" CACHE STRING "WebGPU C ABI provider (wgpu-native)")
+set(FTQ_WEBGPU_ROOT "" CACHE PATH "Root directory of the WebGPU SDK (include/webgpu, lib)")
 option(FTQ_VERIFY_I8_OVERFLOW "Scan tensor payloads on load to verify reconstructed INT8 values fit in [-127, 127] when fine_bits >= 1 permits theoretical overflow" OFF)
 option(FTQ_CUDA_LINEINFO "Generate CUDA device line info (-lineinfo)" ON)
 
@@ -251,6 +254,95 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
     target_link_libraries(ftq_cuda PRIVATE ${FTQ_GPU_LINK_TARGET})
 endif()
 
+# Optional WebGPU Backend
+if(FTQ_ENABLE_WEBGPU AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/ftq_webgpu_context.cpp")
+    if(NOT FTQ_WEBGPU_PROVIDER STREQUAL "wgpu-native")
+        message(FATAL_ERROR "Unsupported FTQ_WEBGPU_PROVIDER='${FTQ_WEBGPU_PROVIDER}' (expected 'wgpu-native')")
+    endif()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+    set(_ftq_webgpu_hints)
+    if(FTQ_WEBGPU_ROOT)
+        list(APPEND _ftq_webgpu_hints "${FTQ_WEBGPU_ROOT}")
+    endif()
+    if(DEFINED ENV{FTQ_WEBGPU_ROOT} AND NOT "$ENV{FTQ_WEBGPU_ROOT}" STREQUAL "")
+        list(APPEND _ftq_webgpu_hints "$ENV{FTQ_WEBGPU_ROOT}")
+    endif()
+    if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+        list(APPEND _ftq_webgpu_hints
+            "$ENV{HOME}/.local/wgpu-native/v29.0.1.1"
+            "$ENV{HOME}/.local/wgpu-native")
+    endif()
+
+    find_path(FTQ_WEBGPU_INCLUDE_DIR
+        NAMES webgpu/webgpu.h
+        HINTS ${_ftq_webgpu_hints}
+        PATH_SUFFIXES include
+    )
+    find_library(FTQ_WEBGPU_LIBRARY
+        NAMES wgpu_native
+        HINTS ${_ftq_webgpu_hints}
+        PATH_SUFFIXES lib lib64
+    )
+    if(NOT FTQ_WEBGPU_INCLUDE_DIR OR NOT FTQ_WEBGPU_LIBRARY)
+        message(FATAL_ERROR "FTQ_ENABLE_WEBGPU=ON but wgpu-native was not found. Set -DFTQ_WEBGPU_ROOT=<sdk-dir>.")
+    endif()
+    get_filename_component(FTQ_WEBGPU_LIB_DIR "${FTQ_WEBGPU_LIBRARY}" DIRECTORY)
+
+    set(FTQ_WGSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/shaders")
+    set(FTQ_WGSL_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/webgpu_generated")
+    set(FTQ_WGSL_HEADER "${FTQ_WGSL_GEN_DIR}/ftq_wgsl_shaders.hpp")
+    file(GLOB FTQ_WGSL_FILES CONFIGURE_DEPENDS "${FTQ_WGSL_DIR}/*.wgsl")
+    add_custom_command(
+        OUTPUT "${FTQ_WGSL_HEADER}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${FTQ_WGSL_GEN_DIR}"
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/embed_wgsl.py"
+            --input_dir "${FTQ_WGSL_DIR}"
+            --output_file "${FTQ_WGSL_HEADER}"
+        DEPENDS ${FTQ_WGSL_FILES} "${CMAKE_CURRENT_SOURCE_DIR}/src/webgpu/embed_wgsl.py"
+        COMMENT "Embedding FTQ WGSL shaders into ftq_wgsl_shaders.hpp"
+        VERBATIM
+    )
+    add_custom_target(ftq_webgpu_shaders DEPENDS "${FTQ_WGSL_HEADER}")
+
+    set(FTQ_WEBGPU_SOURCES
+        src/webgpu/ftq_webgpu_provider_wgpu.cpp
+        src/webgpu/ftq_webgpu_context.cpp
+        src/webgpu/ftq_webgpu_decode.cpp
+        src/webgpu/ftq_webgpu_gemm.cpp
+        src/webgpu/ftq_webgpu_epilogue.cpp
+        "${FTQ_WGSL_HEADER}"
+    )
+    add_library(ftq_webgpu SHARED ${FTQ_WEBGPU_SOURCES})
+    add_dependencies(ftq_webgpu ftq_webgpu_shaders)
+    set_target_properties(ftq_webgpu PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 1
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        BUILD_RPATH "${FTQ_WEBGPU_LIB_DIR}"
+        INSTALL_RPATH "${FTQ_LIB_INSTALL_RPATH};${FTQ_WEBGPU_LIB_DIR}"
+    )
+    ftq_apply_warn_flags(ftq_webgpu)
+    target_include_directories(ftq_webgpu
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+            "${FTQ_WEBGPU_INCLUDE_DIR}"
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+            "${FTQ_WGSL_GEN_DIR}"
+    )
+    target_compile_definitions(ftq_webgpu
+        PRIVATE FTQ_BUILDING_WEBGPU_DLL
+        INTERFACE $<$<BOOL:${WIN32}>:FTQ_USING_WEBGPU_DLL>
+    )
+    target_link_libraries(ftq_webgpu PRIVATE ${FTQ_GPU_LINK_TARGET} Threads::Threads "${FTQ_WEBGPU_LIBRARY}")
+    if(APPLE)
+        target_link_libraries(ftq_webgpu PRIVATE "-framework Foundation" "-framework Metal" "-framework QuartzCore")
+    endif()
+endif()
+
 if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_cli.cpp")
     add_executable(ftq-cli tools/ftq_cli.cpp)
     ftq_apply_warn_flags(ftq-cli)
@@ -284,6 +376,34 @@ if(FTQ_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench.cpp")
         target_compile_definitions(ftq-bench PRIVATE FTQ_BENCH_HAS_CUDA=1)
         target_compile_options(ftq-bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
         target_link_libraries(ftq-bench PRIVATE ftq_cuda)
+    endif()
+endif()
+
+if(FTQ_BUILD_TOOLS AND TARGET ftq_webgpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench_webgpu.cpp")
+    set(FTQ_BENCH_WEBGPU_SOURCES tools/ftq_bench_webgpu.cpp)
+    if(TARGET ftq_metal AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench_webgpu_metal.mm")
+        list(APPEND FTQ_BENCH_WEBGPU_SOURCES tools/ftq_bench_webgpu_metal.mm)
+    endif()
+    if(TARGET ftq_cuda AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/ftq_bench_webgpu_cuda.cu")
+        list(APPEND FTQ_BENCH_WEBGPU_SOURCES tools/ftq_bench_webgpu_cuda.cu)
+    endif()
+    add_executable(ftq-bench-webgpu ${FTQ_BENCH_WEBGPU_SOURCES})
+    ftq_apply_warn_flags(ftq-bench-webgpu)
+    set_target_properties(ftq-bench-webgpu PROPERTIES
+        BUILD_RPATH "${FTQ_WEBGPU_LIB_DIR}"
+        INSTALL_RPATH "${FTQ_BIN_INSTALL_RPATH};${FTQ_WEBGPU_LIB_DIR}"
+    )
+    target_include_directories(ftq-bench-webgpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(ftq-bench-webgpu PRIVATE ${FTQ_LINK_TARGET} ftq_webgpu "${FTQ_WEBGPU_LIBRARY}" Threads::Threads)
+    if(TARGET ftq_metal)
+        target_compile_definitions(ftq-bench-webgpu PRIVATE FTQ_BENCH_HAS_METAL=1)
+        target_compile_options(ftq-bench-webgpu PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+        target_link_libraries(ftq-bench-webgpu PRIVATE ftq_metal "-framework Foundation" "-framework Metal")
+    endif()
+    if(TARGET ftq_cuda)
+        target_compile_definitions(ftq-bench-webgpu PRIVATE FTQ_BENCH_HAS_CUDA=1)
+        target_compile_options(ftq-bench-webgpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+        target_link_libraries(ftq-bench-webgpu PRIVATE ftq_cuda)
     endif()
 endif()
 
@@ -357,6 +477,20 @@ if(FTQ_BUILD_TESTS)
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
     endif()
+    if(TARGET ftq_webgpu AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/webgpu/test_webgpu.cpp")
+        ftq_add_test_suite_obj(ftq_test_webgpu_obj tests/webgpu/test_webgpu.cpp)
+        target_link_libraries(ftq_test_webgpu_obj PRIVATE ftq_webgpu)
+        ftq_add_ctest_suite(test_ftq_webgpu ftq_test_webgpu_suite ftq_test_webgpu_obj ftq_webgpu "${FTQ_WEBGPU_LIBRARY}")
+        set_target_properties(test_ftq_webgpu PROPERTIES
+            BUILD_RPATH "${FTQ_WEBGPU_LIB_DIR}"
+        )
+        list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_webgpu_obj>)
+        target_compile_definitions(test_ftq PRIVATE FTQ_WITH_WEBGPU=1)
+        target_link_libraries(test_ftq PRIVATE ftq_webgpu "${FTQ_WEBGPU_LIBRARY}")
+        set_target_properties(test_ftq PROPERTIES
+            BUILD_RPATH "${FTQ_WEBGPU_LIB_DIR}"
+        )
+    endif()
     target_sources(test_ftq PRIVATE ${FTQ_TEST_OBJECTS})
 
     set_tests_properties(test_ftq_cpu_codec PROPERTIES LABELS "cpu;smoke;full")
@@ -393,12 +527,28 @@ if(FTQ_BUILD_TESTS)
         )
     endif()
 
+    if(TARGET test_ftq_webgpu)
+        set_tests_properties(test_ftq_webgpu PROPERTIES
+            LABELS "webgpu;full"
+            RESOURCE_LOCK gpu
+        )
+        add_test(NAME test_ftq_webgpu_smoke COMMAND test_ftq_webgpu)
+        set_tests_properties(test_ftq_webgpu_smoke PROPERTIES
+            LABELS "webgpu;smoke"
+            ENVIRONMENT "FTQ_WEBGPU_SECTION=smoke"
+            RESOURCE_LOCK gpu
+        )
+    endif()
+
     add_custom_target(ftq_smoke DEPENDS test_ftq_cpu_codec)
     if(TARGET test_ftq_cuda_core)
         add_dependencies(ftq_smoke test_ftq_cuda_core)
     endif()
     if(TARGET test_ftq_metal)
         add_dependencies(ftq_smoke test_ftq_metal)
+    endif()
+    if(TARGET test_ftq_webgpu)
+        add_dependencies(ftq_smoke test_ftq_webgpu)
     endif()
 endif()
 
@@ -414,6 +564,9 @@ if(TARGET ftq_metal)
 endif()
 if(TARGET ftq_cuda)
     list(APPEND FTQ_INSTALL_TARGETS ftq_cuda)
+endif()
+if(TARGET ftq_webgpu)
+    list(APPEND FTQ_INSTALL_TARGETS ftq_webgpu)
 endif()
 if(TARGET ftq-cli)
     list(APPEND FTQ_INSTALL_TARGETS ftq-cli)
