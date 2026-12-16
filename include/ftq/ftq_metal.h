@@ -94,7 +94,8 @@ FTQ_API ftq_status ftq_metal_encode_gemm_f32(ftq_metal_ctx *ctx, const ftq_metal
  * Contract mirrors ftq_gemm_f32_with_epilogue / ftq_epilogue_desc (64B POD): epilogue == NULL delegates to
  * ftq_metal_encode_gemm_f32 (w_gate / bias / gate_bias buffers must then be NULL). Bias buffers are
  * float32 MTLBuffers (NULL with offset 0 when the matching kind is FTQ_BIAS_NONE); FTQ_BIAS_FULL may
- * alias y only as an exact in-place residual (same buffer/offset/stride, FTQ_GLU_NONE). */
+ * alias y for an exact in-place residual or external up (same buffer/offset/stride,
+ * FTQ_GLU_NONE or FTQ_EPILOGUE_EXT_UP). */
 FTQ_API ftq_status ftq_metal_encode_gemm_f32_with_epilogue(
     ftq_metal_ctx *ctx, const ftq_metal_tensor *w, const ftq_metal_tensor *w_gate,
     void *mtl_cmd_buf, uint32_t batch,
@@ -224,7 +225,10 @@ FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
  * probs layout is [n_tokens, top_k] FP32 (0 strides mean tight: slot=4B, token=top_k*slot).
  * Optional residual layout is [n_tokens, rows] FP32 (mtl_buf_residual == NULL disables residual add; off/stride must be 0).
  * Missing experts (id < 0 or unmapped slot) contribute 0.0f.
- * Returns FTQ_ERROR_UNSUPPORTED for rotated tables or multi-LUT tables requiring TG LUT copy. */
+ * The output has no slot axis. Both desc y strides must be zero and FTQ_MOE_SKIP_MISSING is unsupported.
+ * Requires unrotated, uniform fixed rate and LUT size, with a half2 LUT pool <= 65536 bytes.
+ * For fine_bits 2, 3, 5 or 6 all experts must share a single built-in LUT.
+ * Unsupported table layouts return FTQ_ERROR_UNSUPPORTED. */
 FTQ_API ftq_status ftq_metal_encode_moe_gemm_f32_weighted_reduce(
     ftq_metal_ctx *ctx,
     const ftq_metal_moe_table *tbl,

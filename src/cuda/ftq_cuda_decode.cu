@@ -1368,6 +1368,12 @@ ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
     return launch_gemv_impl(v, pr, x, nx, y, ny, stream, sm_count);
 }
 
+ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
+                       uint16_t *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count) {
+    return launch_gemv_impl(v, pr, x, nx, y, ny, stream, sm_count);
+}
+
 ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
                        uint16_t *y, unsigned ny, cudaStream_t stream,
                        unsigned sm_count) {

@@ -297,7 +297,10 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
  * Optional d_residual layout is [n_tokens, rows] FP32 (NULL disables residual add; stride must be 0).
  * Missing experts (id < 0 or unmapped slot) contribute 0.0f.
  * desc->y_slot_stride_bytes and desc->y_token_stride_bytes must be 0.
- * Returns FTQ_ERROR_UNSUPPORTED for rotated, non-FP16-safe, or non-uniform-LUT tables. */
+ * FTQ_MOE_SKIP_MISSING is unsupported because the output has no slot axis.
+ * Requires <= 65535 tokens and unrotated, FP16-MMA-safe experts at one fixed rate,
+ * sharing the same device half2 LUT pointer. Separate copies of identical LUTs
+ * need not qualify. Unsupported layouts return FTQ_ERROR_UNSUPPORTED. */
 FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
     ftq_cuda_ctx *ctx,
     const ftq_cuda_moe_table *tbl,

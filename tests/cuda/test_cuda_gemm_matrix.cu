@@ -672,6 +672,68 @@ int ftq_test_cuda_gemm_matrix(void) {
         }
     }
 
+    /* A valid half input can exceed the half range after input rotation. */
+    bool all_within_tolerance = true;
+    for (uint32_t cols : {128u, 193u}) {
+        constexpr uint32_t rows = 16u;
+        const uint32_t padded_cols = ((cols + 127u) / 128u) * 128u;
+        ftq_tensor w{};
+        ftq_format_init(&w.fmt, rows, cols, 16u);
+        w.fmt.flags = FTQ_FLAG_ROT_IN_128;
+        w.fmt.scale_kind = FTQ_SCALE_FP32;
+        std::vector<uint8_t> payload(rows * padded_cols / 4u, 85u), signs(padded_cols / 8u, 0u);
+        if (cols > 128u) {
+            for (size_t i = 0; i < signs.size(); ++i) signs[i] = (i & 1u) ? 0x3cu : 0xa5u;
+        }
+        std::vector<float> scales(rows, 0.01f), x(cols);
+        w.payload = payload.data();
+        w.payload_bytes = payload.size();
+        w.signs_in = signs.data();
+        w.scales = scales.data();
+        w.scales_bytes = scales.size() * sizeof(float);
+        w.lut = ftq_builtin_lut_resolve(w.fmt.lut_kind, w.fmt.lut_id, w.fmt.lut_version);
+
+        ftq_cuda_tensor *ct = nullptr;
+        CCHECK(ftq_cuda_tensor_create(ctx, &w, &ct) == FTQ_OK, "rotated f16 headroom upload");
+        for (uint32_t batch : {1u, 3u}) {
+            constexpr float amplitudes[] = {8192.0f, 32.0f, -16384.0f};
+            std::vector<uint16_t> hx(batch * cols), hy(batch * rows);
+            std::vector<float> ref(batch * rows);
+            for (uint32_t m = 0u; m < batch; ++m) {
+                for (uint32_t c = 0u; c < cols; ++c) {
+                    const bool flip = (signs[c / 8u] >> (c & 7u)) & 1u;
+                    x[c] = flip ? -amplitudes[m] : amplitudes[m];
+                    hx[m * cols + c] = f32_to_f16(x[c]);
+                }
+                CCHECK(ftq_gemv_f32(&w, x.data(), ref.data() + m * rows, nullptr) == FTQ_OK,
+                       "rotated f16 headroom reference");
+            }
+            uint16_t *dx = nullptr, *dy = nullptr;
+            CCHECK(cudaMalloc(&dx, hx.size() * sizeof(uint16_t)) == cudaSuccess, "rotated f16 headroom dx");
+            CCHECK(cudaMalloc(&dy, hy.size() * sizeof(uint16_t)) == cudaSuccess, "rotated f16 headroom dy");
+            CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream) == cudaSuccess,
+                   "rotated f16 headroom h2d");
+            CCHECK(ftq_cuda_gemm_f16_device(ctx, ct, batch, dx, 0, dy, 0, FTQ_GEMM_DEFAULT, stream) == FTQ_OK,
+                   "rotated f16 headroom gemm");
+            CCHECK(cudaMemcpyAsync(hy.data(), dy, hy.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                   "rotated f16 headroom d2h");
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "rotated f16 headroom sync");
+            cudaFree(dy);
+            cudaFree(dx);
+            for (size_t i = 0; i < hy.size(); ++i) {
+                const float actual = f16_to_f32(hy[i]);
+                const float expected = ref[i];
+                if (std::fabs(double(actual) - expected) <= 0.002 * (1.0 + std::fabs(expected))) continue;
+                std::fprintf(stderr, "rotated f16 cols=%u batch=%u element=%zu actual=%g expected=%g\n",
+                             cols, batch, i, actual, expected);
+                all_within_tolerance = false;
+                break;
+            }
+        }
+        ftq_cuda_tensor_destroy(ct);
+    }
+    CCHECK(all_within_tolerance, "rotated f16 headroom");
+
     cudaStreamDestroy(stream);
     ftq_cuda_destroy(ctx);
     std::printf("[PASS] 7c. CUDA 57-rate x 4-LUT parity, 0x33800000 f32 GEMV, pad-only overflow, custom_safe_lut, mixed var-rate, multi-stream, fused rotated GEMV & Phase-3 gemm_f16 verified\n");

@@ -1867,10 +1867,15 @@ int ftq_test_cuda_moe(void) {
         const uint32_t E_wr = 8u;
         const struct RateCase { uint16_t rate; uint32_t lut; uint32_t R; uint32_t C; uint32_t TK; uint32_t B; uint32_t nx; bool e2s; bool res; bool inplace; bool strided; const char *tag; } wr_cases[] = {
             {16u, FTQ_LUT_INT8_1024, 64u, 256u, 4u, 1u, 1u, false, false, false, false, "wr r16 small splitz null_res"},
+            {17u, FTQ_LUT_INT8_1024, 32u, 128u, 4u, 1u, 1u, false, false, false, false, "wr r17 non Rate20"},
             {22u, FTQ_LUT_INT8_512,  64u, 512u, 8u, 1u, 1u, true,  true,  false, false, "wr r22 lut512 top8 e2s oop_res"},
+            {24u, FTQ_LUT_INT8_1024, 48u, 255u, 2u, 2u, 1u, false, true,  false, false, "wr r24 fb1 tail"},
             {32u, FTQ_LUT_INT8_1024, 64u, 512u, 4u, 3u, 4u, false, true,  true,  true,  "wr r32 M=3 nx4 strided inplace"},
+            {40u, FTQ_LUT_FP16_1024, 48u, 255u, 2u, 2u, 1u, false, true,  false, false, "wr r40 fb3 tail"},
             {44u, FTQ_LUT_FP16_1024, 64u, 256u, 4u, 2u, 1u, true,  true,  false, false, "wr r44 fp16lut M=2"},
             {48u, FTQ_LUT_FP16_1024, 48u, 160u, 2u, 2u, 1u, false, true,  true,  false, "wr r48 top2 generic non32"},
+            {56u, FTQ_LUT_INT8_1024, 32u, 128u, 4u, 1u, 1u, false, false, false, false, "wr r56 fb5"},
+            {64u, FTQ_LUT_FP16_1024, 64u, 256u, 4u, 1u, 1u, false, false, false, false, "wr r64 fb6"},
         };
         for (const auto &rc : wr_cases) {
             std::vector<float> W((size_t)rc.R * rc.C);
@@ -2034,6 +2039,163 @@ int ftq_test_cuda_moe(void) {
             ftq_cuda_moe_table_destroy(tbl_r);
             cudaFree(d_y); cudaFree(d_p); cudaFree(d_x); cudaFree(d_id); cudaFree(d_br);
         }
+    }
+
+    /* Check reductions and ABI handling with deterministic weights. */
+    {
+        constexpr uint32_t rows = 16u, cols = 64u;
+        bool regressions_ok = true;
+        for (uint16_t rate : {16u, 64u}) {
+            ftq_tensor w{};
+            ftq_format_init(&w.fmt, rows, cols, rate);
+            w.fmt.scale_kind = FTQ_SCALE_FP32;
+            std::vector<uint8_t> payload(rows * cols * rate / 64u, 85u);
+            std::vector<float> scales(rows, rate == 16u ? 1e20f : 0.01f);
+            w.payload = payload.data();
+            w.payload_bytes = payload.size();
+            w.scales = scales.data();
+            w.scales_bytes = scales.size() * sizeof(float);
+            w.lut = ftq_builtin_lut_resolve(w.fmt.lut_kind, w.fmt.lut_id, w.fmt.lut_version);
+
+            std::vector<uint8_t> blob;
+            if (serialize_blob(w, blob) != 0) return 1;
+            std::vector<float> x(cols, rate == 64u ? 1e36f : 0.0f);
+            if (rate == 16u) {
+                std::fill_n(x.data(), 16u, 1e20f);
+                std::fill_n(x.data() + 32u, 16u, -1e20f);
+            }
+            std::vector<float> weights(rows * cols);
+            CCHECK(ftq_decode_f32(&w, 0u, 0u, weights.data(), cols * sizeof(float), 0u, nullptr) == FTQ_OK,
+                   "wr extremes reference");
+
+            uint8_t *db = nullptr;
+            float *dx = nullptr, *dy = nullptr, *dp = nullptr;
+            int32_t *di = nullptr;
+            const float probs[] = {1.0f, 1.0f};
+            const int32_t ids[] = {0, -1};
+            CCHECK(cudaMalloc(&db, blob.size()) == cudaSuccess, "wr extremes db");
+            CCHECK(cudaMalloc(&dx, 2u * cols * sizeof(float)) == cudaSuccess, "wr extremes dx");
+            CCHECK(cudaMalloc(&dy, 2u * rows * sizeof(float)) == cudaSuccess, "wr extremes dy");
+            CCHECK(cudaMalloc(&dp, sizeof(probs)) == cudaSuccess, "wr extremes dp");
+            CCHECK(cudaMalloc(&di, sizeof(ids)) == cudaSuccess, "wr extremes di");
+            CCHECK(cudaMemcpy(db, blob.data(), blob.size(), cudaMemcpyHostToDevice) == cudaSuccess, "wr extremes blob");
+            CCHECK(cudaMemcpy(dx, x.data(), cols * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "wr extremes x");
+            CCHECK(cudaMemcpy(dp, probs, sizeof(probs), cudaMemcpyHostToDevice) == cudaSuccess, "wr extremes probs");
+            CCHECK(cudaMemcpy(di, ids, sizeof(ids), cudaMemcpyHostToDevice) == cudaSuccess, "wr extremes ids");
+            ftq_cuda_moe_table *tbl = nullptr;
+            CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, 1u, blob.data(), db, 0u, &tbl) == FTQ_OK, "wr extremes table");
+
+            ftq_moe_gemm_desc desc;
+            ftq_moe_gemm_desc_init(&desc);
+            desc.n_tokens = desc.n_x_slots = 1u;
+            for (uint32_t top_k : {1u, 2u}) {
+                desc.top_k = top_k;
+                CCHECK(ftq_cuda_moe_gemm_f32_weighted_reduce(
+                           ctx, tbl, &desc, di, nullptr, dx, dp, 0u, 0u, nullptr, 0u, dy, 0u, stream) == FTQ_OK,
+                       "wr extremes launch");
+                float result[rows];
+                CCHECK(cudaMemcpyAsync(result, dy, sizeof(result), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                       "wr extremes d2h");
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wr extremes sync");
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    double ref = 0.0;
+                    for (uint32_t c = 0u; c < cols; ++c) ref += double(weights[r * cols + c]) * double(x[c]);
+                    if (!(std::fabs(double(result[r]) - ref) <= 0.001 * (1.0 + std::fabs(ref)))) {
+                        std::fprintf(stderr, "wr extremes rate=%u top_k=%u row=%u actual=%g expected=%g\n",
+                                     unsigned(rate), top_k, r, double(result[r]), ref);
+                        regressions_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            desc.flags = FTQ_MOE_SKIP_MISSING;
+            const ftq_status skip_st = ftq_cuda_moe_gemm_f32_weighted_reduce(
+                ctx, tbl, &desc, di, nullptr, dx, dp, 0u, 0u, nullptr, 0u, dy, 0u, stream);
+            if (skip_st != FTQ_ERROR_UNSUPPORTED) {
+                std::fprintf(stderr, "wr skip_missing status=%d expected=%d\n", int(skip_st), int(FTQ_ERROR_UNSUPPORTED));
+                regressions_ok = false;
+            }
+            CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wr skip_missing sync");
+
+            if (rate == 16u) {
+                /* Opposite expert contributions each exceed FP32, but cancel across SplitZ CTAs. */
+                std::vector<float> opposing_x(2u * cols, 1e20f);
+                std::fill_n(opposing_x.data() + cols, cols, -1e20f);
+                const int32_t opposing_ids[] = {0, 0};
+                CCHECK(cudaMemcpy(dx, opposing_x.data(), opposing_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "wr opposing x");
+                CCHECK(cudaMemcpy(di, opposing_ids, sizeof(opposing_ids), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "wr opposing ids");
+                desc.flags = FTQ_GEMM_DEFAULT;
+                desc.n_x_slots = 2u;
+                std::vector<float> residual(rows, 1.25f);
+                CCHECK(cudaMemcpy(dy + rows, residual.data(), rows * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "wr opposing residual");
+                for (bool has_residual : {false, true}) {
+                    CCHECK(ftq_cuda_moe_gemm_f32_weighted_reduce(
+                               ctx, tbl, &desc, di, nullptr, dx, dp, 0u, 0u, has_residual ? dy + rows : nullptr, 0u,
+                               dy, 0u, stream) == FTQ_OK, "wr opposing launch");
+                    float opposing[rows];
+                    CCHECK(cudaMemcpyAsync(opposing, dy, sizeof(opposing), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                           "wr opposing d2h");
+                    CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "wr opposing sync");
+                    const float expected = has_residual ? residual[0] : 0.0f;
+                    for (uint32_t r = 0u; r < rows; ++r) {
+                        if (opposing[r] == expected) continue;
+                        std::fprintf(stderr, "wr opposing row=%u actual=%g expected=%g\n", r, double(opposing[r]), expected);
+                        regressions_ok = false;
+                        break;
+                    }
+                }
+
+                /* One short, ordinary input with a zero-extended routing descriptor. Output aliases activation
+                 * to force the epilogue fallback through its internal copy of the routing descriptor. */
+                std::fill(x.begin(), x.end(), 0.0f);
+                CCHECK(cudaMemcpy(dx, x.data(), cols * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess,
+                       "moe extended fallback x");
+                struct ExtendedDesc { ftq_moe_gemm_desc d; uint8_t tail[256]; } ext{};
+                ftq_moe_gemm_desc_init(&ext.d);
+                ext.d.struct_size = sizeof(ext);
+                ext.d.n_tokens = ext.d.top_k = ext.d.n_x_slots = 1u;
+                ftq_epilogue_desc ep;
+                ftq_epilogue_desc_init(&ep);
+                ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP;
+                ep.glu_op = FTQ_GLU_SWIGLU;
+                const ftq_status ext_st = ftq_cuda_moe_gemm_f32_device_with_epilogue(
+                    ctx, tbl, nullptr, &ext.d, di, nullptr, dx, nullptr, nullptr, &ep, dx, stream);
+                if (ext_st != FTQ_OK) {
+                    std::fprintf(stderr, "moe extended fallback status=%d expected=%d\n", int(ext_st), int(FTQ_OK));
+                    regressions_ok = false;
+                }
+                CCHECK(cudaStreamSynchronize(stream) == cudaSuccess, "moe extended fallback sync");
+            }
+
+            ftq_cuda_moe_table_destroy(tbl);
+            cudaFree(db);
+            if (rate == 16u) {
+                ftq_row_meta row_meta{};
+                row_meta.rate_q3 = rate;
+                w.fmt.flags = FTQ_FLAG_VAR_RATE;
+                w.row_meta = &row_meta;
+                if (serialize_blob(w, blob) != 0) return 1;
+                CCHECK(cudaMalloc(&db, blob.size()) == cudaSuccess, "wr var-rate db");
+                CCHECK(cudaMemcpy(db, blob.data(), blob.size(), cudaMemcpyHostToDevice) == cudaSuccess, "wr var-rate blob");
+                CCHECK(ftq_cuda_moe_table_from_device_blobs(ctx, 1u, blob.data(), db, 0u, &tbl) == FTQ_OK,
+                       "wr var-rate table");
+                desc.flags = FTQ_GEMM_DEFAULT;
+                CCHECK(ftq_cuda_moe_gemm_f32_weighted_reduce(
+                           ctx, tbl, &desc, di, nullptr, dx, dp, 0u, 0u, nullptr, 0u, dy, 0u, stream) == FTQ_ERROR_UNSUPPORTED,
+                       "wr var-rate restriction");
+                ftq_cuda_moe_table_destroy(tbl);
+                cudaFree(db);
+            }
+            cudaFree(di);
+            cudaFree(dp);
+            cudaFree(dy);
+            cudaFree(dx);
+        }
+        CCHECK(regressions_ok, "weighted and epilogue regressions");
     }
 
     cudaStreamDestroy(stream);

@@ -823,8 +823,36 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_glu_kernel(
 
 /* ---------- MoE Weighted Top-K Reduction + Optional Residual Add ---------- */
 
+static __device__ __noinline__ double moe_reduce_wide_dot(
+    const uint32_t *base, const float *x, const uint32_t *lut,
+    unsigned nc, unsigned fb, unsigned tile_words, unsigned tiles, unsigned cols,
+    unsigned k_begin, unsigned k_stride, unsigned lut_shift, unsigned lut_mask, float fine_delta) {
+    const unsigned lane = threadIdx.x & 31u;
+    const double delta = f32_to_f64_ieee(fine_delta);
+    const double center = 0.5 * double((1u << fb) - 1u);
+    double sum = 0.0;
+    for (unsigned first = k_begin; first < tiles; first += k_stride) {
+        const unsigned tc = first + (lane >> 4);
+        unsigned states[8];
+        Planes planes{};
+        load_tile_states_planes<0, -1, false>(base, tile_words, first, tc, tiles, lane, lane & 15u, nc, fb, states, planes);
+        if (tc >= tiles || tc * 16u >= cols) continue;
+        float2 x2[8];
+        load_x2_tile<false>(x + tc * 16u, cols - tc * 16u, x2);
+        #pragma unroll
+        for (unsigned i = 0u; i < 8u; ++i) {
+            const float2 w2 = __half22float2(emit(lut, states[i], lut_shift, lut_mask));
+            const double w0 = double(w2.x) + delta * (double(fine_code(planes, fb, 2u * i)) - center);
+            const double w1 = double(w2.y) + delta * (double(fine_code(planes, fb, 2u * i + 1u)) - center);
+            sum = fma(w0, f32_to_f64_ieee(x2[i].x), sum);
+            sum = fma(w1, f32_to_f64_ieee(x2[i].y), sum);
+        }
+    }
+    return sum + __shfl_xor_sync(full, sum, 16);
+}
+
 template<int NC, int FB, int LutBits, bool FullTile>
-static __device__ __forceinline__ float moe_reduce_slot_dot(
+static __device__ __forceinline__ double moe_reduce_slot_dot(
     unsigned tr, uint32_t t, uint32_t s, uint32_t ks, uint32_t n_ks,
     unsigned lane, unsigned r, unsigned rows, unsigned cols,
     uint32_t n_x_slots, uint32_t max_slots, uint32_t n_logical_experts,
@@ -833,14 +861,18 @@ static __device__ __forceinline__ float moe_reduce_slot_dot(
     const Weights *d_experts, const uint32_t *lut,
     unsigned uniform_lut_shift, unsigned uniform_lut_mask,
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s,
-    const float *d_probs, ptrdiff_t probs_slot_s, ptrdiff_t probs_tok_s) {
+    const float *d_probs, ptrdiff_t probs_slot_s, ptrdiff_t probs_tok_s,
+    const float *&row_scales, float &prob) {
+    row_scales = nullptr;
+    prob = 0.0f;
     const int32_t raw_id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
     const int32_t slot = resolve_moe_slot(raw_id, d_expert_to_slot, n_logical_experts, max_slots, d_slot_valid);
-    if (slot < 0) return 0.0f;
-    const float prob = d_probs[ptrdiff_t(t) * probs_tok_s + ptrdiff_t(s) * probs_slot_s];
-    if (prob == 0.0f) return 0.0f;
+    if (slot < 0) return 0.0;
+    prob = d_probs[ptrdiff_t(t) * probs_tok_s + ptrdiff_t(s) * probs_slot_s];
+    if ((__float_as_uint(prob) << 1u) == 0u) return 0.0;
 
     const Weights we = d_experts[slot];
+    row_scales = we.scales;
     const float *x_ptr = d_x + ptrdiff_t(t) * x_tok_s + ptrdiff_t(s % n_x_slots) * x_slot_s;
     const TileRowRate rate = (FullTile && NC > 0 && FB >= 0)
         ? TileRowRate{size_t(tr) * we.tile_row_pitch_bytes, unsigned(NC), unsigned(FB),
@@ -854,7 +886,7 @@ static __device__ __forceinline__ float moe_reduce_slot_dot(
     const unsigned tiles = we.pc / 16u;
     const unsigned nx = FullTile ? we.pc : cols;
     const uint32_t *base = reinterpret_cast<const uint32_t *>(we.payload + rate.byte_offset);
-
+    const unsigned row = tr * 16u + r;
     float coarse = 0.0f, low = 0.0f, high = 0.0f;
     for (unsigned first = ks * 2u; first < tiles; first += n_ks * 2u) {
         const unsigned tc = first + (lane >> 4);
@@ -869,8 +901,38 @@ static __device__ __forceinline__ float moe_reduce_slot_dot(
     }
     if (fb) coarse += 0.5f * rate.fine_delta * (low + (fb >= 4u ? 16.0f : 4.0f) * high);
     coarse += __shfl_xor_sync(full, coarse, 16);
-    const unsigned row = tr * 16u + r;
-    return (lane < 16u && row < rows) ? (coarse * we.scales[row] * prob) : 0.0f;
+    if (!__any_sync(full, row < rows && !isfinite(coarse))) return double(coarse);
+
+    // The factored fine term (and occasionally the unscaled dot) can overflow for finite activations.
+    // Replay this K slice with centered weights and wider accumulation only for the affected warp.
+    return moe_reduce_wide_dot(base, x_ptr, lut, nc, fb, tw, tiles, nx,
+                               ks * 2u, n_ks * 2u, lut_shift, lut_mask, rate.fine_delta);
+}
+
+static __device__ __forceinline__ double apply_moe_slot_weight(
+    double value, const float *scales, float prob, unsigned row) {
+    return value * (f32_to_f64_ieee(scales[row]) * f32_to_f64_ieee(prob));
+}
+
+template<int H2_WARPS>
+static __device__ __forceinline__ double reduce_weighted_warps(
+    unsigned r, unsigned row, unsigned slot_count,
+    const double (&partials)[H2_WARPS][16],
+    const float *const (&slot_scales)[H2_WARPS], const float (&slot_probs)[H2_WARPS]) {
+    double sum = 0.0;
+    if (slot_count <= unsigned(H2_WARPS)) {
+        // Partial dots for a slot must cancel across K before multiplying by its row scale and probability.
+        for (unsigned s = 0u; s < slot_count; ++s) {
+            if (!slot_scales[s]) continue;
+            double value = 0.0;
+            for (unsigned k = s; k < unsigned(H2_WARPS); k += slot_count) value += partials[k][r];
+            sum += apply_moe_slot_weight(value, slot_scales[s], slot_probs[s], row);
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
+    }
+    return sum;
 }
 
 template<int NC, int FB, int LutBits, bool FullTile, int H2_WARPS, bool SplitZ = false>
@@ -883,12 +945,15 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_weighted_reduce_ker
     const float *d_probs, ptrdiff_t probs_slot_s, ptrdiff_t probs_tok_s,
     const float *d_residual, ptrdiff_t res_row_s,
     float *d_y, ptrdiff_t y_row_s, unsigned rows,
-    float *splitk_partials = nullptr, uint32_t *splitk_counters = nullptr) {
+    double *splitk_partials = nullptr, uint32_t *splitk_counters = nullptr) {
     __shared__ uint4 lut_vectors[FTQ_LUT_MAX_ENTRIES * sizeof(uint32_t) / sizeof(uint4)];
-    __shared__ float partials[H2_WARPS][16];
+    __shared__ double partials[H2_WARPS][16];
+    __shared__ const float *slot_scales[H2_WARPS];
+    __shared__ float slot_probs[H2_WARPS];
 
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u;
     const unsigned tr = blockIdx.x;
+    const unsigned row = tr * 16u + r;
     const uint32_t t = blockIdx.y;
 
     const unsigned eff_lut_bits = (LutBits > 0) ? unsigned(LutBits) : uniform_lut_bits;
@@ -901,47 +966,49 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_weighted_reduce_ker
     const unsigned u_lut_mask = (1u << eff_lut_bits) - 1u;
     const unsigned u_lut_shift = 31u - eff_lut_bits;
 
-    const uint32_t s_beg = SplitZ ? ((top_k * blockIdx.z) / gridDim.z) : 0u;
-    const uint32_t s_end = SplitZ ? ((top_k * (blockIdx.z + 1u)) / gridDim.z) : top_k;
+    const uint32_t s_beg = SplitZ ? uint32_t(uint64_t(top_k) * blockIdx.z / gridDim.z) : 0u;
+    const uint32_t s_end = SplitZ ? uint32_t(uint64_t(top_k) * (blockIdx.z + 1u) / gridDim.z) : top_k;
     const uint32_t s_cnt = s_end - s_beg;
+    auto dot = [&](uint32_t s, uint32_t ks, uint32_t n_ks, const float *&scales, float &prob) {
+        return moe_reduce_slot_dot<NC, FB, LutBits, FullTile>(
+            tr, t, s, ks, n_ks, lane, r, rows, cols,
+            n_x_slots, max_slots, n_logical_experts,
+            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, d_slot_valid,
+            d_experts, lut, u_lut_shift, u_lut_mask,
+            d_x, x_slot_s, x_tok_s, d_probs, probs_slot_s, probs_tok_s, scales, prob);
+    };
 
-    float warp_sum = 0.0f;
+    double warp_sum = 0.0;
     if (s_cnt > 0u) {
         if (s_cnt <= unsigned(H2_WARPS)) {
             const uint32_t local_s = warp % s_cnt;
-            const uint32_t s = s_beg + local_s;
             const uint32_t ks = warp / s_cnt;
             const uint32_t n_ks = (unsigned(H2_WARPS) - 1u - local_s) / s_cnt + 1u;
-            warp_sum = moe_reduce_slot_dot<NC, FB, LutBits, FullTile>(
-                tr, t, s, ks, n_ks, lane, r, rows, cols,
-                n_x_slots, max_slots, n_logical_experts,
-                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, d_slot_valid,
-                d_experts, lut, u_lut_shift, u_lut_mask,
-                d_x, x_slot_s, x_tok_s, d_probs, probs_slot_s, probs_tok_s);
+            const float *scales = nullptr;
+            float prob = 0.0f;
+            warp_sum = dot(s_beg + local_s, ks, n_ks, scales, prob);
+            if (lane == 0u && ks == 0u) {
+                slot_scales[local_s] = scales;
+                slot_probs[local_s] = prob;
+            }
         } else {
-            for (uint32_t s = s_beg + warp; s < s_end; s += unsigned(H2_WARPS)) {
-                warp_sum += moe_reduce_slot_dot<NC, FB, LutBits, FullTile>(
-                    tr, t, s, 0u, 1u, lane, r, rows, cols,
-                    n_x_slots, max_slots, n_logical_experts,
-                    d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, d_slot_valid,
-                    d_experts, lut, u_lut_shift, u_lut_mask,
-                    d_x, x_slot_s, x_tok_s, d_probs, probs_slot_s, probs_tok_s);
+            for (uint64_t s = uint64_t(s_beg) + warp; s < s_end; s += unsigned(H2_WARPS)) {
+                const float *scales = nullptr;
+                float prob = 0.0f;
+                const double value = dot(uint32_t(s), 0u, 1u, scales, prob);
+                if (lane < 16u && row < rows && scales) warp_sum += apply_moe_slot_weight(value, scales, prob, row);
             }
         }
     }
     if (lane < 16u) partials[warp][r] = warp_sum;
     __syncthreads();
 
-    const unsigned row = tr * 16u + r;
+    const bool write_row = warp == 0u && lane < 16u && row < rows;
+    const double sum = write_row ? reduce_weighted_warps(r, row, s_cnt, partials, slot_scales, slot_probs) : 0.0;
     if constexpr (SplitZ) {
         const size_t group_idx = size_t(t) * size_t(gridDim.x) + size_t(tr);
         __shared__ unsigned is_last_cta;
-        if (warp == 0u && lane < 16u) {
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
-            splitk_partials[(group_idx * size_t(gridDim.z) + size_t(blockIdx.z)) * 16u + r] = sum;
-        }
+        if (write_row) splitk_partials[(group_idx * size_t(gridDim.z) + size_t(blockIdx.z)) * 16u + r] = sum;
         __syncthreads();
         if (tid == 0u) {
             const unsigned old = atomic_inc_acq_rel_gpu(&splitk_counters[group_idx]);
@@ -950,20 +1017,19 @@ __global__ void __launch_bounds__(H2_WARPS * 32) moe_gemv_h2_weighted_reduce_ker
             is_last_cta = last ? 1u : 0u;
         }
         __syncthreads();
-        if (is_last_cta && warp == 0u && lane < 16u && row < rows) {
-            const float *p_grp = splitk_partials + group_idx * size_t(gridDim.z) * 16u + r;
-            float sum = d_residual ? d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)] : 0.0f;
-            for (unsigned sk = 0u; sk < gridDim.z; ++sk) sum += __ldcg(p_grp + size_t(sk) * 16u);
-            d_y[ptrdiff_t(t) * y_row_s + ptrdiff_t(row)] = sum;
+        if (is_last_cta && write_row) {
+            const double *p_grp = splitk_partials + group_idx * size_t(gridDim.z) * 16u + r;
+            double total = 0.0;
+            for (unsigned sk = 0u; sk < gridDim.z; ++sk) total += __ldcg(p_grp + size_t(sk) * 16u);
+            const double residual = d_residual ? f32_to_f64_ieee(d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)]) : 0.0;
+            d_y[ptrdiff_t(t) * y_row_s + ptrdiff_t(row)] = f64_to_f32_ieee(total + residual);
         }
         return;
     }
 
-    if (warp == 0u && lane < 16u && row < rows) {
-        float sum = d_residual ? d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)] : 0.0f;
-        #pragma unroll
-        for (int k = 0; k < H2_WARPS; ++k) sum += partials[k][r];
-        d_y[ptrdiff_t(t) * y_row_s + ptrdiff_t(row)] = sum;
+    if (write_row) {
+        const double residual = d_residual ? f32_to_f64_ieee(d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)]) : 0.0;
+        d_y[ptrdiff_t(t) * y_row_s + ptrdiff_t(row)] = f64_to_f32_ieee(sum + residual);
     }
 }
 
@@ -1722,6 +1788,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
         float *tmp_y = nullptr;
         FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_y), tmp_bytes, stream));
         ftq_moe_gemm_desc sub_desc = *desc;
+        sub_desc.struct_size = sizeof(sub_desc);
         sub_desc.y_slot_stride_bytes = 0ull;
         sub_desc.y_token_stride_bytes = 0ull;
         auto run_inplace = [&]() -> ftq_status {
@@ -1752,6 +1819,7 @@ ftq_status ftq_cuda_moe_gemm_f32_device_with_epilogue(
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&tmp_wu), total_bytes, stream));
     float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
     ftq_moe_gemm_desc sub_desc = *desc;
+    sub_desc.struct_size = sizeof(sub_desc);
     sub_desc.y_slot_stride_bytes = 0ull;
     sub_desc.y_token_stride_bytes = 0ull;
     auto run_glu_fb = [&]() -> ftq_status {
@@ -1792,7 +1860,7 @@ ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) {
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     if (desc->y_slot_stride_bytes != 0ull || desc->y_token_stride_bytes != 0ull) return FTQ_ERROR_INVALID_ARG;
@@ -1920,15 +1988,17 @@ ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
 
     if (full_aligned && ctx->splitk_pool != nullptr && ctx->sm_count > 0u &&
-        total_ctas <= 512ull && top_k >= 2u && total_ctas <= uint64_t(ctx->sm_count) * 2ull) {
-        const unsigned max_pool_sz = unsigned(std::min<uint64_t>(8ull, 4096ull / total_ctas));
+        total_ctas <= 512ull && top_k >= 2u && total_ctas <= uint64_t(ctx->sm_count) * 2ull &&
+        dispatch_rate<Rate20>(tbl->uniform_nc, tbl->uniform_fb, [](auto) {})) {
+        // The pool counts FP32 words. Each tile-row partial stores 16 doubles.
+        const unsigned max_pool_sz = unsigned(std::min<uint64_t>(8ull, 2048ull / total_ctas));
         const unsigned split_z = (top_k >= 8u && (top_k % 8u) == 0u && max_pool_sz >= 8u) ? 8u
                                : ((top_k >= 4u && (top_k % 4u) == 0u && max_pool_sz >= 4u) ? 4u
                                : ((max_pool_sz >= 2u) ? 2u : 1u));
         if (split_z >= 2u) {
             SplitKScratch sk{};
             bool acquired = false;
-            FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, unsigned(total_ctas), split_z, 16u, &sk, &acquired, stream));
+            FTQ_RETURN_IF_ERROR(try_acquire_splitk_slot(ctx, unsigned(total_ctas), split_z, 32u, &sk, &acquired, stream));
             if (acquired) {
                 const dim3 gsk(tr_dec, n_tokens, split_z);
                 const bool use_sz_w8 = (total_ctas * uint64_t(split_z) <= uint64_t(ctx->sm_count) * 4ull) && (tbl->pc_max >= 512u);
@@ -1945,7 +2015,7 @@ ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
                                 d_expert_to_slot, tbl->d_slot_valid.p, tbl->d_experts.p, tbl->uniform_lut_h2,
                                 tbl->uniform_lut_bits, d_x, x_slot_s, x_tok_s, tbl->cols,
                                 d_probs, probs_slot_s, probs_tok_s, d_residual, res_row_s, d_y, y_row_s, out_rows,
-                                sk.partials, sk.counters);
+                                reinterpret_cast<double *>(sk.partials), sk.counters);
                         });
                     });
                 };

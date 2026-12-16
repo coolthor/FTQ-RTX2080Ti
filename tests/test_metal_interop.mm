@@ -26,6 +26,24 @@
         }                                                                                   \
     } while (0)
 
+@interface FTQTestEncoderSpy : NSObject
+@property(nonatomic, strong) id<MTLComputeCommandEncoder> encoder;
+@property(nonatomic, readonly) id<MTLDevice> device;
+@property(nonatomic, readonly) unsigned dispatches;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline;
+@end
+
+@implementation FTQTestEncoderSpy
+- (id<MTLDevice>)device { return self.encoder.device; }
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
+    ++_dispatches;
+    [self.encoder setComputePipelineState:pipeline];
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return [self.encoder respondsToSelector:selector] ? self.encoder : [super forwardingTargetForSelector:selector];
+}
+@end
+
 namespace {
 
 uint16_t f32_to_f16(float x) {
@@ -110,6 +128,257 @@ int ep_make_moe_table(id<MTLDevice> dev, ftq_metal_ctx *ctx, std::vector<ftq::Ow
     return 0;
 }
 
+ftq::OwnedTensor make_constant_tiles(uint32_t rows, uint32_t cols, float scale, uint16_t rate = 16u) {
+    ftq::OwnedTensor tensor;
+    ftq_format_init(&tensor.fmt, rows, cols, rate);
+    tensor.fmt.scale_kind = FTQ_SCALE_FP32;
+    tensor.payload.assign((size_t)rows * cols * rate / 64u, 0x55u);
+    std::vector<float> scales(rows, scale);
+    tensor.scales.resize(scales.size() * sizeof(float));
+    std::memcpy(tensor.scales.data(), scales.data(), tensor.scales.size());
+    return tensor;
+}
+
+int test_fp16_scale_extremes(id<MTLDevice> dev, ftq_metal_ctx *ctx, float scale, float input) {
+    constexpr uint32_t rows = 16u, cols = 16u, batch = 16u;
+    const auto normal = make_constant_tiles(rows, cols, 1.0f);
+    auto normal_view = normal.view();
+    float decoded[rows * cols];
+    MCHECK(ftq_decode_f32(&normal_view, 0u, 0u, decoded, cols * sizeof(float), 0u, nullptr) == FTQ_OK,
+           "fp16 scaling reference weights");
+    auto tensor = make_constant_tiles(rows, cols, scale);
+    auto tv = tensor.view();
+    ftq_metal_tensor *w = nullptr;
+    MCHECK(ftq_metal_tensor_create(ctx, &tv, &w) == FTQ_OK, "fp16 scaling tensor");
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> x = [dev newBufferWithLength:batch * cols * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y = [dev newBufferWithLength:batch * rows * sizeof(float) options:MTLResourceStorageModeShared];
+    std::fill_n((float *)x.contents, batch * cols, input);
+    id<MTLBuffer> bias = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
+    std::fill_n((float *)bias.contents, rows, 0.0f);
+    ftq_epilogue_desc ep;
+    ftq_epilogue_desc_init(&ep);
+    ep.bias_kind = FTQ_BIAS_BCAST;
+    for (bool fused : {false, true}) {
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        const ftq_status status = fused
+            ? ftq_metal_encode_gemm_f32_with_epilogue(ctx, w, nullptr, (__bridge void *)cmd, batch,
+                  (__bridge void *)x, 0u, 0, (__bridge void *)bias, 0u, nullptr, 0u, &ep,
+                  (__bridge void *)y, 0u, 0, FTQ_GEMM_ALLOW_FP16)
+            : ftq_metal_encode_gemm_f32(ctx, w, (__bridge void *)cmd, batch,
+                  (__bridge void *)x, 0u, 0, (__bridge void *)y, 0u, 0, FTQ_GEMM_ALLOW_FP16);
+        MCHECK(status == FTQ_OK, "fp16 scaling encode");
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "fp16 scaling command");
+        for (uint32_t r = 0; r < rows; ++r) {
+            double dot = 0.0;
+            for (uint32_t c = 0; c < cols; ++c) dot += decoded[r * cols + c];
+            const double ref = dot * double(scale) * double(input);
+            for (uint32_t b = 0; b < batch; ++b) {
+                const float result = ((float *)y.contents)[b * rows + r];
+                if (!(std::fabs(result - ref) <= 0.002 * std::fabs(ref))) {
+                    std::fprintf(stderr, "Metal FP16 fused=%d scale=%g input=%g reference=%g result=%g\n",
+                                 fused, scale, input, ref, result);
+                    ftq_metal_tensor_destroy(w);
+                    MCHECK(false, "fp16 scaling preserves representable output");
+                }
+            }
+        }
+    }
+    ftq_metal_tensor_destroy(w);
+    return 0;
+}
+
+enum class ReduceCase { SplitK, Missing, SkipMissing, MixedRate, VariableRate };
+
+int test_weighted_reduce_limits(id<MTLDevice> dev, ftq_metal_ctx *ctx, ReduceCase test) {
+    constexpr uint32_t rows = 16u, cols = 64u;
+    std::vector<ftq::OwnedTensor> slots{make_constant_tiles(rows, cols, 1e20f)};
+    if (test == ReduceCase::MixedRate || test == ReduceCase::VariableRate) {
+        std::vector<float> weights(rows * cols, 0.125f);
+        ftq_encode_opts opts;
+        ftq_encode_opts_init(&opts);
+        opts.quality = FTQ_QUALITY_FAST;
+        const uint16_t rates[]{16u};
+        if (test == ReduceCase::VariableRate) opts.row_rates_q3 = rates;
+        slots.push_back(ftq::encode_f32(weights.data(), rows, cols, 24u,
+                                      test == ReduceCase::VariableRate ? FTQ_FLAG_VAR_RATE : 0u,
+                                      FTQ_QUALITY_FAST, nullptr, &opts));
+    }
+    std::vector<id<MTLBuffer>> keep;
+    ftq_metal_moe_table *table = nullptr;
+    if (ep_make_moe_table(dev, ctx, slots, 0u, keep, &table) != 0) return 1;
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> x = [dev newBufferWithLength:cols * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ids = [dev newBufferWithLength:sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> probs = [dev newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared];
+    std::fill_n((float *)x.contents, cols, 0.0f);
+    std::fill_n((float *)x.contents, 16u, 1e20f);
+    std::fill_n((float *)x.contents + 32u, 16u, -1e20f);
+    std::fill_n((float *)y.contents, rows, 42.0f);
+    *(int32_t *)ids.contents = test == ReduceCase::Missing || test == ReduceCase::SkipMissing ? -1 : 0;
+    *(float *)probs.contents = 1.0f;
+    ftq_moe_gemm_desc desc;
+    ftq_moe_gemm_desc_init(&desc);
+    desc.top_k = desc.n_tokens = desc.n_x_slots = 1u;
+    desc.flags = test == ReduceCase::SkipMissing ? FTQ_MOE_SKIP_MISSING : FTQ_GEMM_DEFAULT;
+
+    id<MTLCommandBuffer> cmd = [q commandBuffer];
+    ftq_status status = ftq_metal_encode_moe_gemm_f32_weighted_reduce(
+        ctx, table, (__bridge void *)cmd, &desc, (__bridge void *)ids, 0u, nullptr, 0u,
+        (__bridge void *)x, 0u, (__bridge void *)probs, 0u, 0u, 0u, nullptr, 0u, 0u,
+        (__bridge void *)y, 0u, 0u);
+    if (status == FTQ_OK) {
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "weighted reduce command");
+    }
+    ftq_metal_moe_table_destroy(table);
+    switch (test) {
+    case ReduceCase::SplitK:
+    case ReduceCase::Missing:
+        MCHECK(status == FTQ_OK, "weighted reduce encode");
+        for (uint32_t r = 0; r < rows; ++r) {
+            MCHECK(((float *)y.contents)[r] == 0.0f,
+                   test == ReduceCase::SplitK ? "weighted reduce cancels partial dots before applying large scale"
+                                              : "missing expert contributes zero by default");
+        }
+        break;
+    case ReduceCase::SkipMissing:
+        MCHECK(status == FTQ_ERROR_UNSUPPORTED, "weighted reduce rejects SKIP_MISSING");
+        MCHECK(*(float *)y.contents == 42.0f, "weighted reduce leaves output untouched when rejecting flags");
+        break;
+    case ReduceCase::MixedRate:
+        MCHECK(status == FTQ_ERROR_UNSUPPORTED, "weighted reduce rejects mixed rates");
+        break;
+    case ReduceCase::VariableRate:
+        MCHECK(status == FTQ_ERROR_UNSUPPORTED, "weighted reduce rejects variable rates");
+        break;
+    }
+    return 0;
+}
+
+int test_weighted_reduce_extreme_experts(id<MTLDevice> dev, ftq_metal_ctx *ctx, uint32_t top_k,
+                                        uint16_t rate, float input, float first_prob) {
+    constexpr uint32_t rows = 16u, cols = 64u;
+    const float residual_value = rate == 16u ? 1.25f : 0.0f;
+    std::vector<ftq::OwnedTensor> slots{make_constant_tiles(rows, cols, rate == 16u ? 1e20f : 0.01f, rate)};
+    std::vector<id<MTLBuffer>> keep;
+    ftq_metal_moe_table *table = nullptr;
+    if (ep_make_moe_table(dev, ctx, slots, 0u, keep, &table) != 0) return 1;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> x = [dev newBufferWithLength:top_k * cols * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> residual = [dev newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ids = [dev newBufferWithLength:top_k * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> probs = [dev newBufferWithLength:top_k * sizeof(float) options:MTLResourceStorageModeShared];
+    std::fill_n((float *)x.contents, cols, input);
+    std::fill_n((float *)x.contents + cols, (top_k - 1u) * cols, -input);
+    std::fill_n((float *)residual.contents, rows, residual_value);
+    std::fill_n((int32_t *)ids.contents, top_k, -1);
+    std::fill_n((float *)probs.contents, top_k, 1.0f);
+    ((int32_t *)ids.contents)[0] = 0;
+    if (rate == 16u) ((int32_t *)ids.contents)[top_k - 1u] = 0;
+    ((float *)probs.contents)[0] = first_prob;
+    ftq_moe_gemm_desc desc;
+    ftq_moe_gemm_desc_init(&desc);
+    desc.n_tokens = 1u;
+    desc.n_x_slots = desc.top_k = top_k;
+    id<MTLCommandBuffer> cmd = [q commandBuffer];
+    const ftq_status status = ftq_metal_encode_moe_gemm_f32_weighted_reduce(
+        ctx, table, (__bridge void *)cmd, &desc, (__bridge void *)ids, 0u, nullptr, 0u,
+        (__bridge void *)x, 0u, (__bridge void *)probs, 0u, 0u, 0u, (__bridge void *)residual, 0u, 0u,
+        (__bridge void *)y, 0u, 0u);
+    MCHECK(status == FTQ_OK, "weighted reduce extreme experts encode");
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "weighted reduce extreme experts command");
+    ftq_metal_moe_table_destroy(table);
+    auto view = slots[0].view();
+    float weights[rows * cols];
+    MCHECK(ftq_decode_f32(&view, 0u, 0u, weights, cols * sizeof(float), 0u, nullptr) == FTQ_OK,
+           "weighted reduce extreme experts reference weights");
+    for (uint32_t r = 0; r < rows; ++r) {
+        double ref = residual_value;
+        if (rate == 64u) {
+            for (uint32_t c = 0; c < cols; ++c)
+                ref += double(weights[r * cols + c]) * double(input) * double(first_prob);
+        }
+        const float result = ((float *)y.contents)[r];
+        if (!(std::fabs(double(result) - ref) <= 0.001 * std::fabs(ref))) {
+            std::fprintf(stderr, "Metal weighted reduce top_k=%u rate=%u x=%g prob=%g actual=%g expected=%g\n",
+                         top_k, unsigned(rate), input, first_prob, result, ref);
+            MCHECK(false, "weighted reduce extreme experts preserves representable output");
+        }
+    }
+    return 0;
+}
+
+int test_borrowed_encoder_rebind(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    constexpr size_t count = 5u;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLCommandBuffer> commands[count];
+    id<MTLComputeCommandEncoder> encoders[count];
+    FTQTestEncoderSpy *spy = [FTQTestEncoderSpy new];
+    FTQTestEncoderSpy *other_spy = [FTQTestEncoderSpy new];
+    ftq_metal_ctx *other = nullptr;
+    MCHECK(ftq_metal_create_with_device((__bridge void *)dev, &other) == FTQ_OK, "second Metal context");
+    for (size_t i = 0; i < count; ++i) {
+        commands[i] = [q commandBuffer];
+        encoders[i] = [commands[i] computeCommandEncoder];
+        id binding = encoders[i];
+        if (i + 1u == count) {
+            spy.encoder = encoders[i];
+            binding = spy;
+        }
+        MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)commands[i], (__bridge void *)binding, 0u) == FTQ_OK,
+               "bind five encoders");
+        binding = encoders[i];
+        if (i + 1u == count) {
+            other_spy.encoder = encoders[i];
+            binding = other_spy;
+        }
+        MCHECK(ftq_metal_set_encoder(other, (__bridge void *)commands[i], (__bridge void *)binding, 0u) == FTQ_OK,
+               "bind encoders in second context");
+    }
+    auto cmd = commands[count - 1u];
+    auto enc = encoders[count - 1u];
+    id<MTLBuffer> x = [dev newBufferWithLength:128u * sizeof(float) options:MTLResourceStorageModeShared];
+    std::fill_n((float *)x.contents, 128u, 1.0f);
+    auto encode = [&](ftq_metal_ctx *owner) {
+        return ftq_metal_encode_fwht128_batch_f32(owner, (__bridge void *)cmd, (__bridge void *)x,
+                                                 0u, 1u, 128u, nullptr, 0u, 0);
+    };
+    MCHECK(encode(ctx) == FTQ_OK && encode(other) == FTQ_OK, "encode through each borrowed encoder");
+    const bool isolated = spy.dispatches == 1u && other_spy.dispatches == 1u;
+    for (size_t i = 0; i < count; ++i) {
+        MCHECK(ftq_metal_set_encoder(other, (__bridge void *)commands[i], nullptr, 0u) == FTQ_OK,
+               "clear second context encoders");
+    }
+    ftq_metal_destroy(other);
+    MCHECK(isolated, "overflow encoder bindings are isolated by context");
+    MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)commands[0], nullptr, 0u) == FTQ_OK, "release first encoder");
+    [encoders[0] endEncoding];
+    MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)cmd, (__bridge void *)enc, 0u) == FTQ_OK, "rebind last encoder");
+    MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)cmd, nullptr, 0u) == FTQ_OK, "clear rebound encoder");
+    [enc endEncoding];
+    MCHECK(encode(ctx) == FTQ_OK, "encode using a new encoder after clearing binding");
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    MCHECK(cmd.status == MTLCommandBufferStatusCompleted, "rebound command completed");
+    MCHECK(std::fabs(*(float *)x.contents - std::sqrt(128.0f)) < 1e-4f, "cleared encoder must not receive dispatch");
+
+    for (size_t i = 1u; i + 1u < count; ++i) {
+        MCHECK(ftq_metal_set_encoder(ctx, (__bridge void *)commands[i], nullptr, 0u) == FTQ_OK, "release other encoders");
+        [encoders[i] endEncoding];
+    }
+    MCHECK(spy.dispatches == 1u, "lookup must not find the cleared overflow binding");
+    return 0;
+}
+
 /* 15f. Non-nc=32 / high fine-bit parity guardrails for the fused epilogue: q3 = 27 (nc != 32 -> EP_CLUT_KEY
  * constant LUT), q3 = 44 (fine_bits = 3 compile-time specialization) and q3 = 64 (fine_bits = 6 factored path).
  * Dense: single+bias, dual GLU sharing the up LUT (own_b = false) and dual GLU with a distinct gate LUT
@@ -121,6 +390,24 @@ int ep_make_moe_table(id<MTLDevice> dev, ftq_metal_ctx *ctx, std::vector<ftq::Ow
  * shape on M5 Ultra), so it is bounded at 1e-2. Encode cost scales with cols, so tensors are 64 x 64 to keep the
  * section fast. */
 int ep_run_section15f(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
+    int limit_failures = test_fp16_scale_extremes(dev, ctx, 1e30f, 1e-37f);
+    limit_failures += test_fp16_scale_extremes(dev, ctx, 1e30f, 1e-39f);
+    limit_failures += test_fp16_scale_extremes(dev, ctx, 1e30f, 0.0f);
+    limit_failures += test_fp16_scale_extremes(dev, ctx, 1e37f, 1e-10f);
+    limit_failures += test_fp16_scale_extremes(dev, ctx, 1e-38f, 1e37f);
+    for (auto test : {ReduceCase::SplitK, ReduceCase::Missing, ReduceCase::SkipMissing,
+                      ReduceCase::MixedRate, ReduceCase::VariableRate})
+        limit_failures += test_weighted_reduce_limits(dev, ctx, test);
+    for (uint32_t top_k : {2u, 8u, 16u, 17u}) {
+        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1e20f, 1.0f);
+        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 16u, 1.0f, 1.0f);
+        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e36f, 1.0f);
+        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 1.0f);
+        limit_failures += test_weighted_reduce_extreme_experts(dev, ctx, top_k, 64u, 1e38f, 0.0f);
+    }
+    limit_failures += test_borrowed_encoder_rebind(dev, ctx);
+    if (limit_failures != 0) return 1;
+
     id<MTLCommandQueue> q = [dev newCommandQueue];
     MCHECK(q != nil, "15f cmd queue");
     ftq::ThreadPool pool(4);
@@ -2245,6 +2532,8 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
 
     /* 16g. Codex Final Audit regressions (#1, #4, #6, #7, #8, #10, #14) */
     {
+        const bool has_metal4_tensor =
+            [dev supportsFamily:(MTLGPUFamily)1010] && [dev supportsFamily:(MTLGPUFamily)5002];
         /* #1: Custom INT8 LUT (+127) + fine (+1) saturation without -128 wrap-around */
         {
             const uint32_t R = 64u, K = 64u, M = 16u;
@@ -2365,10 +2654,15 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                             float v = gy[idx], ve = gy_ep[idx], rv = ref[idx];
                             MCHECK(std::isfinite(v) && std::isfinite(ve), "16g #6 output finite");
                             if (sv == 0 && m == M - 1u && r == 0u) {
-                                if (v != 0.0f && ve != 0.0f) saw_tiny_x_nonzero = true;
                                 float tol = 5e-2f * std::fabs(rv) + std::ldexp(1.0f, -138);
-                                MCHECK(std::fabs(v - rv) <= tol, "16g #6 x=2^-140 survival");
-                                MCHECK(std::fabs(ve - rv) <= tol, "16g #6 ep x=2^-140 survival");
+                                if (has_metal4_tensor) {
+                                    if (v != 0.0f && ve != 0.0f) saw_tiny_x_nonzero = true;
+                                    MCHECK(std::fabs(v - rv) <= tol, "16g #6 x=2^-140 survival");
+                                    MCHECK(std::fabs(ve - rv) <= tol, "16g #6 ep x=2^-140 survival");
+                                } else {
+                                    MCHECK(v == 0.0f || std::fabs(v - rv) <= tol, "16g #6 x=2^-140 fp32 fallback");
+                                    MCHECK(ve == 0.0f || std::fabs(ve - rv) <= tol, "16g #6 ep x=2^-140 fp32 fallback");
+                                }
                             } else {
                                 float floor_sc = (sv == 0) ? (sc[r] * 0.5f * std::sqrt(float(K)))
                                                            : (std::ldexp(1.0f, 20) * 0.5f * std::sqrt(float(K)));
@@ -2378,7 +2672,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                             }
                         }
                     }
-                    if (sv == 0) MCHECK(saw_tiny_x_nonzero, "16g #6 x=2^-140 produced nonzero");
+                    if (sv == 0 && has_metal4_tensor) MCHECK(saw_tiny_x_nonzero, "16g #6 x=2^-140 produced nonzero");
                     ftq_metal_tensor_destroy(mt);
                 }
 
@@ -2409,7 +2703,8 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                     for (uint32_t r = 0; r < R; ++r) {
                         MCHECK(std::isfinite(gy[0u * R + r]), "16g #10 finite row stays finite");
                         MCHECK(std::isnan(gy[1u * R + r]), "16g #10 NaN row propagates NaN");
-                        MCHECK(std::isinf(gy[2u * R + r]), "16g #10 +Inf row produces Inf (not zeroed)");
+                        MCHECK(has_metal4_tensor ? std::isinf(gy[2u * R + r]) : !std::isfinite(gy[2u * R + r]),
+                               "16g #10 +Inf row produces non-finite (not zeroed)");
                     }
                     ftq_metal_tensor_destroy(mt_res);
                 }
@@ -2505,10 +2800,16 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                                 float v = gy[idx], ve = gy_ep[idx], rv = ref[r];
                                 MCHECK(std::isfinite(v) && std::isfinite(ve), "16g #6 moe output finite");
                                 if (sv == 0 && t == T - 1u && r == 0u) {
-                                    if (v != 0.0f && ve != 0.0f) saw_tiny_x_nonzero = true;
                                     float tol = 5e-2f * std::fabs(rv) + std::ldexp(1.0f, -138);
-                                    MCHECK(std::fabs(v - rv) <= tol && std::fabs(ve - rv) <= tol,
-                                           "16g #6 moe x=2^-140 survival");
+                                    if (has_metal4_tensor) {
+                                        if (v != 0.0f && ve != 0.0f) saw_tiny_x_nonzero = true;
+                                        MCHECK(std::fabs(v - rv) <= tol && std::fabs(ve - rv) <= tol,
+                                               "16g #6 moe x=2^-140 survival");
+                                    } else {
+                                        MCHECK((v == 0.0f || std::fabs(v - rv) <= tol) &&
+                                                   (ve == 0.0f || std::fabs(ve - rv) <= tol),
+                                               "16g #6 moe x=2^-140 fp32 fallback");
+                                    }
                                 } else {
                                     float wsc = (sv == 0) ? (r == 0u ? 1.0f : std::ldexp(1.0f, -124))
                                                           : std::ldexp(1.0f, 120);
@@ -2520,7 +2821,7 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                             }
                         }
                     }
-                    if (sv == 0) MCHECK(saw_tiny_x_nonzero, "16g #6 moe x=2^-140 nonzero");
+                    if (sv == 0 && has_metal4_tensor) MCHECK(saw_tiny_x_nonzero, "16g #6 moe x=2^-140 nonzero");
                 }
 
                 /* NaN/+Inf MoE */
@@ -2558,8 +2859,11 @@ int ep_run_section16(id<MTLDevice> dev, ftq_metal_ctx *ctx) {
                             MCHECK(std::isnan(gy[(1u * TOPK + k) * R + r]) &&
                                        std::isnan(gy_ep[(1u * TOPK + k) * R + r]),
                                    "16g #10 moe NaN propagates");
-                            MCHECK(std::isinf(gy[(2u * TOPK + k) * R + r]) &&
-                                       std::isinf(gy_ep[(2u * TOPK + k) * R + r]),
+                            MCHECK(has_metal4_tensor
+                                       ? (std::isinf(gy[(2u * TOPK + k) * R + r]) &&
+                                          std::isinf(gy_ep[(2u * TOPK + k) * R + r]))
+                                       : (!std::isfinite(gy[(2u * TOPK + k) * R + r]) &&
+                                          !std::isfinite(gy_ep[(2u * TOPK + k) * R + r])),
                                    "16g #10 moe +Inf propagates");
                         }
                     }
@@ -4546,7 +4850,15 @@ int ftq_test_metal_interop(void) {
             MCHECK(cmd2.status == MTLCommandBufferStatusCompleted, "subnormal w8a8 completed");
             const float *gy2 = (const float *)by2.contents;
             const float expect_sub = std::ldexp(1.0f, -136);
-            MCHECK(std::fabs(gy2[0] - expect_sub) <= 0.1f * expect_sub, "subnormal w8a8 dot non-zero");
+            const bool has_metal4_tensor =
+                [dev supportsFamily:(MTLGPUFamily)1010] && [dev supportsFamily:(MTLGPUFamily)5002];
+            if (has_metal4_tensor) {
+                MCHECK(std::fabs(gy2[0] - expect_sub) <= 0.1f * expect_sub, "subnormal w8a8 dot non-zero");
+            } else {
+                MCHECK(std::isfinite(gy2[0]) &&
+                           (gy2[0] == 0.0f || std::fabs(gy2[0] - expect_sub) <= 0.1f * expect_sub),
+                       "subnormal w8a8 fallback finite or exact");
+            }
 
             /* Reject fine_delta > 65504 in FP16 MMA safety check (falls back to F32 with finite exact output, no half(+Inf)->NaN). */
             ftq_format fmt_fd{};

@@ -22,6 +22,7 @@ pub const FTQ_FLAG_ROT_OUT_128: u32 = 1 << 1;
 pub const FTQ_FLAG_ROT_BOTH_128: u32 = FTQ_FLAG_ROT_IN_128 | FTQ_FLAG_ROT_OUT_128;
 pub const FTQ_FLAG_VAR_RATE: u32 = 1 << 2;
 pub const FTQ_FLAG_CUSTOM_LUT: u32 = 1 << 3;
+pub const FTQ_FLAG_ROW_TILE: u32 = 1 << 4;
 
 pub const FTQ_LUT_INT8_1024: u8 = 0;
 pub const FTQ_LUT_INT8_512: u8 = 1;

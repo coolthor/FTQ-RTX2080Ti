@@ -409,9 +409,10 @@ constexpr char ep_shader_main[] = R"FTQ(
 #include <metal_simdgroup_matrix>
 
 // Decode the 16 weights of tile row r (columns 0..15 as 8 float pairs) with runtime rate parameters.
-inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut2, uint r, uint half_base,
+template <typename LutPtr>
+inline void ep_decode_row16(device const uint *tile, LutPtr lut2, uint r, uint half_base,
                             uint prev_lane, uint nc, uint fb, float delta, thread const RingRowPlan &rp,
-                            uint lshift, uint lmask, thread float2 *w) {
+                            uint lshift, uint lmask, thread float2 *w, int weight_shift = 0) {
     uint st[8];
     load_tile_row_states_planned(tile, r, half_base, prev_lane, nc, rp, st);
     uint f4_lo = 0u, f4_hi = 0u, f2_w = 0u, f1_m = 0u;
@@ -435,6 +436,8 @@ inline void ep_decode_row16(device const uint *tile, threadgroup const uint *lut
     for (uint p = 0u; p < 8u; ++p) {
         uint h = st[p] * 0x61C88647u;
         float2 v = float2(as_type<half2>(lut2[(h >> lshift) & lmask] ^ (h & 0x80008000u)));
+        if (weight_shift != 0)
+            v = float2(ldexp_pow2_f32(v.x, weight_shift), ldexp_pow2_f32(v.y, weight_shift));
         if (fb) {
             uint2 u(0u);
             if (fb & 4u) {
@@ -1064,7 +1067,7 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
             uint o = group.x * 64u + (idx & 63u);
             uint mg = m_base + m;
             if (mg < ea.batch && o < ea.out_rows) {
-                float a_val = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg];
+                float a_val = scale_dot(C_sm[idx], sc_a[16u * ea.a_tr_off + o], x_scales[mg]);
                 float b_val = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
                 y[ulong(mg) * ea.ld_y + o] = ep_dense_single_out(a_val, b_val, ea.mode, ea.glu_op, ea.glu_alpha,
                                                                  ea.glu_limit);
@@ -1078,9 +1081,9 @@ kernel void ep_gemm_mma(device const uint *pay_a [[buffer(0)]], device const Til
             uint mg = m_base + m;
             if (mg < ea.batch && o < ea.out_rows) {
                 float xs = x_scales[mg];
-                float u = C_sm[m * 64u + j] * sc_a[16u * ea.a_tr_off + o] * xs +
+                float u = scale_dot(C_sm[m * 64u + j], sc_a[16u * ea.a_tr_off + o], xs) +
                           ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
-                float g = C_sm[m * 64u + 32u + j] * sc_b[16u * ea.b_tr_off + o] * xs +
+                float g = scale_dot(C_sm[m * 64u + 32u + j], sc_b[16u * ea.b_tr_off + o], xs) +
                           ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
                 y[ulong(mg) * ea.ld_y + o] = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
             }
@@ -1313,19 +1316,11 @@ template [[host_name("ep_moe_gemv_glu_s8")]] kernel ep_moe_gemv_glu_fn_t ep_moe_
 template [[host_name("ep_moe_gemv_glu_s16")]] kernel ep_moe_gemv_glu_fn_t ep_moe_gemv_kernel<16u, true>;
 
 template <uint FBC, bool CLUT>
-inline float ep_moe_reduce_slot(device const uint *blob_a, device const TileRowRate *rr_a, device const float *sc_a,
-                                constant uint *lut_a, threadgroup const uint *l2_tg,
-                                device const MetalMoeSlot *slots_a, device const int *ids, device const int *e2s,
-                                device const float *x, device const float *probs,
-                                constant MetalMoeArgs &ma, constant EpMoeReduceArgs &ra_args,
-                                uint tr, uint t, uint s, uint ks, uint n_ks, uint r, uint half_base,
-                                uint prev_lane, uint lane, uint o) {
-    int raw_id = ep_load_raw_id(ids, ma, t, s);
-    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a);
-    if (slot < 0) return 0.0f;
-    float prob = *(device const float *)((device const uchar *)probs + ulong(t) * ra_args.probs_tok_s +
-                                         ulong(s) * ra_args.probs_slot_s);
-    MetalMoeSlot sa = slots_a[slot];
+inline float ep_moe_reduce_dot(device const uint *blob_a, device const TileRowRate *rr_a,
+                               constant uint *lut_a, threadgroup const uint *l2_tg,
+                               MetalMoeSlot sa, device const float *x, constant MetalMoeArgs &ma,
+                               uint tr, uint t, uint s, uint ks, uint n_ks, uint r, uint half_base,
+                               uint prev_lane, uint lane) {
     TileRowRate rr = rr_a[sa.row_rates_off_elems + tr];
     uint nc = ep_nc(sa.is_var ? rr.nc : sa.nc);
     uint fb = (FBC == kEpFbFactored1) ? 1u : ep_fb(sa.is_var ? rr.fine_bits : sa.fine_bits);
@@ -1348,8 +1343,107 @@ inline float ep_moe_reduce_slot(device const uint *blob_a, device const TileRowR
                                       ls, lm, ls, lm, x_src, ma.valid_cols, k_tiles, r, half_base, prev_lane,
                                       2u * ks + (lane >> 4), 2u * n_ks, acc_a, acc_b);
     }
-    acc_a += simd_shuffle_xor(acc_a, 16u);
-    return (lane < 16u && o < ra_args.out_rows) ? (acc_a * sc_a[sa.scales_off_elems + o] * prob) : 0.0f;
+    return acc_a + simd_shuffle_xor(acc_a, 16u);
+}
+
+inline float ep_moe_reduce_prob(device const float *probs, constant EpMoeReduceArgs &args, uint t, uint s) {
+    return *(device const float *)((device const uchar *)probs + ulong(t) * args.probs_tok_s + ulong(s) * args.probs_slot_s);
+}
+
+// Hold a normalized mantissa and a separate exponent for the rare overflow retry.
+struct EpWideFloat {
+    float mantissa;
+    int exponent;
+};
+
+inline EpWideFloat ep_wide_normalize(float x, int offset = 0) {
+    uint magnitude = as_type<uint>(x) & 0x7FFFFFFFu;
+    if (magnitude == 0u || magnitude >= 0x7F800000u) return {x, 0};
+    int exponent = binary_exponent_f32(magnitude);
+    return {ldexp_pow2_f32(x, -exponent), exponent + offset};
+}
+
+inline EpWideFloat ep_wide_add(EpWideFloat a, EpWideFloat b) {
+    if (!isfinite(a.mantissa) || !isfinite(b.mantissa)) return {a.mantissa + b.mantissa, 0};
+    if (a.mantissa == 0.0f) return b;
+    if (b.mantissa == 0.0f) return a;
+    int exponent = max(a.exponent, b.exponent);
+    return ep_wide_normalize(ldexp_pow2_f32(a.mantissa, a.exponent - exponent) +
+                             ldexp_pow2_f32(b.mantissa, b.exponent - exponent), exponent);
+}
+
+inline EpWideFloat ep_wide_mul(EpWideFloat a, EpWideFloat b) {
+    return ep_wide_normalize(a.mantissa * b.mantissa, a.exponent + b.exponent);
+}
+
+inline void ep_wide_accumulate(thread EpWideFloat &sum, thread EpWideFloat &error, EpWideFloat x) {
+    EpWideFloat next = ep_wide_add(sum, x);
+    if (isfinite(next.mantissa)) {
+        const bool sum_larger = sum.mantissa != 0.0f && (x.mantissa == 0.0f || sum.exponent > x.exponent ||
+            (sum.exponent == x.exponent && fabs(sum.mantissa) >= fabs(x.mantissa)));
+        EpWideFloat big = sum_larger ? sum : x;
+        EpWideFloat small = sum_larger ? x : sum;
+        EpWideFloat recovered = ep_wide_add(next, {-big.mantissa, big.exponent});
+        error = ep_wide_add(error, ep_wide_add(small, {-recovered.mantissa, recovered.exponent}));
+    }
+    sum = next;
+}
+
+template <typename LutPtr>
+inline EpWideFloat ep_moe_reduce_wide_dot(device const uint *blob, device const TileRowRate *rates, LutPtr lut,
+                                          MetalMoeSlot sa, device const float *x, constant MetalMoeArgs &ma,
+                                          uint tr, uint t, uint s, uint r, uint half_base, uint prev_lane) {
+    TileRowRate rr = rates[sa.row_rates_off_elems + tr];
+    uint nc = ep_nc(sa.is_var ? rr.nc : sa.nc);
+    uint fb = ep_fb(sa.is_var ? rr.fine_bits : sa.fine_bits);
+    RingRowPlan rp{};
+    if (nc != 32u && nc <= 48u) rp = make_ring_row_plan(r, nc);
+    uint stride = nc / 2u + 8u * fb;
+    device const uint *tiles = blob + sa.payload_off_words + rr.word_offset;
+    device const float *xrow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s +
+                                                     ulong(s % ma.n_x_slots) * ma.x_slot_s);
+    int weight_shift = fabs(rr.fine_delta) > 0x1p110f ? -16 : 0;
+    float delta = ldexp_pow2_f32(rr.fine_delta, weight_shift);
+    EpWideFloat dot{}, error{};
+    for (uint k = 0u; k < sa.pc / 16u; ++k) {
+        float2 weights[8];
+        ep_decode_row16(tiles + ulong(k) * stride, lut, r, half_base, prev_lane, nc, fb, delta, rp,
+                        ep_lshift(sa.lut_shift), ep_lmask(sa.lut_mask), weights, weight_shift);
+        float4 xv[4];
+        ep_load_x16(xrow, 16u * k, ma.valid_cols, xv);
+        for (uint i = 0u; i < 16u; ++i) {
+            EpWideFloat w = ep_wide_normalize(weights[i >> 1][i & 1u], -weight_shift);
+            EpWideFloat a = ep_wide_normalize(xv[i >> 2][i & 3u]);
+            ep_wide_accumulate(dot, error, ep_wide_mul(w, a));
+        }
+    }
+    return ep_wide_add(dot, error);
+}
+
+template <bool CLUT>
+inline float ep_moe_reduce_retry(device const uint *blob, device const TileRowRate *rates, device const float *scales,
+                                 constant uint *lut, threadgroup const uint *lut_tg,
+                                 device const MetalMoeSlot *slots, device const int *ids, device const int *e2s,
+                                 device const float *x, device const float *probs, float residual,
+                                 constant MetalMoeArgs &ma, constant EpMoeReduceArgs &args,
+                                 uint tr, uint t, uint r, uint half_base, uint prev_lane, uint o) {
+    EpWideFloat sum{}, error{};
+    for (uint s = 0u; s < ma.top_k; ++s) {
+        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots);
+        if (slot < 0) continue;
+        float prob = ep_moe_reduce_prob(probs, args, t, s);
+        if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
+        MetalMoeSlot sa = slots[slot];
+        EpWideFloat dot = CLUT
+            ? ep_moe_reduce_wide_dot(blob, rates, lut + sa.lut_half2_off_elems, sa, x, ma, tr, t, s, r, half_base, prev_lane)
+            : ep_moe_reduce_wide_dot(blob, rates, lut_tg, sa, x, ma, tr, t, s, r, half_base, prev_lane);
+        float scale = o < args.out_rows ? scales[sa.scales_off_elems + o] : 0.0f;
+        EpWideFloat weight = ep_wide_mul(ep_wide_normalize(scale), ep_wide_normalize(prob));
+        ep_wide_accumulate(sum, error, ep_wide_mul(dot, weight));
+    }
+    ep_wide_accumulate(sum, error, ep_wide_normalize(residual));
+    EpWideFloat total = ep_wide_add(sum, error);
+    return ldexp_pow2_f32(total.mantissa, total.exponent);
 }
 
 template <uint NSG, uint FBC, bool CLUT>
@@ -1375,26 +1469,61 @@ inline void ep_moe_reduce_gemv_impl(device const uint *blob_a, device const Tile
     uint prev_lane = half_base | ((r - 1u) & 15u);
     uint o = 16u * group.x + r;
     float sg_sum = 0.0f;
-    if (ma.top_k <= NSG) {
+    const bool split_k = ma.top_k < NSG;
+    if (split_k) {
         uint s = sg % ma.top_k;
         uint ks = sg / ma.top_k;
         uint n_ks = (NSG - 1u - s) / ma.top_k + 1u;
-        sg_sum = ep_moe_reduce_slot<FBC, CLUT>(blob_a, rr_a, sc_a, lut_a, l2_tg, slots_a, ids, e2s, x, probs,
-                                               ma, ra_args, group.x, t, s, ks, n_ks, r, half_base, prev_lane, lane, o);
+        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+        if (slot >= 0 && (as_type<uint>(ep_moe_reduce_prob(probs, ra_args, t, s)) & 0x7FFFFFFFu) != 0u) {
+            sg_sum = ep_moe_reduce_dot<FBC, CLUT>(blob_a, rr_a, lut_a, l2_tg, slots_a[slot], x, ma,
+                                                 group.x, t, s, ks, n_ks, r, half_base, prev_lane, lane);
+        }
     } else {
         for (uint s = sg; s < ma.top_k; s += NSG) {
-            sg_sum += ep_moe_reduce_slot<FBC, CLUT>(blob_a, rr_a, sc_a, lut_a, l2_tg, slots_a, ids, e2s, x, probs,
-                                                    ma, ra_args, group.x, t, s, 0u, 1u, r, half_base, prev_lane,
-                                                    lane, o);
+            int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+            if (slot < 0) continue;
+            float prob = ep_moe_reduce_prob(probs, ra_args, t, s);
+            if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
+            MetalMoeSlot sa = slots_a[slot];
+            float dot = ep_moe_reduce_dot<FBC, CLUT>(blob_a, rr_a, lut_a, l2_tg, sa, x, ma,
+                                                    group.x, t, s, 0u, 1u, r, half_base, prev_lane, lane);
+            if (lane < 16u && o < ra_args.out_rows)
+                sg_sum += scale_dot(dot, sc_a[sa.scales_off_elems + o], prob);
         }
     }
     if (lane < 16u) part[sg * 16u + r] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < 16u && o < ra_args.out_rows) {
-        float sum = (ra_args.has_residual != 0u) ? residual[ulong(t) * ra_args.res_row_s + o] : 0.0f;
-        #pragma unroll
-        for (uint i = 0u; i < NSG; ++i) sum += part[i * 16u + r];
-        y[ulong(t) * ra_args.y_row_s + o] = sum;
+    if (sg == 0u) {
+        const bool write = lane < 16u && o < ra_args.out_rows;
+        float res = (write && ra_args.has_residual != 0u) ? residual[ulong(t) * ra_args.res_row_s + o] : 0.0f;
+        float sum = 0.0f;
+        if (write) {
+            if (split_k) {
+                for (uint s = 0u; s < ma.top_k; ++s) {
+                    int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+                    if (slot < 0) continue;
+                    float prob = ep_moe_reduce_prob(probs, ra_args, t, s);
+                    if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
+                    float dot = 0.0f;
+                    for (uint i = s; i < NSG; i += ma.top_k) dot += part[i * 16u + r];
+                    sum += scale_dot(dot, sc_a[slots_a[slot].scales_off_elems + o], prob);
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < NSG; ++i) sum += part[i * 16u + r];
+            }
+        }
+        // Preserve a small residual when large finite expert terms cancel.
+        sum += res;
+        const bool retry = write && !isfinite(sum);
+        if (simd_any(retry)) {
+            // All lanes participate in the tile decoder's SIMD shuffles, including padding lanes.
+            float wide = ep_moe_reduce_retry<CLUT>(blob_a, rr_a, sc_a, lut_a, l2_tg, slots_a, ids, e2s, x, probs,
+                                                   res, ma, ra_args, group.x, t, r, half_base, prev_lane, o);
+            if (retry) sum = wide;
+        }
+        if (write) y[ulong(t) * ra_args.y_row_s + o] = sum;
     }
 }
 
@@ -1585,11 +1714,11 @@ kernel void ep_moe_grouped_mma(device const uint *blob_a [[buffer(0)]], device c
         uint s = pp % ma.top_k;
         int raw_id = tg_raw[m];
         float xs = tg_xsc[m];
-        float u = C_sm[m * 64u + j] * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] * xs +
+        float u = scale_dot(C_sm[m * 64u + j], sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o], xs) +
                   ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
         float val = u;
         if (glu) {
-            float g = C_sm[m * 64u + 32u + j] * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] * xs +
+            float g = scale_dot(C_sm[m * 64u + 32u + j], sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o], xs) +
                       ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
             val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
         }
@@ -1941,7 +2070,7 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
             uint o = group.x * 64u + (idx & 63u);
             uint mg = m_base + m;
             if (o < ea.out_rows) {
-                float a_val = C_sm[idx] * sc_a[16u * ea.a_tr_off + o] * x_scales[mg];
+                float a_val = scale_dot(C_sm[idx], sc_a[16u * ea.a_tr_off + o], x_scales[mg]);
                 float b_val = ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
                 y[ulong(mg) * ea.ld_y + o] = ep_dense_single_out(a_val, b_val, ea.mode, ea.glu_op, ea.glu_alpha,
                                                                  ea.glu_limit);
@@ -1956,9 +2085,9 @@ kernel void ep_gemm_tensor(device const uint *pay_a [[buffer(0)]], device const 
             uint mg = m_base + m;
             if (o < ea.out_rows) {
                 float xs = x_scales[mg];
-                float u = C_sm[m * 64u + j] * sc_a[16u * ea.a_tr_off + o] * xs +
+                float u = scale_dot(C_sm[m * 64u + j], sc_a[16u * ea.a_tr_off + o], xs) +
                           ep_bias_dense(bias, ea.bias_kind, ea.bias_row_s, mg, o);
-                float g = C_sm[m * 64u + 32u + j] * sc_b[16u * ea.b_tr_off + o] * xs +
+                float g = scale_dot(C_sm[m * 64u + 32u + j], sc_b[16u * ea.b_tr_off + o], xs) +
                           ep_bias_dense(gbias, ea.gbias_kind, ea.gbias_row_s, mg, o);
                 y[ulong(mg) * ea.ld_y + o] = ep_glu(ea.glu_op, g, u, ea.glu_alpha, ea.glu_limit);
             }
@@ -2149,11 +2278,11 @@ kernel void ep_moe_grouped_tensor(device const uint *blob_a [[buffer(0)]], devic
         uint s = tg_slot[m];
         int raw_id = tg_raw[m];
         float xs = tg_xsc[m];
-        float u = C_sm[m * 64u + j] * sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o] * xs +
+        float u = scale_dot(C_sm[m * 64u + j], sc_a[sa.scales_off_elems + 16u * ep.a_tr_off + o], xs) +
                   ep_bias_moe(bias, ep.bias_kind, ep.bias_row_s, ep.bias_tok_s, t, s, raw_id, o);
         float val = u;
         if (glu) {
-            float g = C_sm[m * 64u + 32u + j] * sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o] * xs +
+            float g = scale_dot(C_sm[m * 64u + 32u + j], sc_b[sb.scales_off_elems + 16u * ep.b_tr_off + o], xs) +
                       ep_bias_moe(gbias, ep.gbias_kind, ep.gbias_row_s, ep.gbias_tok_s, t, s, raw_id, o);
             val = ep_glu(ep.glu_op, g, u, ep.glu_alpha, ep.glu_limit);
         }
@@ -4065,7 +4194,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_weighted_reduce(
         if (raw_desc[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
     const uint32_t flags = desc->flags;
-    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_MOE_SKIP_MISSING | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((flags & ~(FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if (desc->y_slot_stride_bytes != 0ull || desc->y_token_stride_bytes != 0ull) return FTQ_ERROR_INVALID_ARG;
     br::MoeTableView ta{};
     if (!ctx || !br::moe_table_view(ctx, tbl, &ta)) return FTQ_ERROR_INVALID_ARG;

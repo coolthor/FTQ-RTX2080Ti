@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 
 namespace {
@@ -274,7 +275,7 @@ static uint32_t viterbi_exact_pass(const StateTable &st,
     uint8_t *garg = ws.garg;
     uint8_t *bp   = ws.bp;
 
-    const float INF_COST = 1e30f;
+    constexpr float INF_COST = std::numeric_limits<float>::infinity();
     if (start_state < 0) {
         for (uint32_t s = 0; s < 65536u; s++) cost[s] = 0.0f;
     } else {
@@ -968,6 +969,9 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     } else if (has_ldlq) {
         size_t h_elems = 0;
         if (!ftq_internal::safe_mul_size((size_t)fmt->cols, (size_t)fmt->cols, &h_elems)) return FTQ_ERROR_BAD_SHAPE;
+        for (uint32_t c = 0; c < fmt->cols; ++c) {
+            if (opts.weights_imp[(size_t)c * fmt->cols + c] < 0.f) return FTQ_ERROR_INVALID_ARG;
+        }
         for (size_t i = 0; i < h_elems; i++) {
             if (!std::isfinite(opts.weights_imp[i])) return FTQ_ERROR_INVALID_ARG;
         }
@@ -1048,6 +1052,11 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
     const bool rot_out = (fmt->flags & FTQ_FLAG_ROT_OUT_128) != 0u;
     const bool has_col_pad = (!rot_in) && (pc > fmt->cols);
 
+    // Normalize importance before applying floors, rotating or factoring.
+    // A common power of two preserves relative weights without rounding normal values.
+    auto shift_for = [](float peak) {
+        return peak > 0.f ? -std::ilogb(peak) : 0;
+    };
     if (has_ldlq) {
         size_t pc2 = 0;
         if (!ftq_internal::safe_mul_size((size_t)pc, (size_t)pc, &pc2)) { cleanup(); return FTQ_ERROR_BAD_SHAPE; }
@@ -1059,6 +1068,11 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         for (uint32_t r = 0; r < fmt->cols; r++) {
             std::memcpy(H_use + (size_t)r * pc, opts.weights_imp + (size_t)r * fmt->cols,
                         (size_t)fmt->cols * sizeof(float));
+        }
+        float peak = 0.f;
+        for (uint32_t c = 0; c < fmt->cols; ++c) peak = std::max(peak, H_use[(size_t)c * pc + c]);
+        if (const int shift = shift_for(peak)) {
+            for (size_t i = 0; i < pc2; ++i) H_use[i] = std::scalbn(H_use[i], shift);
         }
         if (rot_in) {
             for (uint32_t r = 0; r < pc; r++)
@@ -1084,9 +1098,14 @@ FTQ_API ftq_status ftq_encode_f32(const ftq_format *fmt, const ftq_encode_opts *
         col_imp = static_cast<float *>(std::malloc((size_t)pc * sizeof(float)));
         if (!col_imp) { cleanup(); return FTQ_ERROR_OUT_OF_MEMORY; }
         if (opts.weight_kind == FTQ_WEIGHT_DIAG && opts.weights_imp) {
+            const int shift = shift_for(*std::max_element(opts.weights_imp, opts.weights_imp + fmt->cols));
             for (uint32_t c = 0; c < pc; c++) {
-                if (c < fmt->cols) col_imp[c] = opts.weights_imp[c] > 0.0f ? opts.weights_imp[c] : 1e-6f;
-                else col_imp[c] = rot_in ? 1e-6f : 0.0f;
+                if (c < fmt->cols) {
+                    const float d = opts.weights_imp[c];
+                    const float scaled = shift ? std::scalbn(d, shift) : d;
+                    // Keep positive entries distinct from zero-weight padding even after underflow.
+                    col_imp[c] = d > 0.f ? std::max(scaled, std::numeric_limits<float>::min()) : 1e-6f;
+                } else col_imp[c] = rot_in ? 1e-6f : 0.0f;
             }
             /* Under ROT_IN_128, diag(R * diag(d) * R^T) equals the per-128-block mean of d */
             if (rot_in) {

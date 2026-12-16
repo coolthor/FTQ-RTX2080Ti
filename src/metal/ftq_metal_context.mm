@@ -9,9 +9,31 @@
 @implementation FTQCmdScratchBatch
 @end
 
-using namespace ftq_metal_internal;
+@implementation FTQEncoderRegistry
+- (instancetype)init {
+    self = [super init];
+    if (self) count.store(0u, std::memory_order_relaxed);
+    return self;
+}
+@end
 
-static char kCmdScratchBatchKey = 0;
+__attribute__((visibility("hidden")))
+@interface FTQBorrowedEncoder : NSObject {
+@public
+    // Keep the association key unique as long as the command buffer can look it up.
+    FTQEncoderRegistry *registry;
+    id<MTLComputeCommandEncoder> encoder;
+    bool concurrent;
+}
+@end
+
+@implementation FTQBorrowedEncoder
+- (void)dealloc {
+    if (registry) registry->count.fetch_sub(1u, std::memory_order_release);
+}
+@end
+
+using namespace ftq_metal_internal;
 
 namespace ftq_metal_internal {
 
@@ -42,10 +64,10 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
         FTQCmdScratchBatch *batch = nil;
         {
             std::lock_guard<std::mutex> g(pool->mu);
-            batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
+            batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, pool.get());
             if (!batch) {
                 batch = [FTQCmdScratchBatch new];
-                objc_setAssociatedObject(cmd, &kCmdScratchBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(cmd, pool.get(), batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 need_handler = true;
             }
             batch->bufs.push_back(buf);
@@ -60,27 +82,14 @@ Buffer checkout_scratch(const ftq_metal_ctx *c, Command cmd, size_t bytes) {
 }
 
 Encoder acquire_encoder(const ftq_metal_ctx *c, Command cmd, bool *out_owned, bool *out_concurrent) {
-    if (c && cmd) {
-        if (c->borrowed_count.load(std::memory_order_acquire) != 0u) {
-            const void *cmd_key = (__bridge const void *)cmd;
-            std::lock_guard<std::mutex> bg(c->borrowed_mu);
-            for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
-                const auto &sl = c->borrowed_slots[i];
-                if (sl.cmd == cmd_key && sl.enc != nil) {
-                    *out_owned = false;
-                    *out_concurrent = sl.concurrent;
-                    return sl.enc;
-                }
-            }
-        }
-        if (c->borrowed_overflow.load(std::memory_order_acquire) != 0u && c->scratch_pool) {
-            std::lock_guard<std::mutex> g(c->scratch_pool->mu);
-            FTQCmdScratchBatch *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
-            if (batch && batch->borrowedEnc != nil) {
-                *out_owned = false;
-                *out_concurrent = batch->borrowedConcurrent;
-                return batch->borrowedEnc;
-            }
+    FTQEncoderRegistry *registry = c ? c->borrowed_encoders : nil;
+    if (cmd && registry && registry->count.load(std::memory_order_acquire) != 0u) {
+        const void *key = (__bridge const void *)registry;
+        FTQBorrowedEncoder *binding = objc_getAssociatedObject(cmd, key);
+        if (binding) {
+            *out_owned = false;
+            *out_concurrent = binding->concurrent;
+            return binding->encoder;
         }
     }
     *out_owned = true;
@@ -757,89 +766,25 @@ ftq_status ftq_metal_tensor_from_blob_buffer(ftq_metal_ctx *c, const uint8_t hdr
 ftq_status ftq_metal_set_encoder(ftq_metal_ctx *c, void *mtl_cmd_buf, void *mtl_compute_encoder, uint32_t is_concurrent) {
     if (!c || !mtl_cmd_buf)
         return FTQ_ERROR_INVALID_ARG;
-    const void *cmd_key = mtl_cmd_buf;
-    if (!mtl_compute_encoder) {
-        if (c->borrowed_count.load(std::memory_order_acquire) != 0u) {
-            std::lock_guard<std::mutex> bg(c->borrowed_mu);
-            for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
-                if (c->borrowed_slots[i].cmd == cmd_key) {
-                    c->borrowed_slots[i].cmd = nullptr;
-                    c->borrowed_slots[i].enc = nil;
-                    c->borrowed_slots[i].concurrent = false;
-                    c->borrowed_count.fetch_sub(1u, std::memory_order_release);
-                    return FTQ_OK;
-                }
-            }
-        }
-        if (c->borrowed_overflow.load(std::memory_order_acquire) != 0u && c->scratch_pool) {
-            @autoreleasepool {
-                Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
-                if (cmd.device != c->device) return FTQ_ERROR_INVALID_ARG;
-                std::lock_guard<std::mutex> g(c->scratch_pool->mu);
-                FTQCmdScratchBatch *batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
-                if (batch && batch->borrowedEnc != nil) {
-                    batch->borrowedEnc = nil;
-                    batch->borrowedConcurrent = false;
-                    c->borrowed_overflow.fetch_sub(1u, std::memory_order_release);
-                }
-            }
-        }
-        return FTQ_OK;
-    }
     Command cmd = (__bridge id<MTLCommandBuffer>)mtl_cmd_buf;
-    if (cmd.device != c->device)
+    Encoder enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder;
+    if (cmd.device != c->device || (enc && enc.device != c->device))
         return FTQ_ERROR_INVALID_ARG;
-    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_compute_encoder;
-    if (enc.device != c->device)
-        return FTQ_ERROR_INVALID_ARG;
-    {
-        std::lock_guard<std::mutex> bg(c->borrowed_mu);
-        size_t free_idx = ftq_metal_ctx::kBorrowedSlots;
-        for (size_t i = 0u; i < ftq_metal_ctx::kBorrowedSlots; ++i) {
-            if (c->borrowed_slots[i].cmd == cmd_key) {
-                c->borrowed_slots[i].enc = enc;
-                c->borrowed_slots[i].concurrent = (is_concurrent != 0u);
-                return FTQ_OK;
-            }
-            if (free_idx == ftq_metal_ctx::kBorrowedSlots && c->borrowed_slots[i].cmd == nullptr) {
-                free_idx = i;
-            }
-        }
-        if (free_idx < ftq_metal_ctx::kBorrowedSlots) {
-            c->borrowed_slots[free_idx].cmd = cmd_key;
-            c->borrowed_slots[free_idx].enc = enc;
-            c->borrowed_slots[free_idx].concurrent = (is_concurrent != 0u);
-            c->borrowed_count.fetch_add(1u, std::memory_order_release);
-            return FTQ_OK;
-        }
+
+    FTQEncoderRegistry *registry = c->borrowed_encoders;
+    if (!registry) return FTQ_ERROR_OUT_OF_MEMORY;
+    FTQBorrowedEncoder *binding = nil;
+    if (enc) {
+        binding = [FTQBorrowedEncoder new];
+        if (!binding) return FTQ_ERROR_OUT_OF_MEMORY;
+        registry->count.fetch_add(1u, std::memory_order_release);
+        binding->registry = registry;
+        binding->encoder = enc;
+        binding->concurrent = is_concurrent != 0u;
     }
-    @autoreleasepool {
-        if (!c->scratch_pool)
-            return FTQ_ERROR_BACKEND;
-        std::shared_ptr<ScratchPool> pool = c->scratch_pool;
-        bool need_handler = false;
-        FTQCmdScratchBatch *batch = nil;
-        {
-            std::lock_guard<std::mutex> g(pool->mu);
-            batch = (FTQCmdScratchBatch *)objc_getAssociatedObject(cmd, &kCmdScratchBatchKey);
-            if (!batch) {
-                batch = [FTQCmdScratchBatch new];
-                objc_setAssociatedObject(cmd, &kCmdScratchBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                need_handler = true;
-            }
-            if (batch->borrowedEnc == nil) {
-                c->borrowed_overflow.fetch_add(1u, std::memory_order_release);
-            }
-            batch->borrowedEnc = enc;
-            batch->borrowedConcurrent = (is_concurrent != 0u);
-        }
-        if (need_handler) {
-            [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-                pool->recycleBatch(batch);
-            }];
-        }
-        return FTQ_OK;
-    }
+    const void *key = (__bridge const void *)registry;
+    objc_setAssociatedObject(cmd, key, binding, OBJC_ASSOCIATION_RETAIN);
+    return FTQ_OK;
 }
 
 /* ---------- Internal bridge accessors for the fused epilogue TU (ftq_metal_epilogue.mm) ---------- */

@@ -109,6 +109,31 @@ inline float ldexp_pow2_f32(float x, int delta_exp) {
     return as_type<float>(sign | rounded);
 }
 
+inline int binary_exponent_f32(uint magnitude) {
+    int exp = int(magnitude >> 23u);
+    return exp != 0 ? exp - 127 : -118 - int(clz(magnitude));
+}
+
+// Apply both scale factors without overflowing or losing a representable product in the first multiply.
+inline float scale_dot(float dot, float wa, float xa) {
+    uint db = as_type<uint>(dot);
+    uint wb = as_type<uint>(wa);
+    uint xb = as_type<uint>(xa);
+    uint du = db & 0x7FFFFFFFu;
+    uint wu = wb & 0x7FFFFFFFu;
+    uint xu = xb & 0x7FFFFFFFu;
+    uint lo = min(du, min(wu, xu));
+    uint hi = max(du, max(wu, xu));
+    if ((lo >= 0x2B800000u && hi < 0x54000000u) || hi >= 0x7F800000u)
+        return (dot * wa) * xa;
+    if (lo == 0u) return as_type<float>((db ^ wb ^ xb) & 0x80000000u);
+    int de = binary_exponent_f32(du);
+    int we = binary_exponent_f32(wu);
+    int xe = binary_exponent_f32(xu);
+    float mant = ldexp_pow2_f32(dot, -de) * ldexp_pow2_f32(wa, -we) * ldexp_pow2_f32(xa, -xe);
+    return ldexp_pow2_f32(mant, de + we + xe);
+}
+
 inline float scale_w8a8_dot(int dot_i32, float ws, float xs) {
     float v = float(dot_i32) * 0.015625f;
     int shift = 0;

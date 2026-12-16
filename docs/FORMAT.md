@@ -38,7 +38,9 @@ tile_bytes   = 4 * rate_q3;                                // EXACT, zero paddin
 | **7.000** | **56** | **32** | **5** | **224 B** | Fast path (`nc == 32` + 4b + 1b planes) |
 | **8.000** | **64** | **32** | **6** | **256 B** | Fast path (`nc == 32` + 4b + 2b planes) |
 
-All integer rates `2, 3, 4, 5, 6, 7, 8 bpw` share `nc == 32` (exactly **1 `uint32_t` coarse word per 16-weight row**, zero cross-word bit-funneling, 16-branch exact Viterbi).
+All integer rates `2, 3, 4, 5, 6, 7, 8 bpw` share `nc == 32` (exactly **1 `uint32_t` coarse word per 16-weight row**, zero cross-word bit-funneling, 16-branch Viterbi).
+
+`FTQ_QUALITY_EXACT` searches all 65,536 states at each step. The first pass allows any initial state and chooses a terminal state. The second pass finds the minimum-cost path with that state fixed at both ends for the current scales and fine step. The boundary is an estimate, so another closed path with a different boundary can have lower error.
 
 ---
 
@@ -70,7 +72,7 @@ uint32_t pair_h2 = lut_half2[idx] ^ (h & 0x80008000u);
 Four symmetric canonical built-in Gaussian pair tables (`M = 1024` or `512`):
 - `u_m = 0.5 + 0.5 * (m + 0.5) / M`
 - `v_m = 0.5 + 0.5 * frac(m * phi + 0.5 / M)`, where `phi = (sqrt(5) - 1) / 2`
-- `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Decode `half2` GEMV runs with zero extra instructions and `dequant_i8` can use the exact INT8 grid path when tile-row eligible (with per-row `absmax / 127` fallback if an element overflows `[-127, 127]`).
+- `FTQ_LUT_INT8_1024` (default `< 5.500 bpw`, 2 KB) and `FTQ_LUT_INT8_512` (1 KB): quantized to exact integer magnitudes `q_i8 ∈ [0..127]`, mapped losslessly into FP16/FP32 by exact dyadic factor `2^-6` (`1/64`) so Decode `half2` GEMV runs with zero extra instructions and `dequant_i8` can use the exact INT8 grid path when tile-row eligible (with saturation by default or per-row `absmax / 127` fallback on overflow with `FTQ_VERIFY_I8_OVERFLOW=ON`).
 - `FTQ_LUT_FP16_1024` (default `>= 5.500 bpw`, 4 KB) and `FTQ_LUT_FP16_512` (2 KB): `(Phi^-1(u_m), Phi^-1(v_m))` rounded to IEEE binary16 with sign bit cleared (ideal for `5.5–8.0 bpw` or FP16/BF16 Prefill; raw C callers passing a custom INT8 LUT at `rate_q3 >= 44` must set `fmt.lut_kind` explicitly after `ftq_format_init`).
 
 ### 3.3 Plane-Major Coalesced Fine Sub-Planes (`32 * fine_bits` bytes)

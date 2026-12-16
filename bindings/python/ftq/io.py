@@ -206,7 +206,7 @@ class SafetensorsWriter:
             raise ValueError(f"invalid raw tensor name: {name!r}")
         if name in self._phys_keys:
             raise ValueError(f"physical safetensors key collision: {name!r}")
-        arr = np.ascontiguousarray(array)
+        arr = np.asarray(array)
         if dtype_override is not None:
             if dtype_override not in _DTYPE_TO_NP:
                 raise ValueError(f"unsupported dtype_override: {dtype_override!r}")

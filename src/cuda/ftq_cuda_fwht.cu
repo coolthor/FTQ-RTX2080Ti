@@ -201,8 +201,8 @@ __global__ void fwht_f16_rows(uint16_t *data, size_t blocks, size_t sign_blocks,
     }
 }
 
-// Fused zero-pad + pre-sign + FWHT-128 + FP16 pack, eliminating three kernel launches and intermediate FP32 buffers for rotated GEMV forward.
-__global__ void fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, uint16_t *dst_f16,
+// Fused zero-pad + pre-sign + FWHT-128 with a float output to preserve the full rotated input range.
+__global__ void fwht_f16_to_f32_pre(const uint16_t *x, unsigned valid_cols, float *dst_f32,
                                       size_t blocks, size_t sign_blocks, const uint8_t *signs) {
     unsigned lane = threadIdx.x & 31u;
     for (size_t b = size_t(blockIdx.x) * 4u + (threadIdx.x >> 5); b < blocks;
@@ -232,7 +232,7 @@ __global__ void fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, ui
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
-            write_value(dst_f16 + base + i, a[k] * 0.08838834764831844f);
+            dst_f32[base + i] = a[k] * 0.08838834764831844f;
         }
     }
 }
@@ -278,7 +278,7 @@ __global__ void fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsi
 // Batched rotated GEMM forward/backward helpers supporting arbitrary ld_x / ld_y strides without extra padding/slice launches.
 __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                             uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
-                                            const uint8_t *signs) {
+                                            const uint8_t *signs, const float *inv_scales) {
     unsigned lane = threadIdx.x & 31u;
     size_t total_blocks = size_t(batch) * blocks_per_row;
     for (size_t b = size_t(blockIdx.x) * 4u + (threadIdx.x >> 5); b < total_blocks;
@@ -288,12 +288,13 @@ __global__ void fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, u
         size_t col_base = sb * 128u;
         const uint16_t *x_row = x + ptrdiff_t(m) * ld_x;
         uint16_t *dst_blk = dst_f16 + b * 128u;
+        const float inv = inv_scales[m];
         float a[4];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             unsigned i = lane + 32u * k;
             size_t col = col_base + i;
-            a[k] = (col < valid_cols) ? read_value(x_row[col]) : 0.0f;
+            a[k] = (col < valid_cols) ? read_value(x_row[col]) * inv : 0.0f;
             if (signs && ((signs[sb * 16u + i / 8u] >> (i & 7u)) & 1u)) a[k] = -a[k];
         }
         #pragma unroll
@@ -409,18 +410,19 @@ __global__ void convert_2d_f32_to_f16(const float *out_f32, unsigned pr, uint16_
     }
 }
 
-__global__ void __launch_bounds__(256) compute_fp16_row_scales_f32_kernel(
-    const float *x, ptrdiff_t ld_x, unsigned valid_cols, uint32_t batch,
+template<class X>
+__global__ void __launch_bounds__(256) compute_fp16_row_scales_kernel(
+    const X *x, ptrdiff_t ld_x, unsigned valid_cols, uint32_t batch,
     float safe_limit, float *scales, float *inv_scales) {
     unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     __shared__ unsigned sm_warp_mx_bits[WARPS];
     __shared__ int sm_warp_nan[WARPS];
     for (uint64_t m = blockIdx.x; m < uint64_t(batch); m += gridDim.x) {
-        const float *x_row = x + ptrdiff_t(m) * ld_x;
+        const X *x_row = x + ptrdiff_t(m) * ld_x;
         unsigned local_mx_bits = 0u;
         bool local_nf = false;
         for (size_t c = tid; c < size_t(valid_cols); c += gemv_threads) {
-            float v = x_row[c];
+            float v = read_value(x_row[c]);
             if (!isfinite(v)) local_nf = true;
             else local_mx_bits = max_f32_abs_bits(local_mx_bits, v);
         }
@@ -714,11 +716,11 @@ ftq_status launch_f32_to_f16_2d(const float *src, unsigned pc, unsigned rows, un
     return status(cudaGetLastError());
 }
 
-ftq_status launch_fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, uint16_t *dst_f16,
+ftq_status launch_fwht_f16_to_f32_pre(const uint16_t *x, unsigned valid_cols, float *dst_f32,
                                         size_t blocks, size_t sign_blocks, const uint8_t *signs,
                                         cudaStream_t stream) {
-    fwht_f16_pad_copy_pre<<<grid((blocks + 3u) / 4u), threads, 0, stream>>>(
-        x, valid_cols, dst_f16, blocks, sign_blocks, signs);
+    fwht_f16_to_f32_pre<<<grid((blocks + 3u) / 4u), threads, 0, stream>>>(
+        x, valid_cols, dst_f32, blocks, sign_blocks, signs);
     return status(cudaGetLastError());
 }
 
@@ -732,10 +734,10 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
 
 ftq_status launch_fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                               uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
-                                              const uint8_t *signs, cudaStream_t stream) {
+                                              const uint8_t *signs, const float *inv_scales, cudaStream_t stream) {
     size_t total_blocks = size_t(batch) * blocks_per_row;
     fwht_f16_pad_copy_pre_batch<<<grid((total_blocks + 3u) / 4u), threads, 0, stream>>>(
-        x, ld_x, valid_cols, dst_f16, batch, blocks_per_row, signs);
+        x, ld_x, valid_cols, dst_f16, batch, blocks_per_row, signs, inv_scales);
     return status(cudaGetLastError());
 }
 
@@ -769,7 +771,15 @@ ftq_status launch_convert_2d_f32_to_f16(const float *out_f32, unsigned pr, uint1
 ftq_status launch_compute_fp16_row_scales_f32(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
                                               uint32_t batch, float safe_limit, float *scales,
                                               float *inv_scales, cudaStream_t stream) {
-    compute_fp16_row_scales_f32_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
+    compute_fp16_row_scales_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
+        x, ld_x, valid_cols, batch, safe_limit, scales, inv_scales);
+    return status(cudaGetLastError());
+}
+
+ftq_status launch_compute_fp16_row_scales_f16(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                              uint32_t batch, float safe_limit, float *scales,
+                                              float *inv_scales, cudaStream_t stream) {
+    compute_fp16_row_scales_kernel<<<grid(batch), gemv_threads, 0, stream>>>(
         x, ld_x, valid_cols, batch, safe_limit, scales, inv_scales);
     return status(cudaGetLastError());
 }

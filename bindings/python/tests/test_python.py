@@ -559,6 +559,30 @@ class BindingSafetyTests(unittest.TestCase):
                 np.testing.assert_array_equal(r.get_tensor("layer.0.weight").decode(), t_rot.decode())
             gc.collect()
 
+    def test_blob_size_rejects_invalid_dimensions(self):
+        for invalid in (0, -1, 1.75, (1 << 32) + 1, True, np.bool_(True)):
+            for shape in ((invalid, 16), (16, invalid)):
+                with self.subTest(shape=shape), self.assertRaises(ValueError):
+                    ftq.blob_size_for_format(*shape)
+        self.assertEqual(ftq.blob_size_for_format(np.int64(1), 16),
+                         ftq.blob_size_for_format(1, 16))
+
+    def test_safetensors_writer_preserves_scalar_shape(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "scalar.safetensors"
+            writer = ftq.SafetensorsWriter()
+            scalar = np.array(2.0, dtype=np.float32)
+            writer.add_raw_tensor("scale", scalar)
+            writer.add_raw_tensor("vector", scalar.reshape(1))
+            strided = np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2]
+            writer.add_raw_tensor("strided", strided)
+            writer.write(path)
+            with ftq.open_reader(path) as reader:
+                np.testing.assert_array_equal(reader.get_raw_tensor("scale"), scalar)
+                self.assertEqual(reader.get_raw_tensor("scale").shape, ())
+                self.assertEqual(reader.get_raw_tensor("vector").shape, (1,))
+                np.testing.assert_array_equal(reader.get_raw_tensor("strided"), strided)
+
     def test_row_tile_get_rows_and_shared_rot_safetensors(self):
         rng = np.random.default_rng(31415)
         W = rng.standard_normal((7, 200), dtype=np.float32)
@@ -674,9 +698,12 @@ class BindingSafetyTests(unittest.TestCase):
                             "rotation_group": "layer0.moe",
                         },
                     )
+                    del got
                 got_emb = r.get_tensor("tok_emb")
                 self.assertTrue(bool(got_emb.fmt.flags & ftq.FTQ_FLAG_ROW_TILE))
                 np.testing.assert_array_equal(got_emb.get_rows([4, 1, 6]), t_emb.get_rows([4, 1, 6]))
+                del got_emb
+            gc.collect()
 
             # Multi-tensor ROW_TILE archive where first tensor leaves second payload at 2 (mod 4) offset (offset=18)
             W_odd = rng.standard_normal((1, 128), dtype=np.float32)

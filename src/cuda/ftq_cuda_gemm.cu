@@ -7,6 +7,9 @@ using namespace ftq_cuda_internal;
 
 namespace {
 
+// Below 65504 / sqrt(128), with headroom for rounding in the normalized FWHT.
+constexpr float kFp16FwhtInputLimit = 5789.0f;
+
 template<int NC, int FB, int LutBits, bool FullTile, bool SplitK = false, int H2_WARPS = 4, class X, class Y>
 __global__ void __launch_bounds__(H2_WARPS * 32) gemv_h2(
     Weights w, const X *x, unsigned nx, Y *y, unsigned ny,
@@ -1411,13 +1414,13 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
             : launch_gemv(w->view(), w->pr, x, w->fmt.cols, y, w->fmt.rows, stream, ctx->sm_count);
     }
 
-    // signs_in only (common for MLP down/o_proj or input-rotated weights) without overlap: 2 launches, no intermediate FP32 buffer.
+    // Keep the rotated input in FP32. Finite half inputs can exceed 65504 after the FWHT.
     if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
-        uint16_t *packed = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(uint16_t), stream));
+        float *packed = nullptr;
+        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), size_t(w->pc) * sizeof(float), stream));
         auto enqueue_in = [&]() -> ftq_status {
             size_t in_blocks = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre(
+            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
                 x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
             return w->fp16_mma_safe
                 ? launch_gemv_h2(w->view(), w->pr, packed, w->pc, y, w->fmt.rows, stream, ctx->sm_count, ctx)
@@ -1431,23 +1434,24 @@ ftq_status ftq_cuda_gemv_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
     // Remaining cases (signs_out or x/y overlap): single stream-ordered scratch allocation + fused pre/post FWHT.
     void *tmp_raw = nullptr;
     size_t out_bytes = size_t(w->pr) * sizeof(float);
-    size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(uint16_t) : 0u;
+    size_t packed_bytes = w->signs_in_ptr ? size_t(w->pc) * sizeof(float) : 0u;
     FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, out_bytes + packed_bytes, stream));
     float *out = static_cast<float *>(tmp_raw);
     auto enqueue = [&]() -> ftq_status {
-        const uint16_t *input = x;
-        unsigned nx = w->fmt.cols;
+        auto run_gemv = [&](const auto *input, unsigned nx) -> ftq_status {
+            return w->fp16_mma_safe
+                ? launch_gemv_h2(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count, ctx)
+                : launch_gemv(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count);
+        };
         if (w->signs_in_ptr) {
-            uint16_t *packed = reinterpret_cast<uint16_t *>(out + w->pr);
+            float *packed = out + w->pr;
             size_t in_blocks = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre(
-                x, nx, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
-            input = packed;
-            nx = w->pc;
+            FTQ_RETURN_IF_ERROR(launch_fwht_f16_to_f32_pre(
+                x, w->fmt.cols, packed, in_blocks, in_blocks, w->signs_in_ptr, stream));
+            FTQ_RETURN_IF_ERROR(run_gemv(packed, w->pc));
+        } else {
+            FTQ_RETURN_IF_ERROR(run_gemv(x, w->fmt.cols));
         }
-        FTQ_RETURN_IF_ERROR(w->fp16_mma_safe
-            ? launch_gemv_h2(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count, ctx)
-            : launch_gemv(w->view(), w->pr, input, nx, out, w->pr, stream, ctx->sm_count));
         if (w->signs_out_ptr) {
             size_t out_blocks = size_t(w->pr / 128u);
             return launch_fwht_f32_to_f16_post(
@@ -1559,56 +1563,48 @@ ftq_status ftq_cuda_gemm_f16_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
         return launch_gemm_f16(w->view(), w->pr, batch, d_x, ld_x, w->fmt.cols, d_y, ld_y, w->fmt.rows, allow_mma, stream);
     }
 
-    size_t packed_elems = 0, packed_bytes = 0;
-    if (w->signs_in_ptr) {
-        if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pc), &packed_elems) ||
-            !ftq_internal::safe_mul_size(packed_elems, sizeof(uint16_t), &packed_bytes)) {
-            return FTQ_ERROR_BAD_SHAPE;
-        }
-    }
-
-    if (w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
-        uint16_t *packed = nullptr;
-        FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, reinterpret_cast<void **>(&packed), packed_bytes, stream));
-        auto enqueue_in = [&]() -> ftq_status {
-            size_t in_bpr = size_t(w->pc / 128u);
-            FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
-                d_x, ld_x, w->fmt.cols, packed, batch, in_bpr, w->signs_in_ptr, stream));
-            return launch_gemm_f16(w->view(), w->pr, batch, packed, ptrdiff_t(w->pc), w->pc,
-                                   d_y, ld_y, w->fmt.rows, allow_mma, stream);
-        };
-        ftq_status result = enqueue_in();
-        ftq_status cleanup = free_scratch_async(ctx, packed, stream);
-        return result == FTQ_OK ? cleanup : result;
-    }
-
-    size_t out_elems = 0, out_bytes = 0;
-    if (!ftq_internal::safe_mul_size(size_t(batch), size_t(w->pr), &out_elems) ||
-        !ftq_internal::safe_mul_size(out_elems, sizeof(float), &out_bytes) ||
-        out_bytes > SIZE_MAX - packed_bytes) {
+    const bool need_f32_out = w->signs_out_ptr || overlap;
+    size_t out_bytes = 0u, packed_bytes = 0u, scale_bytes = 0u, total_bytes = 0u;
+    if ((need_f32_out && !mul_align256_size(size_t(batch), size_t(w->pr), sizeof(float), &out_bytes)) ||
+        (w->signs_in_ptr &&
+         (!mul_align256_size(size_t(batch), size_t(w->pc), sizeof(uint16_t), &packed_bytes) ||
+          !mul_align256_size(size_t(batch), 2u, sizeof(float), &scale_bytes))) ||
+        !ftq_internal::safe_add_size(out_bytes, packed_bytes, &total_bytes) ||
+        !ftq_internal::safe_add_size(total_bytes, scale_bytes, &total_bytes)) {
         return FTQ_ERROR_BAD_SHAPE;
     }
 
     void *tmp_raw = nullptr;
-    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, out_bytes + packed_bytes, stream));
-    float *out = static_cast<float *>(tmp_raw);
+    FTQ_RETURN_IF_ERROR(alloc_scratch_async(ctx, &tmp_raw, total_bytes, stream));
+    uint8_t *cur = static_cast<uint8_t *>(tmp_raw);
+    float *out = need_f32_out ? reinterpret_cast<float *>(cur) : nullptr;
+    cur += out_bytes;
+    uint16_t *packed = packed_bytes ? reinterpret_cast<uint16_t *>(cur) : nullptr;
+    cur += packed_bytes;
+    float *scales = scale_bytes ? reinterpret_cast<float *>(cur) : nullptr;
     auto enqueue = [&]() -> ftq_status {
         const uint16_t *input = d_x;
         ptrdiff_t in_ld = ld_x;
         unsigned nx = w->fmt.cols;
-        if (w->signs_in_ptr) {
-            uint16_t *packed = reinterpret_cast<uint16_t *>(out + out_elems);
-            size_t in_bpr = size_t(w->pc / 128u);
+        if (packed) {
+            float *inv_scales = scales + batch;
+            const size_t in_bpr = size_t(w->pc / 128u);
+            FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f16(
+                d_x, ld_x, nx, batch, kFp16FwhtInputLimit, scales, inv_scales, stream));
             FTQ_RETURN_IF_ERROR(launch_fwht_f16_pad_copy_pre_batch(
-                d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, stream));
+                d_x, ld_x, nx, packed, batch, in_bpr, w->signs_in_ptr, inv_scales, stream));
             input = packed;
             in_ld = ptrdiff_t(w->pc);
             nx = w->pc;
         }
+        if (!need_f32_out) {
+            return launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
+                                   d_y, ld_y, w->fmt.rows, allow_mma, stream, scales);
+        }
         FTQ_RETURN_IF_ERROR(launch_gemm_f16(w->view(), w->pr, batch, input, in_ld, nx,
-                                            out, ptrdiff_t(w->pr), w->pr, allow_mma, stream));
+                                            out, ptrdiff_t(w->pr), w->pr, allow_mma, stream, scales));
         if (w->signs_out_ptr) {
-            size_t out_bpr = size_t(w->pr / 128u);
+            const size_t out_bpr = size_t(w->pr / 128u);
             return launch_fwht_f32_to_f16_post_batch(
                 out, d_y, ld_y, w->fmt.rows, batch, out_bpr, w->signs_out_ptr, stream);
         }
@@ -1794,7 +1790,7 @@ ftq_status ftq_cuda_gemm_f32_device(ftq_cuda_ctx *ctx, const ftq_cuda_tensor *w,
                                       (double(accum_k) * double(w->max_abs_w) * x_f16_cap <= 65000.0);
             if (w->signs_in_ptr) {
                 FTQ_RETURN_IF_ERROR(launch_compute_fp16_row_scales_f32(
-                    d_x, ld_x, w->fmt.cols, batch, 5789.0f, f16_scales, f16_inv_scales, stream));
+                    d_x, ld_x, w->fmt.cols, batch, kFp16FwhtInputLimit, f16_scales, f16_inv_scales, stream));
                 size_t in_bpr = size_t(w->pc / 128u);
                 FTQ_RETURN_IF_ERROR(launch_fwht_f32_pre_batch_f16(
                     d_x, ld_x, w->fmt.cols, x16, batch, in_bpr, w->signs_in_ptr, f16_inv_scales, stream));

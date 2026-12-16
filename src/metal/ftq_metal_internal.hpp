@@ -32,13 +32,17 @@
 #include <new>
 #include <vector>
 
-// Scratch buffers checked out against one command buffer (released by its completion handler), plus the compute
-// encoder borrowed through ftq_metal_set_encoder. Implemented in ftq_metal_context.mm.
+// Scratch buffers checked out against one command buffer and released by its completion handler.
 @interface FTQCmdScratchBatch : NSObject {
 @public
     std::vector<id<MTLBuffer>> bufs;
-    id<MTLComputeCommandEncoder> borrowedEnc;
-    bool borrowedConcurrent;
+}
+@end
+
+__attribute__((visibility("hidden")))
+@interface FTQEncoderRegistry : NSObject {
+@public
+    std::atomic<size_t> count;
 }
 @end
 
@@ -231,12 +235,6 @@ struct I8RowParamsCache {
 } // namespace ftq_metal_internal
 
 /* Opaque public handles (declared in ftq/ftq_metal.h). */
-struct ftq_metal_borrowed_slot {
-    const void *cmd = nullptr;
-    id<MTLComputeCommandEncoder> enc = nil;
-    bool concurrent = false;
-};
-
 struct ftq_metal_ctx {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -264,11 +262,7 @@ struct ftq_metal_ctx {
     std::shared_ptr<ftq_metal_internal::ScratchPool> scratch_pool;
     mutable std::atomic<const void *> epilogue_fast_ptr{nullptr};
     mutable id epilogue_state_owner;
-    static constexpr size_t kBorrowedSlots = 4u;
-    mutable std::mutex borrowed_mu;
-    mutable ftq_metal_borrowed_slot borrowed_slots[kBorrowedSlots];
-    mutable std::atomic<uint32_t> borrowed_count{0u};
-    mutable std::atomic<uint32_t> borrowed_overflow{0u};
+    FTQEncoderRegistry *borrowed_encoders = [FTQEncoderRegistry new];
 };
 
 struct ftq_metal_tensor {

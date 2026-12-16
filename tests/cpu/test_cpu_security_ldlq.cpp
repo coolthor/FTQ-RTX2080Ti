@@ -143,6 +143,18 @@ int ftq_test_cpu_security_ldlq(void) {
             CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 8 * sizeof(float), &out, nullptr) == FTQ_ERROR_BUFFER_TOO_SMALL, "short stride rejected");
             ftq_exec bad_ex{ nullptr, 0, ftq_pool_parallel_for, pool.raw(), 0u };
             CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 16 * sizeof(float), &out, &bad_ex) == FTQ_ERROR_INVALID_ARG, "pfor n_workers==0 rejected");
+            std::vector<float> imp(256, 0.f);
+            eo.weights_imp = imp.data();
+            eo.weight_kind = FTQ_WEIGHT_DIAG;
+            imp[0] = std::numeric_limits<float>::infinity();
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 64, &out, nullptr) == FTQ_ERROR_INVALID_ARG, "reject infinite importance");
+            imp[0] = 0x1p100f;
+            imp[1] = 0x1p-60f;
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 64, &out, nullptr) == FTQ_OK, "accept mixed-scale importance");
+            std::fill(imp.begin(), imp.end(), 0.f);
+            eo.weight_kind = FTQ_WEIGHT_LDLQ;
+            imp[17] = -1.f;
+            CHECK(ftq_encode_f32(&fmt, &eo, W.data(), 64, &out, nullptr) == FTQ_ERROR_INVALID_ARG, "negative Hessian diagonal");
         }
 
         /* 8j. Reverse-Cholesky LDLQ proxy-loss test on BOTH asymmetric directions:

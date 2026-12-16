@@ -34,6 +34,148 @@ class TorchEncodeTests(unittest.TestCase):
         err = float(np.sum((ref.astype(np.float64) - rec.astype(np.float64)) ** 2))
         return 10.0 * np.log10(sig / (err + 1e-30))
 
+    def test_importance_common_exponent(self):
+        weights = torch.randn((16, 16), generator=torch.Generator().manual_seed(17))
+        diag = torch.arange(16, dtype=torch.float32) / 8
+        for imp in (diag, torch.diag(diag)):
+            def encode(factor):
+                return ftq.encode_torch(weights, bpw=2, importance=imp * factor, device="cpu").to_bytes()
+
+            baseline = encode(1.)
+            for exponent in (-100, 100, -30, -32, 32):
+                with self.subTest(rank=imp.ndim, exponent=exponent):
+                    self.assertEqual(encode(2. ** exponent), baseline)
+
+    def test_tiny_positive_importance_and_padded_lut_fit(self):
+        from unittest.mock import patch
+        from ftq import torch_encode
+
+        w = torch.randn((17, 19), generator=torch.Generator().manual_seed(38))
+        diag = torch.ones(19)
+        diag[0], diag[1] = 0., 1e-9
+        with patch.object(torch_encode, "_row_rms", wraps=torch_encode._row_rms) as rms:
+            tensor = ftq.encode_torch(w, bpw=2, importance=diag, fit_custom_lut=True,
+                                      hadamard=False, device="cpu")
+        self.assertEqual(tensor.decode().shape, (17, 19))
+        applied = rms.call_args.args[2]
+        torch.testing.assert_close(applied[:2], torch.tensor([1e-6, 1e-9]), atol=0., rtol=0.)
+        self.assertTrue((applied[19:] == 0).all())
+        diag[0], diag[1] = 2.0**100, 2.0**-60
+        with patch.object(torch_encode, "_row_rms", wraps=torch_encode._row_rms) as rms:
+            ftq.encode_torch(w, bpw=2, importance=diag, hadamard=False, device="cpu")
+        self.assertEqual(rms.call_args.args[2][1].item(), torch.finfo(torch.float32).tiny)
+
+    def test_importance_validation_and_subnormal_peak(self):
+        w = torch.randn((16, 16), generator=torch.Generator().manual_seed(3))
+        diag = torch.arange(16, dtype=torch.float32) / 8
+        for dev in {torch.device("cpu"), self.device}:
+            with self.subTest(device=dev):
+                ref = ftq.encode_torch(w, bpw=2, importance=diag, device=dev)
+                small = ftq.encode_torch(w, bpw=2, importance=diag * 2.0**-130, device=dev)
+                self.assertEqual(small.to_bytes(), ref.to_bytes())
+        diag[1] = -1
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            ftq.encode_torch(w, bpw=2, importance=torch.diag(diag), device="cpu")
+
+    def test_fp4_validates_block_scale_shapes(self):
+        from ftq.torch_encode import dequantize_input_to_f32
+
+        for fmt, block in (("mxfp4", 32), ("nvfp4", 16)):
+            packed = torch.full((1, block // 2 + 1), 0x22, dtype=torch.uint8)
+            units = 127 if fmt == "mxfp4" else 1
+            dtype = torch.uint8 if fmt == "mxfp4" else torch.float32
+            for shape in ((3, 2), (1, 3), (1, 1), (2,)):
+                with self.subTest(fmt=fmt, shape=shape), self.assertRaises(ValueError):
+                    dequantize_input_to_f32(packed, input_format=fmt,
+                                            input_scale=torch.full(shape, units, dtype=dtype))
+            restored = dequantize_input_to_f32(
+                packed, input_format=fmt, input_scale=torch.full((1, 2), units, dtype=dtype)
+            )
+            torch.testing.assert_close(restored, torch.ones(1, block + 2))
+
+        with self.assertRaisesRegex(ValueError, "tensor_scale"):
+            dequantize_input_to_f32(packed, input_format="nvfp4", input_scale=torch.ones(1, 2),
+                                    tensor_scale=torch.ones(3, 1))
+        with self.assertRaisesRegex(ValueError, "uint8"):
+            dequantize_input_to_f32(packed, input_format="mxfp4", input_scale=torch.full((1, 1), 127.5))
+        with self.assertRaisesRegex(ValueError, "floating-point"):
+            dequantize_input_to_f32(packed, input_format="nvfp4",
+                                    input_scale=torch.ones((1, 2), dtype=torch.uint8))
+
+    def test_fp32_scale_encoding_handles_large_and_small_weights(self):
+        weights = torch.ones((16, 16), dtype=torch.float32)
+        unit_weights = weights.numpy()
+        devices = {torch.device("cpu"): (1e20, 1e-26, 1e-40)}
+        if self.device.type != "cpu":
+            devices[self.device] = (1e20, 1e-26)
+        for dev, factors in devices.items():
+            for fit_lut in (False, True):
+                def encode(w):
+                    return ftq.encode_torch(w, bpw=2, scale_kind=ftq.FTQ_SCALE_FP32,
+                                            fit_custom_lut=fit_lut, device=dev)
+
+                ref = encode(weights).decode()
+                ref_error = np.linalg.norm(ref - unit_weights)
+                for factor in factors:
+                    with self.subTest(device=dev, fit_lut=fit_lut, factor=factor):
+                        decoded = encode(weights * factor).decode() / factor
+                        # Uniform input admits different trellis paths with similar error.
+                        self.assertLessEqual(np.linalg.norm(decoded - unit_weights), ref_error + 0.1)
+
+    def test_ftq_linear_fp16_lut_uses_same_weights_for_batch_and_checkpoint(self):
+        import io
+        from ftq.nn import FTQLinear
+
+        rng = np.random.default_rng(0)
+        weights = rng.standard_normal((16, 16), dtype=np.float32)
+        src = ftq.encode(weights, bpw=8, quality=ftq.FTQ_QUALITY_FAST)
+        dst = ftq.encode(weights * 2, bpw=8, quality=ftq.FTQ_QUALITY_FAST)
+        x = torch.ones(1, 16)
+        ref = torch.from_numpy(src.gemv(x.numpy()[0])).unsqueeze(0)
+        layer = FTQLinear(src)
+        torch.testing.assert_close(layer(x), ref)
+        with self.subTest("batched"):
+            torch.testing.assert_close(layer(x.repeat(2, 1)), ref.repeat(2, 1))
+        with self.subTest("compact"):
+            self.assertEqual(set(layer.state_dict()), {"_extra_state"})
+            self.assertIsNone(layer.w_q8_padded)
+        with self.subTest("uncached"):
+            uncached = FTQLinear.from_ftq_tensor(src, cache_decoded=False)
+            torch.testing.assert_close(uncached(x.repeat(2, 1)), ref.repeat(2, 1))
+            self.assertIsNone(uncached._decoded_weight)
+        with self.subTest("restored"):
+            data = io.BytesIO()
+            torch.save(layer.state_dict(), data)
+            data.seek(0)
+            loaded = FTQLinear(dst)
+            self.assertFalse(torch.allclose(loaded(x.repeat(2, 1)), ref.repeat(2, 1)))
+            loaded.load_state_dict(torch.load(data, weights_only=True))
+            torch.testing.assert_close(loaded(x), ref)
+            torch.testing.assert_close(loaded(x.repeat(2, 1)), ref.repeat(2, 1))
+            self.assertNotIn("_decoded_weight", loaded.state_dict())
+            torch.testing.assert_close(loaded.half()(x.half().repeat(2, 1)), ref.half().repeat(2, 1))
+        with self.subTest("legacy"):
+            codes, scales = src.dequant_i8(padded=True)
+            legacy_state = {"w_q8_padded": torch.from_numpy(codes), "w_scales_padded": torch.from_numpy(scales)}
+            with self.assertRaisesRegex(RuntimeError, "incomplete legacy"):
+                FTQLinear(dst).load_state_dict({"w_q8_padded": legacy_state["w_q8_padded"]}, strict=False)
+            with self.assertRaisesRegex(RuntimeError, "rotation"):
+                FTQLinear(dst).load_state_dict(dict(legacy_state, signs_in=torch.ones(128)), strict=False)
+            rotated = ftq.encode(weights, bpw=8, rot_in=True, quality=ftq.FTQ_QUALITY_FAST)
+            with self.assertRaisesRegex(RuntimeError, "rotation"):
+                FTQLinear(rotated).load_state_dict(legacy_state, strict=False)
+            legacy = FTQLinear(dst)
+            legacy.load_state_dict(legacy_state, strict=True)
+            self.assertIsNone(legacy.ftq_tensor)
+            torch.testing.assert_close(legacy(x).repeat(2, 1), legacy(x.repeat(2, 1)))
+            self.assertFalse(torch.allclose(legacy(x), ref))
+            restored = FTQLinear(dst)
+            restored.load_state_dict(legacy.state_dict())
+            torch.testing.assert_close(restored(x), legacy(x))
+            restored.load_state_dict(layer.state_dict())
+            torch.testing.assert_close(restored(x), ref)
+            self.assertIsNone(restored.w_q8_padded)
+
     def test_multi_dtype_fp32_fp16_bf16_fp8_mxfp4_nvfp4(self):
         rng = np.random.default_rng(2026)
         w_np = rng.standard_normal((64, 128)).astype(np.float32)
@@ -209,7 +351,7 @@ class TorchEncodeTests(unittest.TestCase):
         self.assertEqual(bytes(t_ext.lut), ext_lut.tobytes())
         self.assertEqual(ftq.from_bytes(t_ext.to_bytes()).to_bytes(), t_ext.to_bytes())
 
-        # 3. Rotated prefill parity on non-128-multiple 17x19 via FTQLinear (padded stored INT8) vs Decode GEMV!
+        # 3. Rotated prefill parity on non-128-multiple 17x19 via FTQLinear (logical FP32) vs Decode GEMV!
         W17 = rng.standard_normal((17, 19)).astype(np.float32)
         X_batch = rng.standard_normal((5, 19)).astype(np.float32)
         bias_np = rng.standard_normal((17,)).astype(np.float32)
@@ -223,13 +365,13 @@ class TorchEncodeTests(unittest.TestCase):
                 rel = np.linalg.norm(y_prefill[m] - y_gemv) / (np.linalg.norm(y_gemv) + 1e-8)
                 self.assertLess(rel, 1e-4, f"rot=({rot_in},{rot_out}) prefill vs gemv rel={rel}")
 
-        # 4. FTQLinear.load_state_dict() must invalidate cached ftq_tensor so CPU M=1 matches M=2!
+        # 4. Loading state replaces the original encoded weights.
         t_a = ftq.encode_torch(torch.from_numpy(rng.standard_normal((17, 19)).astype(np.float32)), bpw=4.0, refine_iters=1, device="cpu")
         t_b = ftq.encode_torch(torch.from_numpy(rng.standard_normal((17, 19)).astype(np.float32)), bpw=4.0, refine_iters=1, device="cpu")
         lin_src = FTQLinear.from_ftq_tensor(t_a, bias=torch.from_numpy(bias_np), device="cpu")
         lin_dst = FTQLinear.from_ftq_tensor(t_b, bias=torch.zeros(17), device="cpu")
         lin_dst.load_state_dict(lin_src.state_dict())
-        self.assertIsNone(lin_dst.ftq_tensor)
+        self.assertIsNotNone(lin_dst.ftq_tensor)
         x1 = torch.from_numpy(X_batch[:1])
         x2 = torch.from_numpy(X_batch[:2])
         np.testing.assert_allclose(lin_dst(x1).numpy(), lin_src(x1).numpy(), atol=1e-4, rtol=1e-4)

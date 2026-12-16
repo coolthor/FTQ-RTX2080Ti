@@ -1401,7 +1401,8 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     for (uint32_t i = 64u; i < epilogue->struct_size; ++i) {
         if (raw_ep[i] != 0u) return FTQ_ERROR_UNSUPPORTED;
     }
-    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED;
+    const uint32_t known_flags = FTQ_EPILOGUE_PACKED_GATE_UP | FTQ_EPILOGUE_PACKED_SWAPPED |
+                                 FTQ_EPILOGUE_EXT_UP;
     if ((epilogue->flags & ~known_flags) != 0u) return FTQ_ERROR_UNSUPPORTED;
     if ((epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) && !(epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP)) {
         return FTQ_ERROR_UNSUPPORTED;
@@ -1418,8 +1419,13 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
 
     const bool is_packed = (epilogue->flags & FTQ_EPILOGUE_PACKED_GATE_UP) != 0u;
     const bool is_swapped = (epilogue->flags & FTQ_EPILOGUE_PACKED_SWAPPED) != 0u;
+    const bool external_up = (epilogue->flags & FTQ_EPILOGUE_EXT_UP) != 0u;
+    if (external_up && (is_packed || epilogue->glu_op == FTQ_GLU_NONE ||
+                        epilogue->bias_kind == FTQ_BIAS_NONE || epilogue->gate_bias_kind != FTQ_BIAS_NONE)) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
     uint32_t out_rows = w->fmt.rows;
-    if (epilogue->glu_op == FTQ_GLU_NONE) {
+    if (epilogue->glu_op == FTQ_GLU_NONE || external_up) {
         if (is_packed) return FTQ_ERROR_UNSUPPORTED;
         if (w_gate != nullptr || epilogue->gate_bias_kind != FTQ_BIAS_NONE || gate_bias != nullptr) {
             return FTQ_ERROR_INVALID_ARG;
@@ -1463,7 +1469,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     if (bias != nullptr && ftq_internal::ranges_overlap(bias, span_bias_b, y, span_y_b)) {
         const bool exact_inplace = (bias == static_cast<const void *>(y)) &&
                                    (epilogue->bias_kind == FTQ_BIAS_FULL) &&
-                                   (epilogue->glu_op == FTQ_GLU_NONE) &&
+                                   (epilogue->glu_op == FTQ_GLU_NONE || external_up) &&
                                    (eff_bias_stride == (uint64_t)y_row_stride_bytes);
         if (!exact_inplace) return FTQ_ERROR_INVALID_ARG;
     }
@@ -1472,7 +1478,13 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     }
 
     const bool xy_overlap = ftq_internal::ranges_overlap(x, span_x_b, y, span_y_b);
-    if (epilogue->glu_op == FTQ_GLU_NONE) {
+    if (epilogue->glu_op == FTQ_GLU_NONE || external_up) {
+        // In external-up mode GEMM produces the gate and the bias buffer supplies u.
+        const auto combine = [&](float value, uint32_t b, uint32_t r) {
+            float u = load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+            return external_up ? apply_glu_f32_cpu(epilogue->glu_op, value, u, epilogue->glu_alpha,
+                                                  epilogue->glu_limit) : value + u;
+        };
         const bool inplace_bias = (epilogue->bias_kind == FTQ_BIAS_FULL && bias == static_cast<const void *>(y));
         if (!xy_overlap && !inplace_bias) {
             st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, y, y_row_stride_bytes, exec);
@@ -1481,7 +1493,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
                 for (uint32_t b = 0u; b < batch; ++b) {
                     float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
                     for (uint32_t r = 0u; r < out_rows; ++r) {
-                        yb[r] += load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+                        yb[r] = combine(yb[r], b, r);
                     }
                 }
             }
@@ -1500,7 +1512,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
                 const float *src_b = tmp_y + (size_t)b * out_rows;
                 float *yb = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y) + (ptrdiff_t)b * y_row_stride_bytes);
                 for (uint32_t r = 0u; r < out_rows; ++r) {
-                    yb[r] = src_b[r] + load_dense_bias_elem(bias, epilogue->bias_kind, eff_bias_stride, b, r);
+                    yb[r] = combine(src_b[r], b, r);
                 }
             }
         }

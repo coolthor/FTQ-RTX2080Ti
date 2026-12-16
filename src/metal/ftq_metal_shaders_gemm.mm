@@ -113,12 +113,35 @@ kernel void gemm_f32_batch8(device const uint *payload [[buffer(0)]], device con
     }
 }
 
+inline uint max_magnitude_f32x4(float4 x) {
+    uint4 v = as_type<uint4>(x) & 0x7FFFFFFFu;
+    return max(max(v.x, v.y), max(v.z, v.w));
+}
+
+inline float2 f16_row_scaling(uint rmax) {
+    if (rmax == 0u || rmax >= 0x7F800000u) return float2(1.0f, 0.0f);
+    // Keep the reciprocal finite and handle subnormal inputs with an exact exponent shift.
+    if (rmax < as_type<uint>(0x1p-118f)) return float2(0x1p-126f, 0x1p126f);
+    float amax = as_type<float>(rmax);
+    return float2(amax / 256.0f, 256.0f / amax);
+}
+
+inline float scale_input_f16(float x, float inv) {
+    return inv == 0x1p126f ? ldexp_pow2_f32(x, 126) : x * inv;
+}
+
+inline float4 scale_input_f16(float4 x, float inv) {
+    if (inv != 0x1p126f) return x * inv;
+    return float4(ldexp_pow2_f32(x.x, 126), ldexp_pow2_f32(x.y, 126),
+                  ldexp_pow2_f32(x.z, 126), ldexp_pow2_f32(x.w, 126));
+}
+
 // Unrotated variant of prep_scaled_f16_row for pc <= 4096: a single DRAM pass keeps the row (<= 8 float4 per
 // thread) in registers between the max-abs reduction and the scaled half4 store, with no threadgroup row buffer.
 inline void prep_scaled_f16_row_norot(device const float *srow, device half *drow, device float *dst_scale,
-                                      uint valid_cols, uint pc, uint sg, uint lane, threadgroup float *sg_max) {
+                                      uint valid_cols, uint pc, uint sg, uint lane, threadgroup uint *sg_max) {
     uint tid = 32u * sg + lane;
-    float lmax = 0.0f;
+    uint lmax = 0u;
     float4 vals[8];
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
@@ -131,29 +154,28 @@ inline void prep_scaled_f16_row_norot(device const float *srow, device half *dro
                        (c0 + 3u < valid_cols) ? srow[c0 + 3u] : 0.0f);
         }
         vals[j] = v;
-        lmax = max(lmax, max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
+        lmax = max(lmax, max_magnitude_f32x4(v));
     }
-    float sm = simd_max(lmax);
+    uint sm = simd_max(lmax);
     if (lane == 0u) sg_max[sg] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
-    float scale = (rmax > 0.0f && isfinite(rmax)) ? (rmax / 256.0f) : 1.0f;
-    float inv   = (rmax > 0.0f && isfinite(rmax)) ? (256.0f / rmax) : 0.0f;
-    if (tid == 0u) *dst_scale = scale;
+    uint rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    float2 scaling = f16_row_scaling(rmax);
+    if (tid == 0u) *dst_scale = scaling.x;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         uint c0 = 4u * (tid + 128u * j);
-        if (c0 < pc) *(device half4 *)(drow + c0) = half4(vals[j] * inv);
+        if (c0 < pc) *(device half4 *)(drow + c0) = half4(scale_input_f16(vals[j], scaling.y));
     }
 }
 
 // Convert strided [batch, valid_cols] float (with optional FWHT128_in) to scaled half [batch, pc] + float x_scale[batch].
 inline void prep_scaled_f16_row(device const float *srow, device half *drow, device float *dst_scale,
                                 device const uchar *signs, uint valid_cols, uint pc, bool rot_in,
-                                uint sg, uint lane, threadgroup float *row_buf, threadgroup float *sg_max) {
+                                uint sg, uint lane, threadgroup float *row_buf, threadgroup uint *sg_max) {
     uint tid = 32u * sg + lane;
     uint n_blocks = pc >> 7;
-    float lmax = 0.0f;
+    uint lmax = 0u;
 
     if (pc <= 4096u) {
         if (rot_in) {
@@ -167,7 +189,7 @@ inline void prep_scaled_f16_row(device const float *srow, device half *drow, dev
                     v[j] = (i < valid_cols) ? srow[i] : 0.0f;
                 }
                 v = fwht128_step_f32(v * load_fwht128_signs(signs, blk_off, lane), lane);
-                lmax = max(lmax, max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
+                lmax = max(lmax, max_magnitude_f32x4(v));
                 #pragma unroll
                 for (uint j = 0u; j < 4u; ++j) {
                     row_buf[index + 32u * j] = v[j];
@@ -176,21 +198,20 @@ inline void prep_scaled_f16_row(device const float *srow, device half *drow, dev
         } else {
             for (uint i = tid; i < pc; i += 128u) {
                 float val = (i < valid_cols) ? srow[i] : 0.0f;
-                lmax = max(lmax, fabs(val));
+                lmax = max(lmax, as_type<uint>(val) & 0x7FFFFFFFu);
                 row_buf[i] = val;
             }
         }
-        float sm = simd_max(lmax);
+        uint sm = simd_max(lmax);
         if (lane == 0u) sg_max[sg] = sm;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
-        float scale = (rmax > 0.0f && isfinite(rmax)) ? (rmax / 256.0f) : 1.0f;
-        float inv   = (rmax > 0.0f && isfinite(rmax)) ? (256.0f / rmax) : 0.0f;
-        if (tid == 0u) *dst_scale = scale;
+        uint rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+        float2 scaling = f16_row_scaling(rmax);
+        if (tid == 0u) *dst_scale = scaling.x;
         for (uint idx = tid; idx < (pc >> 2); idx += 128u) {
             uint c0 = 4u * idx;
             float4 vf(row_buf[c0], row_buf[c0 + 1u], row_buf[c0 + 2u], row_buf[c0 + 3u]);
-            *(device half4 *)(drow + c0) = half4(vf * inv);
+            *(device half4 *)(drow + c0) = half4(scale_input_f16(vf, scaling.y));
         }
         return;
     }
@@ -206,21 +227,20 @@ inline void prep_scaled_f16_row(device const float *srow, device half *drow, dev
                 v[j] = (i < valid_cols) ? srow[i] : 0.0f;
             }
             v = fwht128_step_f32(v * load_fwht128_signs(signs, blk_off, lane), lane);
-            lmax = max(lmax, max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
+            lmax = max(lmax, max_magnitude_f32x4(v));
         }
     } else {
         for (uint i = tid; i < pc; i += 128u) {
             float val = (i < valid_cols) ? srow[i] : 0.0f;
-            lmax = max(lmax, fabs(val));
+            lmax = max(lmax, as_type<uint>(val) & 0x7FFFFFFFu);
         }
     }
-    float sm = simd_max(lmax);
+    uint sm = simd_max(lmax);
     if (lane == 0u) sg_max[sg] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
-    float scale = (rmax > 0.0f && isfinite(rmax)) ? (rmax / 256.0f) : 1.0f;
-    float inv   = (rmax > 0.0f && isfinite(rmax)) ? (256.0f / rmax) : 0.0f;
-    if (tid == 0u) *dst_scale = scale;
+    uint rmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    float2 scaling = f16_row_scaling(rmax);
+    if (tid == 0u) *dst_scale = scaling.x;
     if (rot_in) {
         for (uint bx = sg; bx < n_blocks; bx += 4u) {
             uint blk_off = bx * 128u;
@@ -231,7 +251,7 @@ inline void prep_scaled_f16_row(device const float *srow, device half *drow, dev
                 uint i = index + 32u * j;
                 v[j] = (i < valid_cols) ? srow[i] : 0.0f;
             }
-            v = fwht128_step_f32(v * load_fwht128_signs(signs, blk_off, lane), lane) * inv;
+            v = scale_input_f16(fwht128_step_f32(v * load_fwht128_signs(signs, blk_off, lane), lane), scaling.y);
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 drow[index + 32u * j] = half(v[j]);
@@ -240,7 +260,7 @@ inline void prep_scaled_f16_row(device const float *srow, device half *drow, dev
     } else {
         for (uint i = tid; i < pc; i += 128u) {
             float val = (i < valid_cols) ? srow[i] : 0.0f;
-            drow[i] = half(val * inv);
+            drow[i] = half(scale_input_f16(val, scaling.y));
         }
     }
 }
@@ -260,7 +280,7 @@ kernel void f32_strided_pad_fwht_scale_f16_batch(device const float *src [[buffe
     uint b = group;
     if (b >= cfg.z) return;
     threadgroup float row_buf[4096];
-    threadgroup float sg_max[4];
+    threadgroup uint sg_max[4];
     prep_scaled_f16_row(src + ulong(b) * ld_src, dst_f16 + ulong(b) * cfg.y, &dst_scales[b],
                         signs, cfg.x, cfg.y, cfg.w != 0u, sg, lane, row_buf, sg_max);
 }
@@ -277,7 +297,7 @@ kernel void f32_strided_pad_scale_f16_batch(device const float *src [[buffer(0)]
     // cfg = {valid_cols, pc, batch, unused}
     uint b = group;
     if (b >= cfg.z) return;
-    threadgroup float sg_max[4];
+    threadgroup uint sg_max[4];
     prep_scaled_f16_row_norot(src + ulong(b) * ld_src, dst_f16 + ulong(b) * cfg.y, &dst_scales[b],
                               cfg.x, cfg.y, sg, lane, sg_max);
 }
@@ -677,7 +697,7 @@ kernel void gemm_f16_mma(device const uint *payload [[buffer(0)]],
         uint mg = m_base + m;
         uint ng = n_base + n;
         if (mg < cfg.z && ng < cfg.y) {
-            y[ulong(mg) * ld_y + ng] = C_sm[idx] * stored_row_scales[ng] * x_scales[mg];
+            y[ulong(mg) * ld_y + ng] = scale_dot(C_sm[idx], stored_row_scales[ng], x_scales[mg]);
         }
     }
 }
@@ -1357,7 +1377,7 @@ kernel void moe_prep_sorted_f16(device const uint *sorted_pair [[buffer(0)]],
     device const float *srow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
     device half *drow = x_sorted_f16 + ulong(pos) * ma.pc_max;
     threadgroup float row_buf[4096];
-    threadgroup float sg_max[4];
+    threadgroup uint sg_max[4];
     prep_scaled_f16_row(srow, drow, &x_scales[pos], sin, ma.valid_cols, sl.pc, rot_in,
                         sg, lane, row_buf, sg_max);
 }
@@ -1384,7 +1404,7 @@ kernel void moe_prep_sorted_f16_norot(device const uint *sorted_pair [[buffer(0)
     int32_t raw_id = *(device const int32_t *)((device const uchar *)ids + ulong(t) * ma.ids_tok_s + ulong(s) * ma.ids_slot_s);
     int slot = moe_resolve_slot(raw_id, expert_to_slot, ma, slots);
     device const float *srow = (device const float *)((device const uchar *)x + ulong(t) * ma.x_tok_s + ulong(sx) * ma.x_slot_s);
-    threadgroup float sg_max[4];
+    threadgroup uint sg_max[4];
     prep_scaled_f16_row_norot(srow, x_sorted_f16 + ulong(pos) * ma.pc_max, &x_scales[pos], ma.valid_cols,
                               slots[slot].pc, sg, lane, sg_max);
 }
@@ -1608,7 +1628,7 @@ inline void moe_grouped_f16_mma_impl(device const uint *payload_words,
         uint n = idx & 63u;
         uint ng = n_base + n;
         if (m < mt.m_len && ng < active_rows) {
-            float val = C_sm[idx] * scales_pool[sl.scales_off_elems + ng] * tg_xsc[m];
+            float val = scale_dot(C_sm[idx], scales_pool[sl.scales_off_elems + ng], tg_xsc[m]);
             if (ma.y_is_rot_buf) {
                 y[ulong(mt.pos_start + m) * ma.pr_max + ng] = val;
             } else {
@@ -1901,7 +1921,7 @@ kernel void gemm_f16_tensor(device const uint *payload [[buffer(0)]],
         uint n = idx & 63u;
         uint ng = n_base + n;
         if (ng < cfg.y) {
-            y[ulong(m_base + m) * ld_y + ng] = C_sm[idx] * stored_row_scales[ng] * x_scales[m_base + m];
+            y[ulong(m_base + m) * ld_y + ng] = scale_dot(C_sm[idx], stored_row_scales[ng], x_scales[m_base + m]);
         }
     }
 }
@@ -2085,7 +2105,7 @@ inline void moe_grouped_f16_tensor_impl(device const uint *payload_words,
         uint n = idx & 63u;
         uint ng = n_base + n;
         if (ng < active_rows) {
-            float val = C_sm[idx] * scales_pool[sl.scales_off_elems + ng] * tg_xsc[m];
+            float val = scale_dot(C_sm[idx], scales_pool[sl.scales_off_elems + ng], tg_xsc[m]);
             device float *drow = (device float *)((device uchar *)y + tg_yoff[m]);
             drow[ng] = val;
         }

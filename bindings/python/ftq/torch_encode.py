@@ -88,28 +88,36 @@ def dequantize_input_to_f32(
             raise ValueError(f"{fmt} requires 2D uint8 packed nibble tensor [rows, cols // 2]")
         rows, packed_cols = weights.shape
         cols = packed_cols * 2
+        block = 32 if fmt == "mxfp4" else 16
+        scale_shape = (rows, (cols + block - 1) // block)
+        if not isinstance(input_scale, torch.Tensor) or tuple(input_scale.shape) != scale_shape:
+            raise ValueError(f"{fmt} requires block-{block} input_scale with shape {scale_shape}")
+        if fmt == "mxfp4":
+            if input_scale.dtype != torch.uint8:
+                raise ValueError("mxfp4 requires E8M0 uint8 input_scale")
+            if tensor_scale is not None:
+                raise ValueError("mxfp4 does not accept tensor_scale")
+        elif not input_scale.is_floating_point():
+            raise ValueError("nvfp4 requires floating-point input_scale")
+        if isinstance(tensor_scale, torch.Tensor) and tensor_scale.numel() != 1:
+            raise ValueError("tensor_scale must be scalar")
+
         lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=weights.device)
         lo = lut[(weights & 0x0F).to(torch.int64)]
         hi = lut[((weights >> 4) & 0x0F).to(torch.int64)]
         w = torch.stack((lo, hi), dim=-1).reshape(rows, cols)
         if fmt == "mxfp4":
-            if input_scale is None:
-                raise ValueError("mxfp4 requires E8M0 uint8 block-32 input_scale [rows, ceil(cols/32)]")
             # IEEE E8M0 exponent-only scale: 2^(e - 127)
             e8m0 = input_scale.to(device=weights.device, dtype=torch.int32)
             sc = torch.ldexp(torch.ones(e8m0.shape, dtype=torch.float32, device=weights.device), e8m0 - 127)
-            sc = sc.repeat_interleave(32, dim=-1)[:, :cols]
-            return (w * sc).contiguous()
-        else:  # nvfp4
-            if input_scale is None:
-                raise ValueError("nvfp4 requires block-16 input_scale [rows, ceil(cols/16)]")
+        else:
             sc = input_scale.to(device=weights.device, dtype=torch.float32)
-            sc = sc.repeat_interleave(16, dim=-1)[:, :cols]
-            w = w * sc
-            if tensor_scale is not None:
-                ts = tensor_scale.to(device=weights.device, dtype=torch.float32) if isinstance(tensor_scale, torch.Tensor) else float(tensor_scale)
-                w = w * ts
-            return w.contiguous()
+        w = w * sc.repeat_interleave(block, dim=-1)[:, :cols]
+        if isinstance(tensor_scale, torch.Tensor):
+            w = w * tensor_scale.to(device=weights.device, dtype=torch.float32).reshape(())
+        elif tensor_scale is not None:
+            w = w * float(tensor_scale)
+        return w.contiguous()
 
     if weights.ndim != 2:
         raise ValueError("weights must be a 2D tensor [rows, cols]")
@@ -254,6 +262,26 @@ def _get_builtin_lut(lut_kind: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
     qa = np.clip(np.rint(a * 64.0), 0, 127).astype(np.int8)
     qb = np.clip(np.rint(b * 64.0), 0, 127).astype(np.int8)
     return a, b, qa, qb
+
+
+def _row_rms(
+    weights: torch.Tensor,
+    amax: torch.Tensor,
+    importance: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Rescale extreme rows before squaring to keep FP32 sums representable."""
+    extreme = (amax > 2.0**40) | ((amax > 0) & (amax < 2.0**-60))
+    normalizer = None
+    if bool(extreme.any()):
+        normalizer = torch.where(extreme, amax, 1.0)
+        weights = weights / normalizer[:, None]
+    squared = weights.square()
+    if importance is None:
+        mean_squared = squared.mean(dim=1)
+    else:
+        mean_squared = (squared * importance[None, :]).sum(dim=1) / importance.sum().clamp_min(1e-12)
+    rms = mean_squared.sqrt()
+    return rms if normalizer is None else rms * normalizer
 
 
 def _fit_custom_lut_torch(
@@ -517,6 +545,8 @@ def encode_torch(
         raise ValueError("weights contain non-finite (NaN/Inf) values")
 
     rows, cols = int(W_in.shape[0]), int(W_in.shape[1])
+    if rows == 0 or cols == 0:
+        raise ValueError("weights must have positive dimensions")
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
     if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
         if custom_lut is not None:
@@ -582,37 +612,50 @@ def encode_torch(
     ldlq_col_perm: Optional[torch.Tensor] = None
 
     if importance is not None:
-        imp_t = importance.to(device=dev, dtype=torch.float32)
+        if importance.shape not in ((cols,), (cols, cols)):
+            raise ValueError("importance must have shape (cols,) or (cols, cols)")
+        # MPS can flush subnormals before the peak reduction. Normalize the
+        # diagonal on CPU before upload, and only move a dense GPU Hessian
+        # back to CPU if its diagonal peak is itself subnormal.
+        imp_t = importance.to(dtype=torch.float32)
         if not bool(torch.isfinite(imp_t).all()):
             raise ValueError("importance contains non-finite values")
-        if imp_t.ndim == 1 and imp_t.shape[0] == cols:
-            if bool((imp_t < 0).any()):
-                raise ValueError("diagonal importance must be non-negative")
-            col_imp[:cols] = torch.clamp(imp_t, min=1e-6)
+        diag = imp_t if imp_t.ndim == 1 else imp_t.diagonal()
+        if imp_t.device.type == "mps":
+            diag = diag.cpu()
+        if bool((diag < 0).any()):
+            raise ValueError("diagonal importance must be non-negative")
+        peak = float(diag.amax().item())
+        if imp_t.ndim == 1:
+            imp_t = diag
+        elif 0.0 < peak < torch.finfo(torch.float32).tiny:
+            imp_t = imp_t.cpu()
+        if peak >= 2.0 or 0.0 < peak < 1.0:
+            imp_t = imp_t / math.ldexp(1.0, math.frexp(peak)[1] - 1)
+        if imp_t.ndim == 1:
+            col_imp[:cols] = torch.where(diag == 0, 1e-6, imp_t.clamp_min(torch.finfo(imp_t.dtype).tiny)).to(dev)
             if use_rot_in:
                 col_imp[cols:] = 1e-6
                 col_imp = col_imp.reshape(pc // 128, 128).mean(dim=1, keepdim=True).expand(-1, 128).reshape(pc).clone()
-        elif imp_t.ndim == 2 and imp_t.shape == (cols, cols):
+        else:
             H_use = torch.zeros((pc, pc), dtype=torch.float32, device=dev)
-            H_use[:cols, :cols] = imp_t
+            H_use[:cols, :cols] = imp_t.to(dev)
             if use_rot_in:
                 H_use = _fwht128_rows(H_use, signs_in_t)
                 H_use = _fwht128_cols(H_use, signs_in_t)
             col_imp, U_ldlq, ldlq_tile_col_order, ldlq_col_perm = _factor_ldlq_torch(H_use, tile_cols=tile_col_dim)
             if not use_rot_in and pc > cols:
                 col_imp[cols:] = 0.0
-        else:
-            raise ValueError("importance must have shape (cols,) or (cols, cols)")
 
     row_valid_mask = torch.ones((pr,), dtype=torch.float32, device=dev)
     if not use_rot_out and pr > rows:
         row_valid_mask[rows:] = 0.0
 
-    # Initial RMS for LUT fitting
     valid_r = pr if use_rot_out else rows
     valid_c = pc if use_rot_in else cols
-    init_rms = torch.zeros((pr,), dtype=torch.float32, device=dev)
-    init_rms[:valid_r] = torch.sqrt((stored_weights[:valid_r, :valid_c] ** 2).mean(dim=1))
+    amax = stored_weights.abs().amax(dim=1)
+    if not bool(torch.isfinite(amax).all()):
+        raise ValueError("rotated weights contain non-finite values")
 
     use_i8_lut = _is_lut_int8(lut_kind)
     custom_lut_np: Optional[np.ndarray] = None
@@ -633,6 +676,8 @@ def encode_torch(
             lqa = np.clip(np.rint(la * 64.0), 0, 127).astype(np.int8)
             lqb = np.clip(np.rint(lb * 64.0), 0, 127).astype(np.int8)
     elif fit_custom_lut:
+        valid_weights = stored_weights[:valid_r, :valid_c]
+        init_rms = _row_rms(valid_weights, amax[:valid_r])
         la, lb, lqa, lqb, custom_lut_np = _fit_custom_lut_torch(stored_weights, valid_r, valid_c, init_rms, lut_kind)
     else:
         la, lb, lqa, lqb = _get_builtin_lut(lut_kind)
@@ -664,17 +709,17 @@ def encode_torch(
     delta = def_delta
 
     # Initial row scales
-    w_sum = float(col_imp.sum().item())
-    row_scales = torch.sqrt(((stored_weights * stored_weights) * col_imp[None, :]).sum(dim=1) / max(w_sum, 1e-12)) / max(lut_rms, 1e-12)
+    row_scales = _row_rms(stored_weights, amax, col_imp) / max(lut_rms, 1e-12)
     row_scales = row_scales * row_valid_mask
     if flags & FTQ_FLAG_ROT_BOTH_128 == 0:
         max_span = lut_max + (0.5 * ((1 << fb) - 1) * delta if fb > 0 else 0.0)
-        amax = stored_weights.abs().max(dim=1).values
         need_prot = (amax > 2.0 * max_span * row_scales) & (row_valid_mask > 0)
         if max_span > 0.0:
             row_scales = torch.where(need_prot, amax / (1.5 * max_span), row_scales)
     if scale_kind == FTQ_SCALE_FP16:
         row_scales = row_scales.clamp(max=65504.0).to(torch.float16).to(torch.float32)
+    if not bool(torch.isfinite(row_scales).all()):
+        raise ValueError("weights produce non-finite row scales")
 
     tile_batch_size = int(tile_batch_size)
     if tile_batch_size <= 0:
@@ -706,12 +751,24 @@ def encode_torch(
     final_u = None
 
     for it in range(iters):
-        inv_sc = torch.where(row_scales > 0, 1.0 / torch.where(row_scales > 0, row_scales, torch.ones_like(row_scales)), torch.zeros_like(row_scales))
+        positive_scales = row_scales > 0
+        tiny_scales = positive_scales & (row_scales < torch.finfo(torch.float32).tiny)
+        reciprocal_scales = positive_scales & ~tiny_scales
+        inv_sc = torch.where(reciprocal_scales, torch.where(reciprocal_scales, row_scales, 1.0).reciprocal(), 0.0)
+        # A subnormal scale can be representable even when its reciprocal overflows.
+        divisor = torch.where(tiny_scales, row_scales, 1.0) if bool(tiny_scales.any()) else None
+
+        def normalize_rows(weights: torch.Tensor) -> torch.Tensor:
+            norm = weights * inv_sc[:, None]
+            if divisor is not None:
+                norm = torch.where(tiny_scales[:, None], weights / divisor[:, None], norm)
+            return norm
+
         w_mat = col_imp[None, :].expand(pr, pc) * row_valid_mask[:, None]
 
         if U_ldlq is None:
             # All tile columns independent -> batch ALL tiles across the whole matrix!
-            y_full = stored_weights * inv_sc[:, None]
+            y_full = normalize_rows(stored_weights)
             if row_tile:
                 y_tiles = y_full.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
                 w_tiles = w_mat.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
@@ -738,7 +795,7 @@ def encode_torch(
             for pos, tc in enumerate(ldlq_tile_col_order.tolist()):
                 p0, p1 = pos * tile_col_dim, (pos + 1) * tile_col_dim
                 c0, c1 = tc * tile_col_dim, (tc + 1) * tile_col_dim
-                y_strip = (W_work_ord[:, p0:p1] * inv_sc[:, None]).reshape(tile_rows, tile_elems)
+                y_strip = normalize_rows(W_work_ord[:, p0:p1]).reshape(tile_rows, tile_elems)
                 w_strip = w_mat[:, c0:c1].reshape(tile_rows, tile_elems)
                 st_s, c_s, rec_s, u_s = encode_tiles_chunked(y_strip, w_strip, delta)
                 st_grid[:, tc, :] = st_s
@@ -755,10 +812,10 @@ def encode_torch(
             final_u = u_grid.reshape(-1, tile_elems) if u_grid is not None else None
             coarse_all = coarse_grid.reshape(-1, tile_elems)
             if row_tile:
-                y_tiles = (W_target_ref * inv_sc[:, None]).reshape(pr, tiles_per_row, 128).reshape(-1, 128)
+                y_tiles = normalize_rows(W_target_ref).reshape(pr, tiles_per_row, 128).reshape(-1, 128)
                 w_tiles = w_mat.reshape(pr, tiles_per_row, 128).reshape(-1, 128)
             else:
-                y_tiles = (W_target_ref * inv_sc[:, None]).reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+                y_tiles = normalize_rows(W_target_ref).reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
                 w_tiles = w_mat.reshape(tile_rows, 16, tiles_per_row, 16).permute(0, 2, 1, 3).reshape(-1, 256)
 
         if it + 1 < iters:

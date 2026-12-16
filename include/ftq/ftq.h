@@ -149,7 +149,7 @@ static inline uint8_t ftq_default_lut_kind(uint16_t rate_q3) {
 #define FTQ_SCALE_FP32       1u  /* 1 x float per row */
 
 /* Encoder quality preset */
-#define FTQ_QUALITY_EXACT    0u  /* 2-pass full-65,536-state tail-biting Viterbi (highest accuracy, default) */
+#define FTQ_QUALITY_EXACT    0u  /* full-state Viterbi with a first-pass estimate of the ring boundary (default) */
 #define FTQ_QUALITY_BALANCED 1u  /* 2-pass beam-2048 tail-biting Viterbi (~8x faster encode, ~0.02 dB delta) */
 #define FTQ_QUALITY_FAST     2u  /* 2-pass beam-512 tail-biting Viterbi (~25x faster encode, ~0.06 dB delta) */
 
@@ -258,7 +258,7 @@ typedef struct ftq_format {
     uint32_t rows;            /* Logical output features (N) */
     uint32_t cols;            /* Logical input features (K) */
     uint32_t flags;           /* FTQ_FLAG_* bitmask */
-    uint16_t rate_q3;         /* Static rate_q3 (8..64), or mean target if FTQ_FLAG_VAR_RATE */
+    uint16_t rate_q3;         /* Static rate_q3 (8..64), or nominal rate without a VAR_RATE schedule */
     uint8_t  lut_kind;        /* FTQ_LUT_INT8_1024, FTQ_LUT_INT8_512, FTQ_LUT_FP16_1024, or FTQ_LUT_FP16_512 */
     uint8_t  scale_kind;      /* FTQ_SCALE_FP16 or FTQ_SCALE_FP32 */
     float    fine_delta;      /* Static fine step (0.0f = canonical default; ignored when FTQ_FLAG_VAR_RATE uses row_meta[tr].fine_delta) */
@@ -376,9 +376,19 @@ FTQ_API ftq_status ftq_format_validate(const ftq_format *fmt);
 FTQ_API ftq_status ftq_tensor_validate(const ftq_tensor *tensor);
 
 /* Query exact buffer sizes required for encoding / storing a tensor.
- * For FTQ_FLAG_VAR_RATE, pass row_rates_q3[num_tile_rows] (or NULL for upper bound using fmt->rate_q3). */
+ * For FTQ_FLAG_VAR_RATE, pass row_rates_q3[num_tile_rows] (or NULL to encode every tile row at fmt->rate_q3). */
 FTQ_API ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3,
                                     ftq_buffer_sizes *out_sizes);
+
+/* Worst-case allocation when the variable-rate schedule is not yet known.
+ * For static rates this returns the same sizes as ftq_encode_sizes(). */
+static inline ftq_status ftq_encode_sizes_upper_bound(const ftq_format *fmt, ftq_buffer_sizes *out_sizes) {
+    ftq_status status = ftq_format_validate(fmt);
+    if (status != FTQ_OK) return status;
+    ftq_format worst = *fmt;
+    if (worst.flags & FTQ_FLAG_VAR_RATE) worst.rate_q3 = FTQ_RATE_Q3_MAX;
+    return ftq_encode_sizes(&worst, NULL, out_sizes);
+}
 
 /* Query caller-owned scratch workspace bytes & alignment for op in FTQ_OP_*. */
 FTQ_API ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt,
@@ -616,7 +626,8 @@ _Static_assert(sizeof(ftq_moe_gemm_desc) == 72u, "ftq_moe_gemm_desc must be 72 b
 _Static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
 #endif
 
-/* Pure-F32 batched dense GEMM with optional fused bias/residual and dual/packed GLU epilogue (CPU reference). */
+/* Pure-F32 batched dense GEMM with optional fused bias/residual and dual/packed/external-up GLU epilogue (CPU reference).
+ * EXT_UP accepts FULL in-place up when bias and y have the same address and stride. */
 FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
     const ftq_tensor *w,
     const ftq_tensor *w_gate,

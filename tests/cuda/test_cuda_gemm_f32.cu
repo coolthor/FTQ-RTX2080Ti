@@ -1260,6 +1260,14 @@ int ftq_test_cuda_gemm_f32(void) {
                 if (op == FTQ_GLU_GEGLU) {
                     return 0.5f * g * (1.0f + std::tanh(0.79788456080286535588f * g * (1.0f + 0.044715f * g * g))) * u;
                 }
+                if (op == FTQ_GLU_SWIGLU_OAI || op == FTQ_GLU_SWIGLU_CLAMP) {
+                    const bool oai = op == FTQ_GLU_SWIGLU_OAI;
+                    const float lim = limit == 0.f ? 7.f : limit;
+                    const float slope = oai ? (alpha == 0.f ? 1.702f : alpha) : 1.f;
+                    g = std::fmin(g, lim);
+                    u = std::fmax(-lim, std::fmin(u, lim));
+                    return g / (1.f + std::exp(-g * slope)) * (oai ? 1.f + u : u);
+                }
                 if (op == FTQ_GLU_SITU) {
                     float act = (alpha * std::tanh(g / alpha)) / (1.0f + std::exp(-g));
                     float lin = (limit > 0.0f) ? (limit * std::tanh(u / limit)) : u;
@@ -1302,6 +1310,7 @@ int ftq_test_cuda_gemm_f32(void) {
             struct ExtUpCase {
                 bool rotated; uint32_t batch; uint32_t bias_kind; uint32_t glu_op;
                 float alpha; float limit; bool inplace; bool strided; uint32_t flags; double tol; const char *tag;
+                unsigned x_offset = 0;
             };
             const ExtUpCase cases[] = {
                 {false,  1u, FTQ_BIAS_BCAST, FTQ_GLU_SWIGLU, 0.0f, 0.0f, false, false, 0u, 2e-3, "eu M=1 bcast swiglu f32"},
@@ -1311,6 +1320,9 @@ int ftq_test_cuda_gemm_f32(void) {
                 {false, 64u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, false, true,  FTQ_GEMM_ALLOW_W8A8 | FTQ_GEMM_ALLOW_FP16, 3e-2, "eu M=64 strided w8a8"},
                 {false, 64u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, true,  true,  0u, 2e-3, "eu M=64 inplace strided f32"},
                 {true,  16u, FTQ_BIAS_FULL,  FTQ_GLU_SWIGLU, 0.0f, 0.0f, true,  false, FTQ_GEMM_ALLOW_FP16, 1.5e-2, "eu rot M=16 inplace"},
+                {false, 1u, FTQ_BIAS_FULL, FTQ_GLU_SWIGLU_OAI, 0.f, 0.f, true, false, 0u, 2e-3, "eu OAI defaults split K"},
+                {false, 1u, FTQ_BIAS_BCAST, FTQ_GLU_SWIGLU_CLAMP, 0.f, 0.f, false, false, 0u, 2e-3, "eu clamp defaults offset", 1u},
+                {false, 8u, FTQ_BIAS_FULL, FTQ_GLU_SWIGLU_OAI, 0.f, 0.f, false, true, 0u, 2e-3, "eu OAI defaults strided"},
             };
             for (const auto &c : cases) {
                 const uint32_t R = c.rotated ? 128u : R_eu;
@@ -1325,11 +1337,15 @@ int ftq_test_cuda_gemm_f32(void) {
                 std::normal_distribution<float> nd_eu_act(0.0f, 0.5f);
                 for (float &v : hx) v = nd_eu_act(rng_eu);
                 for (float &v : hb) v = nd_eu_act(rng_eu);
+                if (c.glu_op == FTQ_GLU_SWIGLU_OAI || c.glu_op == FTQ_GLU_SWIGLU_CLAMP)
+                    for (float &v : hb) v *= 32.f;
                 for (uint32_t m = 0; m < c.batch; ++m) {
                     CCHECK(ftq_gemv_f32(&tv, hx.data() + size_t(m) * C, ref_g.data() + size_t(m) * R, nullptr) == FTQ_OK, c.tag);
                 }
                 float *dx = nullptr, *db = nullptr, *dy = nullptr;
-                CCHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess, c.tag);
+                float *dx_base = nullptr;
+                CCHECK(cudaMalloc(&dx_base, (hx.size() + c.x_offset) * sizeof(float)) == cudaSuccess, c.tag);
+                dx = dx_base + c.x_offset;
                 CCHECK(cudaMemcpyAsync(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, stream) == cudaSuccess, c.tag);
                 if (c.inplace) {
                     CCHECK(cudaMalloc(&dy, hy.size() * sizeof(float)) == cudaSuccess, c.tag);
@@ -1368,7 +1384,7 @@ int ftq_test_cuda_gemm_f32(void) {
                 CCHECK(std::sqrt(e2 / (n2 + 1e-12)) < c.tol, c.tag);
                 cudaFree(dy);
                 if (!c.inplace) cudaFree(db);
-                cudaFree(dx);
+                cudaFree(dx_base);
             }
             ftq_cuda_tensor_destroy(ct_eu_rot);
             ftq_cuda_tensor_destroy(ct_eu);

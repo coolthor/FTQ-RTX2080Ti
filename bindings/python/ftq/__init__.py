@@ -920,8 +920,15 @@ def blob_size_for_format(
     Pass ``custom_lut=<ndarray>`` (or explicit ``lut_kind=...``) to match ``encode()``'s exact
     section sizing; ``custom_lut=True`` without ``lut_kind`` uses ``default_lut_kind(rate_q3)``.
     """
-    if int(rows) < 1 or int(cols) < 1:
-        raise ValueError("rows and cols must be positive integers")
+    if isinstance(rows, (bool, np.bool_)) or isinstance(cols, (bool, np.bool_)):
+        raise ValueError("rows and cols must be positive uint32 integers")
+    try:
+        rows = operator.index(rows)
+        cols = operator.index(cols)
+    except TypeError as exc:
+        raise ValueError("rows and cols must be positive uint32 integers") from exc
+    if not (1 <= rows <= 0xFFFFFFFF and 1 <= cols <= 0xFFFFFFFF):
+        raise ValueError("rows and cols must be positive uint32 integers")
     if row_bpws is not None and row_rates_q3 is not None:
         raise ValueError("supply only one of row_bpws and row_rates_q3")
     rq = 16 if (bpw is None and rate_q3 is None) else _rate_q3(bpw, rate_q3)
@@ -929,7 +936,7 @@ def blob_size_for_format(
     is_custom_arr = not is_custom_bool
     has_custom_lut = is_custom_arr or bool(custom_lut)
     fmt = FtqFormat()
-    _lib().ftq_format_init(ctypes.byref(fmt), int(rows), int(cols), rq)
+    _lib().ftq_format_init(ctypes.byref(fmt), rows, cols, rq)
     if lut_kind is None or int(lut_kind) == FTQ_LUT_DEFAULT:
         fmt.lut_kind = _infer_custom_lut_kind(np.asarray(custom_lut)) if is_custom_arr else default_lut_kind(rq)
     else:

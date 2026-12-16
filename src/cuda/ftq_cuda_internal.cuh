@@ -2413,7 +2413,7 @@ ftq_status launch_quantize_f32_to_i8_rows(const float *x, ptrdiff_t ld_x, unsign
                                           float *x_scales, cudaStream_t stream);
 ftq_status launch_f32_to_f16_2d(const float *src, unsigned pc, unsigned rows, unsigned cols,
                                 uint16_t *dst, ptrdiff_t dst_stride_elems, cudaStream_t stream);
-ftq_status launch_fwht_f16_pad_copy_pre(const uint16_t *x, unsigned valid_cols, uint16_t *dst_f16,
+ftq_status launch_fwht_f16_to_f32_pre(const uint16_t *x, unsigned valid_cols, float *dst_f32,
                                         size_t blocks, size_t sign_blocks, const uint8_t *signs,
                                         cudaStream_t stream);
 ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, unsigned valid_rows,
@@ -2421,7 +2421,7 @@ ftq_status launch_fwht_f32_to_f16_post(const float *out_f32, uint16_t *y_f16, un
                                        cudaStream_t stream);
 ftq_status launch_fwht_f16_pad_copy_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                               uint16_t *dst_f16, unsigned batch, size_t blocks_per_row,
-                                              const uint8_t *signs, cudaStream_t stream);
+                                              const uint8_t *signs, const float *inv_scales, cudaStream_t stream);
 ftq_status launch_fwht_f16_to_f32_pre_batch(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                             float *dst_f32, unsigned batch, size_t blocks_per_row,
                                             const uint8_t *signs, cudaStream_t stream);
@@ -2432,6 +2432,9 @@ ftq_status launch_convert_2d_f32_to_f16(const float *out_f32, unsigned pr, uint1
                                           ptrdiff_t ld_y, unsigned batch, unsigned valid_rows,
                                           cudaStream_t stream);
 ftq_status launch_compute_fp16_row_scales_f32(const float *x, ptrdiff_t ld_x, unsigned valid_cols,
+                                              uint32_t batch, float safe_limit, float *scales,
+                                              float *inv_scales, cudaStream_t stream);
+ftq_status launch_compute_fp16_row_scales_f16(const uint16_t *x, ptrdiff_t ld_x, unsigned valid_cols,
                                               uint32_t batch, float safe_limit, float *scales,
                                               float *inv_scales, cudaStream_t stream);
 ftq_status launch_convert_2d_f32_to_f16_in(const float *x_f32, ptrdiff_t ld_x, uint16_t *x_f16,
@@ -2492,6 +2495,9 @@ ftq_status launch_precompute_i8_row_params(
     const uint8_t *tile_row_i8_grid_eligible);
 ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
                        float *y, unsigned ny, cudaStream_t stream,
+                       unsigned sm_count = 0u);
+ftq_status launch_gemv(Weights v, unsigned pr, const float *x, unsigned nx,
+                       uint16_t *y, unsigned ny, cudaStream_t stream,
                        unsigned sm_count = 0u);
 ftq_status launch_gemv(Weights v, unsigned pr, const uint16_t *x, unsigned nx,
                        uint16_t *y, unsigned ny, cudaStream_t stream,

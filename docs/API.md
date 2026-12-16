@@ -9,7 +9,8 @@
 - `ftq_status ftq_rate_info(uint16_t rate_q3, ftq_rate_spec *out_spec)` — Decomposes any `rate_q3 ∈ [8, 64]` (`1.000..8.000 bpw` @ `0.125` step) into `(nc, fine_bits, coarse_words, fine_words, tile_bytes, default_delta)`.
 - `void ftq_format_init(ftq_format *fmt, uint32_t rows, uint32_t cols, uint16_t rate_q3)`
 - `void ftq_encode_opts_init(ftq_encode_opts *opts)`
-- `ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3, ftq_buffer_sizes *out_sizes)`
+- `ftq_status ftq_encode_sizes(const ftq_format *fmt, const uint16_t *row_rates_q3, ftq_buffer_sizes *out_sizes)` — A NULL schedule uses the nominal rate for every tile row, matching the encoder. Supply the actual schedule for exact variable-rate sizes.
+- `ftq_encode_sizes_upper_bound(fmt, out_sizes)` — Header-only allocation helper. For an unknown variable-rate schedule, reserves payload capacity at 8 bpw for every tile row. Static sizes are unchanged.
 - `ftq_status ftq_workspace_size(uint32_t op, const ftq_format *fmt, const ftq_encode_opts *opts, uint32_t n_workers, size_t *out_bytes, size_t *out_align)`
 - `size_t ftq_lut_byte_size(uint8_t lut_kind)` — Returns `2048` (`FTQ_LUT_INT8_1024`, default `< 5.500 bpw`), `1024` (`FTQ_LUT_INT8_512`), `4096` (`FTQ_LUT_FP16_1024`, default `>= 5.500 bpw`), or `2048` (`FTQ_LUT_FP16_512`). Callers passing a custom INT8 LUT at `rate_q3 >= 44` after `ftq_format_init` must set `fmt.lut_kind` explicitly (`ftq_format_init` selects default from `rate_q3`, including `FTQ_FLAG_VAR_RATE` tensors via base `fmt.rate_q3`).
 - `const void *ftq_builtin_lut_resolve(uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version)` — Resolves a versioned built-in codebook pointer (e.g., `FTQ_LUT_ID_GAUSS_FIB`, `FTQ_LUT_VER_V1`); `ftq_tensor.lut` is always non-NULL in memory.
@@ -19,13 +20,17 @@
 - `ftq_status ftq_decode_f32(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, float *dst, ptrdiff_t dst_row_stride_bytes, uint32_t decode_flags, const ftq_exec *exec)`
 - `ftq_status ftq_decode_f16(...)` — Decodes directly to IEEE binary16 (`uint16_t`).
 - `ftq_status ftq_get_rows_f32(const ftq_tensor *tensor, const int32_t *row_ids, uint32_t n_rows, float *dst, ptrdiff_t dst_row_stride_bytes, const ftq_exec *exec)` / `ftq_get_rows_f16(...)` — Gather-decodes arbitrary `row_ids` into dense rows for both `FTQ_FLAG_ROW_TILE` (`1×128`) and standard `16×16` tensors.
-- `ftq_status ftq_dequant_i8(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes, float *dst_row_scales, uint32_t decode_flags, const ftq_exec *exec)` — Materializes stored-domain `int8_t` codes + FP32 `dst_row_scales` (`FTQ_DECODE_DEFAULT` for logical `[rows, cols]`, or `FTQ_DECODE_PADDED` for full `[padded_rows, padded_cols]` rotated prefill GEMM). Uses `stored_row_scale / 64` for exact-grid eligible tile-rows without per-row `[-127, 127]` overflow, and falls back per row to `absmax / 127` for off-grid tile-rows or overflowing rows.
+- `ftq_status ftq_dequant_i8(const ftq_tensor *tensor, uint32_t tile_row_begin, uint32_t tile_row_end, int8_t *dst_q8, ptrdiff_t dst_row_stride_bytes, float *dst_row_scales, uint32_t decode_flags, const ftq_exec *exec)` — Materializes stored-domain `int8_t` codes + FP32 `dst_row_scales` (`FTQ_DECODE_DEFAULT` for logical `[rows, cols]`, or `FTQ_DECODE_PADDED` for full `[padded_rows, padded_cols]` rotated prefill GEMM). Grid rows use `stored_row_scale / 64` and saturate to `[-127, 127]` by default. With `FTQ_VERIFY_I8_OVERFLOW=ON`, overflowing rows use `absmax / 127`. Off-grid rows use that fallback in both builds.
 - `ftq_status ftq_gemv_f32(const ftq_tensor *tensor, const float *x, float *y, const ftq_exec *exec)`
 - `ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch, const float *x, ptrdiff_t x_row_stride_bytes, float *y, ptrdiff_t y_row_stride_bytes, const ftq_exec *exec)`
 - `void ftq_fwht128_f32(float *data, size_t n_blocks, const uint8_t *packed_signs, int pre_sign)`
 - `ftq_status ftq_tensor_from_sections(const ftq_format *fmt, const ftq_section_spans *spans, ftq_tensor *out_tensor)` — Length-checked zero-copy view constructor for Safetensors / GGUF / custom loaders.
 - `ftq_status ftq_blob_parse_header(const uint8_t hdr64[64], uint64_t blob_bytes, ftq_blob_layout *out_layout)` — Header-only offset parser enabling zero-copy GPU wrapping of device-resident `.ftq` blobs.
 - `ftq_status ftq_blob_size / ftq_blob_write / ftq_blob_read(...)`
+
+- `ftq_gemm_f32_with_epilogue` and the corresponding GPU dense epilogues support `FTQ_EPILOGUE_EXT_UP`. The matrix computes the gate. Pass the external up values as `bias` (BCAST or FULL), leave both gate pointers NULL, select a GLU, and disable packing. FULL can alias the output at exactly the same offset and stride.
+
+Importance values must be finite. Diagonal weights and the diagonal of an LDLQ Hessian must be nonnegative. The native and Torch encoders normalize the vector by a common power of two before substituting `1e-6` for exactly zero entries. Positive entries retain their normalized value down to the smallest normal FP32 value, which also serves as the lower bound on underflow. Unrotated padding has zero weight.
 
 ### Caller-Owned Execution Context (`ftq_exec`)
 - Pass `exec = NULL` for single-threaded execution with automatic scratch allocation.
@@ -58,6 +63,14 @@
 
 ---
 
+### Weighted MoE reduction
+
+The Metal and CUDA `*_moe_gemm_f32_weighted_reduce` APIs write one row per token. Set both descriptor output strides to zero and use the separate output row stride. Missing slots contribute zero, so an all-missing token receives the residual or zero. `FTQ_MOE_SKIP_MISSING` returns `FTQ_ERROR_UNSUPPORTED`.
+
+Both require unrotated experts at one fixed rate. CUDA also requires at most 65,535 tokens, FP16 MMA eligibility and the same device half2 LUT pointer across experts. Metal requires uniform LUT size, a half2 LUT pool of at most 65,536 bytes and, for 2, 3, 5 or 6 fine bits, a single built-in LUT. On `FTQ_ERROR_UNSUPPORTED`, use per-slot MoE output and reduce separately with missing slots zeroed.
+
 ## 4. Python & Rust Bindings
 - **Python (`bindings/python/ftq`)**: `ftq.encode(W, bpw=..., row_tile=..., lut_kind=..., custom_lut=...)`, `ftq.encode_torch(W_torch, bpw=..., row_tile=..., custom_lut=...)` (optional `torch>=2.10` extra; PyTorch + Triton CUDA / MPS GPU encoder supporting FP32/BF16/FP16/FP8/MXFP4/NVFP4), `t.decode()`, `t.get_rows(row_ids, dtype="f32"|"f16")`, `t.gemv(x)`, `t.dequant_i8(padded=...)`, `ftq.SafetensorsWriter` (including `shared_signs_in`, `shared_signs_out`, `rotation_group` deduplication) / `ftq.FtqBlobWriter` / unified `ftq.open_reader(path)`, and reference `ftq.nn.FTQLinear`. Automatically releases the Python GIL during C calls.
+  - `FTQLinear` checkpoints retain the original FTQ blob and optional bias. Legacy INT8-only checkpoints require the matching padded layout and rotation flags. A single CPU input uses native GEMV. Batch and GPU calls decode the logical matrix to FP32 and cache it by default (4 bytes per logical weight). Pass `cache_decoded=False` to release that matrix after each call. The cache is excluded from checkpoints.
+  - FP4 inputs require one scale per packed block, with matching leading dimensions. The block size is 32 for MXFP4 and 16 for NVFP4. `blob_size_for_format` requires integer dimensions in the positive uint32 range.
 - **Rust (`bindings/rust/ftq` & `ftq-sys`)**: `OwnedTensor::encode_f32(...)`, `OwnedTensor::to_blob()` (`Vec<u64>`, 8-byte aligned), `TensorView::from_blob_u64(...)`, `view.decode_f32(...)`, `view.decode_f16(...)`, `view.dequant_i8(decode_flags)`, `view.gemv_f32(...)`.

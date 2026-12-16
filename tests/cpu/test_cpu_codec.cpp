@@ -6,7 +6,148 @@
 #include <algorithm>
 #include <cstring>
 
+namespace {
+int check_importance_scale() {
+    ftq_test::Rng rng;
+    std::vector<float> w(16 * 16), importance(16, 1.0f);
+    for (auto &v : w) v = rng.grand();
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    opts.weight_kind = FTQ_WEIGHT_DIAG;
+    opts.weights_imp = importance.data();
+    for (uint32_t quality : {FTQ_QUALITY_EXACT, FTQ_QUALITY_BALANCED, FTQ_QUALITY_FAST}) {
+        opts.quality = quality;
+        for (bool with_zero : {false, true}) {
+            std::fill(importance.begin(), importance.end(), 1.0f);
+            if (with_zero) importance[0] = 0.f;
+            const auto ref = ftq::encode_f32(w.data(), 16, 16, 16, 0, quality, nullptr, &opts);
+            for (int exponent : {100, -100, -30, -32, 32}) {
+                std::fill(importance.begin(), importance.end(), std::ldexp(1.0f, exponent));
+                if (with_zero) importance[0] = 0.f;
+                const auto enc = ftq::encode_f32(w.data(), 16, 16, 16, 0, quality, nullptr, &opts);
+                CHECK(enc.payload == ref.payload && enc.scales == ref.scales,
+                      "uniform rescaling of importance changed the quantizer");
+            }
+        }
+    }
+    std::vector<float> hessian(16 * 16);
+    opts.weight_kind = FTQ_WEIGHT_LDLQ;
+    opts.weights_imp = hessian.data();
+    const auto encode_hessian = [&](int exponent) {
+        for (int c = 0; c < 16; ++c) hessian[c * 17] = std::ldexp(float(c + 1), exponent);
+        return ftq::encode_f32(w.data(), 16, 16, 16, 0, FTQ_QUALITY_EXACT, nullptr, &opts);
+    };
+    const auto ref = encode_hessian(0);
+    for (int exponent : {-100, 100}) {
+        const auto enc = encode_hessian(exponent);
+        CHECK(enc.payload == ref.payload && enc.scales == ref.scales, "common Hessian scaling");
+    }
+    return 0;
+}
+
+int check_variable_size_bound() {
+    ftq_format fmt{};
+    ftq_format_init(&fmt, 32, 16, 16);
+    fmt.flags = FTQ_FLAG_VAR_RATE;
+    ftq_buffer_sizes nominal{}, bound{}, exact{};
+    const uint16_t rates[] = {16, 17};
+    CHECK(ftq_encode_sizes(&fmt, nullptr, &nominal) == FTQ_OK &&
+          ftq_encode_sizes_upper_bound(&fmt, &bound) == FTQ_OK &&
+          ftq_encode_sizes(&fmt, rates, &exact) == FTQ_OK, "variable-rate size query");
+    CHECK(nominal.payload_bytes == 128 && exact.payload_bytes == 132 && bound.payload_bytes == 512,
+          "unspecified row rates must bound every legal rate");
+    const std::vector<float> w(32 * 16, 1.f);
+    const auto enc = ftq::encode_f32(w.data(), 32, 16, 16, FTQ_FLAG_VAR_RATE, FTQ_QUALITY_FAST);
+    CHECK(enc.payload.size() == 128 && enc.row_meta[1].byte_offset == 64,
+          "encoding without a schedule still uses the nominal rate");
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    opts.row_rates_q3 = rates;
+    ftq_encode_out out{};
+    uint8_t payload[128] = {42};
+    float scales[32]{};
+    out.payload = payload;
+    out.payload_cap = sizeof(payload);
+    out.scales = scales;
+    out.scales_cap = sizeof(scales);
+    CHECK(ftq_encode_f32(&fmt, &opts, w.data(), 64, &out, nullptr) == FTQ_ERROR_BUFFER_TOO_SMALL &&
+          payload[0] == 42, "nominal capacity insufficient for explicit schedule");
+    fmt.struct_size = 0;
+    CHECK(ftq_encode_sizes_upper_bound(&fmt, &bound) == FTQ_ERROR_ABI_MISMATCH, "validate original descriptor");
+    return 0;
+}
+
+int check_exact_fixed_boundary() {
+    ftq_test::Rng rng;
+    std::vector<float> w(128), decoded(128);
+    for (auto &v : w) v = rng.grand();
+    auto enc = ftq::encode_f32(w.data(), 1, 128, 8, FTQ_FLAG_ROW_TILE, FTQ_QUALITY_EXACT,
+                               nullptr, nullptr, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32);
+    const auto tv = enc.view();
+    auto error = [&]() {
+        if (ftq_decode_f32(&tv, 0, 0, decoded.data(), 512, 0, nullptr) != FTQ_OK) return -1.0;
+        double sse = 0;
+        for (size_t i = 0; i < w.size(); ++i) {
+            double d = double(w[i]) - decoded[i];
+            sse += d * d;
+        }
+        return sse;
+    };
+    const double ref = error();
+    CHECK(ref >= 0, "exact row decode");
+    // Change one interior byte while keeping the 16-bit ring boundary and scale fixed.
+    for (int v = 0; v < 256; ++v) {
+        enc.payload[5] = uint8_t(v);
+        CHECK(error() + 1e-4 >= ref, "better path at the same trellis boundary");
+    }
+    return 0;
+}
+
+int check_external_up() {
+    std::vector<float> w(256, 0.25f), x(32, 0.5f), gate(32), up(40), y(40);
+    const auto enc = ftq::encode_f32(w.data(), 16, 16, 16, 0, FTQ_QUALITY_FAST);
+    const auto tv = enc.view();
+    CHECK(ftq_gemm_f32(&tv, 2, x.data(), 64, gate.data(), 64, nullptr) == FTQ_OK, "gate reference");
+    for (size_t i = 0; i < up.size(); ++i) up[i] = (float)i - 12.f;
+    ftq_epilogue_desc ep{};
+    ftq_epilogue_desc_init(&ep);
+    ep.glu_op = FTQ_GLU_SWIGLU;
+    ep.flags = FTQ_EPILOGUE_EXT_UP;
+    for (bool full : {false, true}) {
+        ep.bias_kind = full ? FTQ_BIAS_FULL : FTQ_BIAS_BCAST;
+        ep.bias_row_stride_bytes = full ? 80 : 0;
+        y = up;
+        CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, full ? y.data() : up.data(),
+                                         nullptr, &ep, y.data(), 80, nullptr) == FTQ_OK, "external up");
+        for (size_t i = 0; i < gate.size(); ++i) {
+            const size_t out = (i / 16) * 20 + i % 16;
+            const float ref = gate[i] / (1.f + std::exp(-gate[i])) * up[full ? out : i % 16];
+            CHECK(std::fabs(y[out] - ref) < 1e-5f, "external up matches reference");
+        }
+    }
+    CHECK(ftq_gemm_f32_with_epilogue(&tv, &tv, 2, x.data(), 64, up.data(), nullptr, &ep,
+                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects second gate");
+    ep.glu_op = FTQ_GLU_SITU;
+    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
+                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up requires SITU alpha");
+    ep.glu_alpha = 1.f;
+    ep.glu_limit = -1.f;
+    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
+                                     y.data(), 80, nullptr) == FTQ_ERROR_INVALID_ARG, "external up rejects negative SITU limit");
+    ep.glu_limit = 0.f;
+    ep.flags |= FTQ_EPILOGUE_PACKED_GATE_UP;
+    CHECK(ftq_gemm_f32_with_epilogue(&tv, nullptr, 2, x.data(), 64, up.data(), nullptr, &ep,
+                                     y.data(), 80, nullptr) == FTQ_ERROR_UNSUPPORTED, "external up rejects packed");
+    return 0;
+}
+} // namespace
+
 int ftq_test_cpu_codec(void) {
+    int errors = check_importance_scale();
+    errors += check_variable_size_bound();
+    errors += check_external_up();
+    errors += check_exact_fixed_boundary();
+    if (errors) return 1;
     ftq_test::Rng rng;
     printf("FTQ v%s (ABI %u) | CPU ISA mask = 0x%x\n", ftq_version_string(), ftq_abi_version(), ftq_cpu_features());
 
@@ -332,18 +473,26 @@ int ftq_test_cpu_codec(void) {
             for (uint32_t r = 0; r < GR; ++r) {
                 CHECK(ssc[r] == msc[r], "N3 half_step>128 scale mt==st");
             }
-#if defined(FTQ_VERIFY_I8_OVERFLOW)
             std::vector<float> dec32((size_t)GR * GC);
             CHECK(ftq_decode_f32(&tv_g, 0, 0, dec32.data(), (ptrdiff_t)(GC * sizeof(float)),
                                  FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "grid f32 ref");
+            bool clipped = false;
             for (uint32_t r = 0; r < GR; ++r) {
+                const float grid = fp16_to_f32_ref(((const uint16_t *)tv_g.scales)[r]) / 64.f;
                 for (uint32_t c = 0; c < GC; ++c) {
+                    const size_t idx = (size_t)r * GC + c;
+                    if (std::fabs(dec32[idx]) > 127.f * grid) clipped = true;
+#if defined(FTQ_VERIFY_I8_OVERFLOW)
                     float qf = (float)mq[(size_t)r * GC + c] * msc[r];
                     CHECK(std::fabs(qf - dec32[(size_t)r * GC + c]) <= 1e-2f * (1.0f + std::fabs(dec32[(size_t)r * GC + c])),
                           "N3 half_step>128 reconstructed value matches independent f32 decode");
+#else
+                    const float code = std::round(dec32[idx] / grid);
+                    CHECK(msc[r] == grid && mq[idx] == std::clamp(code, -127.f, 127.f), "grid saturation");
+#endif
                 }
             }
-#endif
+            CHECK(clipped, "exercise actual grid overflow");
         }
         /* Ring-plan sweep q3 = 8..31 covering all even nc=16..46 (incl. 18,20,22,26,28,30,34,38,42,46) */
         {

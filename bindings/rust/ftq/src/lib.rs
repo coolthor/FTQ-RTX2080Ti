@@ -432,15 +432,22 @@ impl<'a> TensorView<'a> {
             return Err(Error::InvalidArg);
         }
         if padded {
-            let rm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_OUT_128) != 0 { 128usize } else { 16usize };
-            let cm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_IN_128) != 0 { 128usize } else { 16usize };
-            Ok((
-                (self.raw.fmt.rows as usize).div_ceil(rm) * rm,
-                (self.raw.fmt.cols as usize).div_ceil(cm) * cm,
-            ))
+            self.padded_dims()
         } else {
             Ok((self.raw.fmt.rows as usize, self.raw.fmt.cols as usize))
         }
+    }
+
+    fn padded_dims(&self) -> Result<(usize, usize), Error> {
+        let mut fmt = self.raw.fmt;
+        if fmt.flags & sys::FTQ_FLAG_VAR_RATE != 0 {
+            // Rates affect payload bytes, while padding depends on shape and layout.
+            fmt.flags &= !sys::FTQ_FLAG_VAR_RATE;
+            fmt.rate_q3 = sys::FTQ_RATE_Q3_MIN;
+        }
+        let mut sizes = sys::ftq_buffer_sizes::default();
+        check(unsafe { sys::ftq_encode_sizes(&fmt, ptr::null(), &mut sizes) })?;
+        Ok((sizes.padded_rows as usize, sizes.padded_cols as usize))
     }
 
     pub fn decode_f32(&self, decode_flags: u32) -> Result<Vec<f32>, Error> {
@@ -482,12 +489,7 @@ impl<'a> TensorView<'a> {
     pub fn dequant_i8(&self, decode_flags: u32) -> Result<(Vec<i8>, Vec<f32>), Error> {
         let padded = (decode_flags & sys::FTQ_DECODE_PADDED) != 0;
         let (rows, cols) = if padded {
-            let rm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_OUT_128) != 0 { 128usize } else { 16usize };
-            let cm = if (self.raw.fmt.flags & sys::FTQ_FLAG_ROT_IN_128) != 0 { 128usize } else { 16usize };
-            (
-                (self.raw.fmt.rows as usize).div_ceil(rm) * rm,
-                (self.raw.fmt.cols as usize).div_ceil(cm) * cm,
-            )
+            self.padded_dims()?
         } else {
             (self.raw.fmt.rows as usize, self.raw.fmt.cols as usize)
         };
@@ -554,6 +556,44 @@ mod tests {
             out.push(z as f32);
         }
         out
+    }
+
+    #[test]
+    fn row_tile_blob_padded_decode_uses_format_dimensions() {
+        let flags = sys::FTQ_DECODE_KEEP_ROTATED | sys::FTQ_DECODE_PADDED;
+        for rot_in in [false, true] {
+            // An all-zero row tile is a valid trellis ring. Use unit FP16 scales.
+            let payload = [0u32; 24];
+            let scales = [0x3c00u16; 3];
+            let signs = [0x55u8; 16];
+            let mut fmt = sys::ftq_format::default();
+            unsafe { sys::ftq_format_init(&mut fmt, 3, 19, 16) };
+            fmt.flags = sys::FTQ_FLAG_ROW_TILE | if rot_in { sys::FTQ_FLAG_ROT_IN_128 } else { 0 };
+            let view = TensorView {
+                raw: sys::ftq_tensor {
+                    fmt,
+                    payload: payload.as_ptr().cast(),
+                    payload_bytes: core::mem::size_of_val(&payload) as u64,
+                    scales: scales.as_ptr().cast(),
+                    scales_bytes: core::mem::size_of_val(&scales) as u64,
+                    lut: unsafe { sys::ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version) },
+                    signs_in: if rot_in { signs.as_ptr() } else { ptr::null() },
+                    signs_out: ptr::null(),
+                    row_meta: ptr::null(),
+                },
+                _marker: PhantomData,
+            };
+            let blob = view.to_blob().unwrap();
+            let imported = TensorView::from_blob_u64(&blob).unwrap();
+            let f32 = imported.decode_f32(flags).unwrap();
+            let f16 = imported.decode_f16(flags).unwrap();
+            assert_eq!(f32.len(), 3 * 128);
+            assert_eq!(f16.len(), 3 * 128);
+            let logical = imported.decode_f32(sys::FTQ_DECODE_KEEP_ROTATED).unwrap();
+            for (padded, cropped) in f32.chunks_exact(128).zip(logical.chunks_exact(19)) {
+                assert_eq!(&padded[..19], cropped);
+            }
+        }
     }
 
     #[test]
