@@ -77,3 +77,4 @@ venv/
 CMakeUserPresets.json
 bindings/rust/target/
 .DS_Store
+.worktrees/
