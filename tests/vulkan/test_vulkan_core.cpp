@@ -196,6 +196,7 @@ struct CoreMockHooks {
     PFN_vkQueueWaitIdle                real_queue_wait_idle  = nullptr;
     PFN_vkDeviceWaitIdle               real_device_wait_idle = nullptr;
     PFN_vkDestroyFence                 real_destroy_fence    = nullptr;
+    std::vector<VkFence>               destroyed_fences;
 };
 
 thread_local CoreMockHooks *g_core_mock = nullptr;
@@ -330,6 +331,7 @@ VKAPI_ATTR void VKAPI_CALL mock_destroy_fence(
     VkDevice dev, VkFence fence, const VkAllocationCallbacks *alloc) {
     if (g_core_mock) {
         ++g_core_mock->destroy_fence_calls;
+        g_core_mock->destroyed_fences.push_back(fence);
         if (g_core_mock->queue_wait_idle_calls > 0u) {
             g_core_mock->destroy_fence_saw_idle = true;
         }
@@ -965,19 +967,26 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         CHECK(hooks.queue_wait_idle_calls == 1u && hooks.device_wait_idle_calls == 1u &&
               hooks.destroy_fence_calls == 0u,
               "vk07 does not destroy fence when both waits fail without DEVICE_LOST");
-        CHECK(err_env.ctx->pending_sync_submissions.size() == 1u &&
-              err_env.ctx->pending_sync_submissions[0].fence != VK_NULL_HANDLE &&
-              err_env.ctx->pending_sync_submissions[0].cmd != VK_NULL_HANDLE &&
-              err_env.ctx->pending_sync_submissions[0].held_encoder != nullptr,
-              "vk07 retains fence, cmd, and encoder when both waits fail");
+        CHECK(err_env.ctx->pending_sync_head != nullptr &&
+              err_env.ctx->pending_sync_head->next == nullptr &&
+              err_env.ctx->pending_sync_head->fence != VK_NULL_HANDLE &&
+              err_env.ctx->pending_sync_head->cmd != VK_NULL_HANDLE &&
+              err_env.ctx->pending_sync_head->held_encoder != nullptr &&
+              err_env.ctx->pending_sync_head->n_held_buffers == 1u &&
+              err_env.ctx->pending_sync_head->held_buffers[0].buffer != VK_NULL_HANDLE,
+              "vk07 retains fence, cmd, encoder, and out_buf when both waits fail");
 
+        const VkFence retained_fence = err_env.ctx->pending_sync_head->fence;
         hooks.fail_device_wait_idle = false;
         hooks.fail_queue_wait_idle = false;
         hooks.fail_wait_fences = false;
         hooks.destroy_fence_calls = 0u;
+        hooks.destroyed_fences.clear();
         CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt, out.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
               "vk07 recovery decode succeeds and reclaims pending submission");
-        CHECK(err_env.ctx->pending_sync_submissions.empty() && hooks.destroy_fence_calls >= 2u,
+        CHECK(err_env.ctx->pending_sync_head == nullptr && hooks.destroy_fence_calls >= 2u &&
+              std::find(hooks.destroyed_fences.begin(), hooks.destroyed_fences.end(), retained_fence) !=
+                  hooks.destroyed_fences.end(),
               "vk07 deferred reclamation destroys retained fence and resources");
         ftq_vulkan_tensor_destroy(vt);
     }

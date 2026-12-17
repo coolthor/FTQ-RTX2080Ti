@@ -522,11 +522,12 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_decode_f32(ftq_vulkan_ctx *ctx, const ftq_v
         uint32_t flags;
     } args{w, out_buf.buffer, bytes, decode_flags};
 
+    VulkanBuffer *pins[1] = {&out_buf};
     FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
         auto *a = static_cast<Args *>(u);
         return ftq_vulkan_encode_decode_f32(
             enc, a->w, ftq_vulkan_buffer_make(a->out, 0u, a->bytes), 0, a->flags);
-    }, &args));
+    }, &args, pins, 1u));
 
     return download_from_device_buffer(ctx, out_buf, 0u, dst, bytes);
 }
@@ -554,11 +555,12 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_decode_f16(ftq_vulkan_ctx *ctx, const ftq_v
         uint32_t flags;
     } args{w, out_buf.buffer, bytes, decode_flags};
 
+    VulkanBuffer *pins[1] = {&out_buf};
     FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
         auto *a = static_cast<Args *>(u);
         return ftq_vulkan_encode_decode_f16(
             enc, a->w, ftq_vulkan_buffer_make(a->out, 0u, a->bytes), 0, a->flags);
-    }, &args));
+    }, &args, pins, 1u));
 
     return download_from_device_buffer(ctx, out_buf, 0u, dst, bytes);
 }
@@ -584,13 +586,14 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_dequant_i8(ftq_vulkan_ctx *ctx, const ftq_v
         VkDeviceSize q8_bytes, sc_bytes;
     } args{w, q8_buf.buffer, sc_buf.buffer, q8_bytes, sc_bytes};
 
+    VulkanBuffer *pins[2] = {&q8_buf, &sc_buf};
     FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
         auto *a = static_cast<Args *>(u);
         return ftq_vulkan_encode_dequant_i8(
             enc, a->w,
             ftq_vulkan_buffer_make(a->q8, 0u, a->q8_bytes), 0,
             ftq_vulkan_buffer_make(a->sc, 0u, a->sc_bytes), FTQ_DECODE_DEFAULT);
-    }, &args));
+    }, &args, pins, 2u));
 
     FTQ_VK_RETURN_IF_ERR(download_from_device_buffer(ctx, q8_buf, 0u, dst_q8, q8_bytes));
     return download_from_device_buffer(ctx, sc_buf, 0u, dst_row_scales, sc_bytes);
@@ -624,13 +627,14 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_get_rows_f32(ftq_vulkan_ctx *ctx, const ftq
         uint32_t n_rows;
     } args{w, ids_buf.buffer, dst_buf.buffer, ids_bytes, tight_bytes, n_rows};
 
+    VulkanBuffer *pins[2] = {&ids_buf, &dst_buf};
     FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
         auto *a = static_cast<Args *>(u);
         return ftq_vulkan_encode_get_rows_f32(
             enc, a->w,
             ftq_vulkan_buffer_make(a->ids, 0u, a->ids_bytes), a->n_rows,
             ftq_vulkan_buffer_make(a->dst, 0u, a->dst_bytes), 0);
-    }, &args));
+    }, &args, pins, 2u));
 
     if (dst_row_stride_bytes == 0 || size_t(dst_row_stride_bytes) == size_t(w->fmt.cols) * sizeof(float)) {
         return download_from_device_buffer(ctx, dst_buf, 0u, dst, tight_bytes);

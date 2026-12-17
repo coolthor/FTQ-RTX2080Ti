@@ -706,6 +706,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_moe_table_from_blob_buffer(
             tbl.get(), flags_buf.buffer, all_sin_present, all_sout_present,
             static_cast<uint32_t>(shared_sin_bytes), static_cast<uint32_t>(shared_sout_bytes)
         };
+        VulkanBuffer *pins[2] = {&flags_buf, &tbl->slot_meta_buf};
         FTQ_VK_RETURN_IF_ERR(run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
             auto *a = static_cast<CheckArgs *>(u);
             ftq_vulkan_ctx *c = a->t->owner;
@@ -732,7 +733,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_moe_table_from_blob_buffer(
                 enc->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                 0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
             return FTQ_OK;
-        }, &args));
+        }, &args, pins, 2u));
         const auto *fl = static_cast<const uint32_t *>(flags_buf.mapped);
         tbl->shared_rot_in = all_sin_present && (fl[0] == 0u);
         tbl->shared_rot_out = all_sout_present && (fl[1] == 0u);

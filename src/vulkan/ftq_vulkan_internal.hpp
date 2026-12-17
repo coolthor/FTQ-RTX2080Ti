@@ -184,10 +184,13 @@ struct VulkanBuffer {
 };
 
 struct PendingSyncSubmission {
-    VkFence                   fence = VK_NULL_HANDLE;
-    VkCommandBuffer           cmd   = VK_NULL_HANDLE;
-    std::vector<VulkanBuffer> held_buffers;
-    ftq_vulkan_encoder       *held_encoder = nullptr;
+    static constexpr size_t kMaxHeldBuffers = 4u;
+    VkFence                fence = VK_NULL_HANDLE;
+    VkCommandBuffer        cmd   = VK_NULL_HANDLE;
+    VulkanBuffer           held_buffers[kMaxHeldBuffers];
+    uint32_t               n_held_buffers = 0u;
+    ftq_vulkan_encoder    *held_encoder   = nullptr;
+    PendingSyncSubmission *next           = nullptr;
 };
 
 struct PipelineKey {
@@ -254,7 +257,7 @@ ftq_status alloc_buffer(ftq_vulkan_ctx *ctx, VkDeviceSize bytes, VkBufferUsageFl
                         bool persistent_map, VulkanBuffer &out_buf);
 ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDeviceSize bytes,
                                    VkBufferUsageFlags usage, VulkanBuffer &out_buf);
-ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &src_buf,
+ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, VulkanBuffer &src_buf,
                                        VkDeviceSize offset, void *dst, VkDeviceSize bytes);
 
 ftq_status make_ssbo_binding(const ftq_vulkan_ctx *ctx, ftq_vulkan_buffer buf,
@@ -269,7 +272,8 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
                         const uint32_t *spec_vals, uint32_t n_spec, PipelineBundle *out_bundle);
 
 using SyncEncodeFn = ftq_status (*)(ftq_vulkan_encoder *enc, void *user);
-ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user);
+ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
+                           VulkanBuffer *const *pinned_bufs = nullptr, size_t n_pinned = 0u);
 
 struct GpuMoeSlotMeta {
     uint32_t payload_word_off;
@@ -346,9 +350,10 @@ struct ftq_vulkan_ctx {
     bool               env_no_subgroups            = false;
 
     // Standalone queue/submit synchronization
-    std::mutex                                          queue_mu;
-    VkCommandPool                                       sync_cmd_pool = VK_NULL_HANDLE;
-    std::vector<ftq_vulkan_internal::PendingSyncSubmission> pending_sync_submissions;
+    std::mutex                                queue_mu;
+    VkCommandPool                             sync_cmd_pool     = VK_NULL_HANDLE;
+    ftq_vulkan_internal::PendingSyncSubmission *pending_sync_head = nullptr;
+    ftq_vulkan_internal::PendingSyncSubmission *spare_sync_node   = nullptr;
 
     // Built-in LUT GPU buffer (all 4 half2 LUTs packed, 12288 B, host-visible so external never submits)
     ftq_vulkan_internal::VulkanBuffer builtin_lut_buf;

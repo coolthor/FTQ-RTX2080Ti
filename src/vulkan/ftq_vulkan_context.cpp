@@ -916,28 +916,47 @@ ftq_status alloc_buffer(ftq_vulkan_ctx *ctx, VkDeviceSize bytes, VkBufferUsageFl
     return FTQ_OK;
 }
 
+static PendingSyncSubmission *acquire_pending_node_locked(ftq_vulkan_ctx *ctx) {
+    if (ctx->spare_sync_node) {
+        PendingSyncSubmission *n = ctx->spare_sync_node;
+        ctx->spare_sync_node = nullptr;
+        n->fence = VK_NULL_HANDLE;
+        n->cmd = VK_NULL_HANDLE;
+        n->n_held_buffers = 0u;
+        n->held_encoder = nullptr;
+        n->next = nullptr;
+        return n;
+    }
+    return new (std::nothrow) PendingSyncSubmission();
+}
+
+static void recycle_pending_node_locked(ftq_vulkan_ctx *ctx, PendingSyncSubmission *n) {
+    if (!n) return;
+    for (uint32_t i = 0u; i < n->n_held_buffers; ++i) {
+        n->held_buffers[i].release();
+    }
+    n->n_held_buffers = 0u;
+    n->fence = VK_NULL_HANDLE;
+    n->cmd = VK_NULL_HANDLE;
+    n->held_encoder = nullptr;
+    n->next = nullptr;
+    if (ctx && !ctx->spare_sync_node) {
+        ctx->spare_sync_node = n;
+    } else {
+        delete n;
+    }
+}
+
 static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
     if (!ctx || ctx->device == VK_NULL_HANDLE) return true;
     bool all_reclaimed = true;
-    auto it = ctx->pending_sync_submissions.begin();
-    while (it != ctx->pending_sync_submissions.end()) {
+    PendingSyncSubmission **link = &ctx->pending_sync_head;
+    while (*link != nullptr) {
+        PendingSyncSubmission *it = *link;
         bool completed = false;
         if (it->fence != VK_NULL_HANDLE && ctx->vk.vkWaitForFences) {
             const VkResult fr = ctx->vk.vkWaitForFences(ctx->device, 1u, &it->fence, VK_TRUE, 0u);
             if (fr == VK_SUCCESS || fr == VK_ERROR_DEVICE_LOST) {
-                completed = true;
-            }
-        }
-        if (!completed && destroying) {
-            const VkResult qr = (ctx->compute_queue != VK_NULL_HANDLE && ctx->vk.vkQueueWaitIdle)
-                ? ctx->vk.vkQueueWaitIdle(ctx->compute_queue)
-                : VK_ERROR_UNKNOWN;
-            VkResult dr = VK_ERROR_UNKNOWN;
-            if (qr != VK_SUCCESS && qr != VK_ERROR_DEVICE_LOST && ctx->vk.vkDeviceWaitIdle) {
-                dr = ctx->vk.vkDeviceWaitIdle(ctx->device);
-            }
-            if (qr == VK_SUCCESS || qr == VK_ERROR_DEVICE_LOST ||
-                dr == VK_SUCCESS || dr == VK_ERROR_DEVICE_LOST) {
                 completed = true;
             }
         }
@@ -951,24 +970,30 @@ static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
                 ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &it->cmd);
                 it->cmd = VK_NULL_HANDLE;
             }
-            it->held_buffers.clear();
+            for (uint32_t i = 0u; i < it->n_held_buffers; ++i) {
+                it->held_buffers[i].release();
+            }
+            it->n_held_buffers = 0u;
             if (it->fence != VK_NULL_HANDLE && ctx->vk.vkDestroyFence) {
                 ctx->vk.vkDestroyFence(ctx->device, it->fence, nullptr);
                 it->fence = VK_NULL_HANDLE;
             }
-            it = ctx->pending_sync_submissions.erase(it);
+            *link = it->next;
+            recycle_pending_node_locked(ctx, it);
         } else if (destroying) {
             all_reclaimed = false;
-            for (auto &b : it->held_buffers) {
-                b.detach();
+            for (uint32_t i = 0u; i < it->n_held_buffers; ++i) {
+                it->held_buffers[i].detach();
             }
-            it->held_buffers.clear();
+            it->n_held_buffers = 0u;
             it->held_encoder = nullptr;
             it->cmd = VK_NULL_HANDLE;
             it->fence = VK_NULL_HANDLE;
-            it = ctx->pending_sync_submissions.erase(it);
+            *link = it->next;
+            it->next = nullptr;
+            delete it;
         } else {
-            ++it;
+            link = &it->next;
         }
     }
     return all_reclaimed;
@@ -1033,6 +1058,11 @@ ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDevic
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
     reclaim_pending_sync(ctx, false);
+    PendingSyncSubmission *pending = acquire_pending_node_locked(ctx);
+    if (!pending) {
+        out_buf.release();
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1040,6 +1070,7 @@ ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDevic
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1u;
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
+        recycle_pending_node_locked(ctx, pending);
         out_buf.release();
         return FTQ_ERROR_BACKEND;
     }
@@ -1077,20 +1108,21 @@ ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDevic
         st = submit_sync_and_wait(ctx, cmd, &pending_fence);
     }
     if (pending_fence != VK_NULL_HANDLE) {
-        PendingSyncSubmission pending;
-        pending.fence = pending_fence;
-        pending.cmd = cmd;
-        pending.held_buffers.push_back(std::move(staging));
-        pending.held_buffers.push_back(std::move(out_buf));
-        ctx->pending_sync_submissions.push_back(std::move(pending));
+        pending->fence = pending_fence;
+        pending->cmd = cmd;
+        pending->held_buffers[pending->n_held_buffers++] = std::move(staging);
+        pending->held_buffers[pending->n_held_buffers++] = std::move(out_buf);
+        pending->next = ctx->pending_sync_head;
+        ctx->pending_sync_head = pending;
         return st;
     }
+    recycle_pending_node_locked(ctx, pending);
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
     if (st != FTQ_OK) out_buf.release();
     return st;
 }
 
-ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &src_buf,
+ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, VulkanBuffer &src_buf,
                                        VkDeviceSize offset, void *dst, VkDeviceSize bytes) {
     if (!ctx || !dst || bytes == 0u) return FTQ_ERROR_INVALID_ARG;
     if (offset + bytes > src_buf.size) return FTQ_ERROR_BUFFER_TOO_SMALL;
@@ -1110,6 +1142,10 @@ ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
     reclaim_pending_sync(ctx, false);
+    PendingSyncSubmission *pending = acquire_pending_node_locked(ctx);
+    if (!pending) {
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1117,6 +1153,7 @@ ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1u;
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
+        recycle_pending_node_locked(ctx, pending);
         return FTQ_ERROR_BACKEND;
     }
 
@@ -1167,14 +1204,18 @@ ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &
         VkFence pending_fence = VK_NULL_HANDLE;
         st = submit_sync_and_wait(ctx, cmd, &pending_fence);
         if (pending_fence != VK_NULL_HANDLE) {
-            PendingSyncSubmission pending;
-            pending.fence = pending_fence;
-            pending.cmd = cmd;
-            pending.held_buffers.push_back(std::move(staging));
-            ctx->pending_sync_submissions.push_back(std::move(pending));
+            pending->fence = pending_fence;
+            pending->cmd = cmd;
+            pending->held_buffers[pending->n_held_buffers++] = std::move(staging);
+            if (src_buf.buffer != VK_NULL_HANDLE) {
+                pending->held_buffers[pending->n_held_buffers++] = std::move(src_buf);
+            }
+            pending->next = ctx->pending_sync_head;
+            ctx->pending_sync_head = pending;
             return st;
         }
     }
+    recycle_pending_node_locked(ctx, pending);
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
     if (st != FTQ_OK) return st;
 
@@ -1361,8 +1402,9 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
     return FTQ_OK;
 }
 
-ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
-    if (!ctx || !fn) return FTQ_ERROR_INVALID_ARG;
+ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user,
+                           VulkanBuffer *const *pinned_bufs, size_t n_pinned) {
+    if (!ctx || !fn || n_pinned > PendingSyncSubmission::kMaxHeldBuffers) return FTQ_ERROR_INVALID_ARG;
     if (ctx->sync_cmd_pool == VK_NULL_HANDLE || ctx->compute_queue == VK_NULL_HANDLE) {
         return FTQ_ERROR_UNSUPPORTED;
     }
@@ -1371,6 +1413,11 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
     reclaim_pending_sync(ctx, false);
+    PendingSyncSubmission *pending = acquire_pending_node_locked(ctx);
+    if (!pending) {
+        ftq_vulkan_encoder_destroy(enc);
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -1378,6 +1425,7 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1u;
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
+        recycle_pending_node_locked(ctx, pending);
         ftq_vulkan_encoder_destroy(enc);
         return FTQ_ERROR_BACKEND;
     }
@@ -1385,6 +1433,7 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     if (ctx->vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        recycle_pending_node_locked(ctx, pending);
         ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
         ftq_vulkan_encoder_destroy(enc);
         return FTQ_ERROR_BACKEND;
@@ -1403,15 +1452,21 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
         VkFence pending_fence = VK_NULL_HANDLE;
         st = submit_sync_and_wait(ctx, cmd, &pending_fence);
         if (pending_fence != VK_NULL_HANDLE) {
-            PendingSyncSubmission pending;
-            pending.fence = pending_fence;
-            pending.cmd = cmd;
-            pending.held_encoder = enc;
-            ctx->pending_sync_submissions.push_back(std::move(pending));
+            pending->fence = pending_fence;
+            pending->cmd = cmd;
+            pending->held_encoder = enc;
+            for (size_t i = 0u; i < n_pinned && pending->n_held_buffers < PendingSyncSubmission::kMaxHeldBuffers; ++i) {
+                if (pinned_bufs && pinned_bufs[i] && pinned_bufs[i]->buffer != VK_NULL_HANDLE) {
+                    pending->held_buffers[pending->n_held_buffers++] = std::move(*pinned_bufs[i]);
+                }
+            }
+            pending->next = ctx->pending_sync_head;
+            ctx->pending_sync_head = pending;
             return st;
         }
     }
 
+    recycle_pending_node_locked(ctx, pending);
     ftq_vulkan_encoder_retire(enc);
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
     ftq_vulkan_encoder_destroy(enc);
@@ -1603,6 +1658,17 @@ FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
         {
             std::lock_guard<std::mutex> qlock(ctx->queue_mu);
             sync_reclaimed = reclaim_pending_sync(ctx, true);
+        }
+        if (ctx->spare_sync_node) {
+            delete ctx->spare_sync_node;
+            ctx->spare_sync_node = nullptr;
+        }
+        if (!sync_reclaimed) {
+            ctx->builtin_lut_buf.detach();
+            ctx->dummy_buf.detach();
+            ctx->sync_cmd_pool = VK_NULL_HANDLE;
+            delete ctx;
+            return;
         }
         ctx->builtin_lut_buf.release();
         ctx->dummy_buf.release();

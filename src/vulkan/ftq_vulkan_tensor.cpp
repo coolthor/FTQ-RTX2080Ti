@@ -184,6 +184,7 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                 VkBuffer ovf_buf;
             } args{t, ovf_buf.buffer};
 
+            VulkanBuffer *pins[2] = {&ovf_buf, &t->owned_blob};
             ftq_status pst = run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
                 auto *a = static_cast<ProbeArgs *>(u);
                 ftq_vulkan_tensor *wt = a->t;
@@ -248,7 +249,7 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                     VK_PIPELINE_STAGE_HOST_BIT,
                     0u, 1u, &hmb, 0u, nullptr, 0u, nullptr);
                 return FTQ_OK;
-            }, &args);
+            }, &args, pins, 2u);
             if (pst != FTQ_OK) return pst;
             t->has_actual_i8_overflow = (*static_cast<const uint32_t *>(ovf_buf.mapped) != 0u);
         } else {
