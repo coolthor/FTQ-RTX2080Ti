@@ -314,6 +314,8 @@ WGPUDevice request_test_device(WGPUInstance inst, WGPUAdapter ad, const WGPULimi
     return nullptr;
 }
 
+bool read_back_with_ctx(ftq_webgpu_ctx *ctx, WGPUBuffer src, size_t off, size_t bytes, void *dst);
+
 int test_runtime_and_abi(ftq_webgpu_ctx *ctx) {
     std::printf("[WebGPU] Device: %s (features=0x%x)\n",
                 ftq_webgpu_device_name(ctx), ftq_webgpu_features(ctx));
@@ -390,8 +392,6 @@ int test_runtime_and_abi(ftq_webgpu_ctx *ctx) {
     wgpuQueueSubmit(queue, 1u, &cmdA);
     wgpuCommandBufferRelease(cmdB);
     wgpuCommandBufferRelease(cmdA);
-
-    bool read_back_with_ctx(ftq_webgpu_ctx *ctx, WGPUBuffer src, size_t off, size_t bytes, void *dst);
 
     std::vector<float> out1(32), out2(32);
     CHECK(read_back_with_ctx(ctx, by1, 0u, 32 * 4, out1.data()), "read back cmdA");
