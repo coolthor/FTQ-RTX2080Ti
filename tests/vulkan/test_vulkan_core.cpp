@@ -185,6 +185,11 @@ struct CoreMockHooks {
     bool     wrap_device_wait_idle = false;
     bool     fail_device_wait_idle = false;
     bool     wrap_destroy_fence    = false;
+    bool     wrap_destroy_buf_mem  = false;
+    VkBuffer       watch_buf             = VK_NULL_HANDLE;
+    VkDeviceMemory watch_mem             = VK_NULL_HANDLE;
+    uint32_t       watched_buf_destroyed = 0u;
+    uint32_t       watched_mem_destroyed = 0u;
     uint32_t wait_fences_calls     = 0u;
     uint32_t queue_wait_idle_calls = 0u;
     uint32_t device_wait_idle_calls = 0u;
@@ -197,6 +202,8 @@ struct CoreMockHooks {
     PFN_vkQueueWaitIdle                real_queue_wait_idle  = nullptr;
     PFN_vkDeviceWaitIdle               real_device_wait_idle = nullptr;
     PFN_vkDestroyFence                 real_destroy_fence    = nullptr;
+    PFN_vkDestroyBuffer                real_destroy_buffer   = nullptr;
+    PFN_vkFreeMemory                   real_free_memory      = nullptr;
     std::vector<VkFence>               destroyed_fences;
 };
 
@@ -342,6 +349,26 @@ VKAPI_ATTR void VKAPI_CALL mock_destroy_fence(
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL mock_destroy_buffer(
+    VkDevice dev, VkBuffer buf, const VkAllocationCallbacks *alloc) {
+    if (g_core_mock && g_core_mock->watch_buf != VK_NULL_HANDLE && buf == g_core_mock->watch_buf) {
+        ++g_core_mock->watched_buf_destroyed;
+    }
+    if (g_core_mock && g_core_mock->real_destroy_buffer) {
+        g_core_mock->real_destroy_buffer(dev, buf, alloc);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL mock_free_memory(
+    VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *alloc) {
+    if (g_core_mock && g_core_mock->watch_mem != VK_NULL_HANDLE && mem == g_core_mock->watch_mem) {
+        ++g_core_mock->watched_mem_destroyed;
+    }
+    if (g_core_mock && g_core_mock->real_free_memory) {
+        g_core_mock->real_free_memory(dev, mem, alloc);
+    }
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gipa(VkInstance inst, const char *name) {
     if (g_core_mock && name) {
         if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0 ||
@@ -407,6 +434,20 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gdpa(VkDevice dev, const char *nam
                 vkGetDeviceProcAddr(dev, name));
             if (g_core_mock->real_destroy_fence) {
                 return reinterpret_cast<PFN_vkVoidFunction>(mock_destroy_fence);
+            }
+        }
+        if (g_core_mock->wrap_destroy_buf_mem && std::strcmp(name, "vkDestroyBuffer") == 0) {
+            g_core_mock->real_destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(
+                vkGetDeviceProcAddr(dev, name));
+            if (g_core_mock->real_destroy_buffer) {
+                return reinterpret_cast<PFN_vkVoidFunction>(mock_destroy_buffer);
+            }
+        }
+        if (g_core_mock->wrap_destroy_buf_mem && std::strcmp(name, "vkFreeMemory") == 0) {
+            g_core_mock->real_free_memory = reinterpret_cast<PFN_vkFreeMemory>(
+                vkGetDeviceProcAddr(dev, name));
+            if (g_core_mock->real_free_memory) {
+                return reinterpret_cast<PFN_vkVoidFunction>(mock_free_memory);
             }
         }
     }
@@ -1004,6 +1045,49 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
                   hooks.destroyed_fences.end(),
               "vk07 deferred reclamation destroys retained fence, out_buf, and deferred tensor blob");
         ftq_vulkan_tensor_destroy(vt);
+    }
+    {
+        // VK-07 unconfirmed teardown: deferred tensor blob must be detached (never destroyed) while pending timeout persists
+        CoreExtEnv td_env;
+        CHECK(td_env.init_device(dinfo), "vk07 td init_device");
+        CoreMockHooks hooks;
+        hooks.wrap_wait_fences = true;
+        hooks.wrap_queue_wait_idle = true;
+        hooks.wrap_device_wait_idle = true;
+        hooks.wrap_destroy_fence = true;
+        hooks.wrap_destroy_buf_mem = true;
+        CoreMockScope scope(&hooks);
+        CHECK(td_env.attach(true, true) == FTQ_OK, "vk07 td attach");
+        ftq::OwnedTensor t_td = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 710u);
+        auto tv_td = t_td.view();
+        ftq_vulkan_tensor *vt_td = nullptr;
+        CHECK(ftq_vulkan_tensor_create(td_env.ctx, &tv_td, &vt_td) == FTQ_OK && vt_td != nullptr,
+              "vk07 td tensor");
+        const VkBuffer td_buf = vt_td->owned_blob.buffer;
+        const VkDeviceMemory td_mem = vt_td->owned_blob.memory;
+        hooks.watch_buf = td_buf;
+        hooks.watch_mem = td_mem;
+        hooks.fail_wait_fences = true;
+        hooks.wait_fences_err = VK_TIMEOUT;
+        hooks.fail_queue_wait_idle = true;
+        hooks.fail_device_wait_idle = true;
+        std::vector<float> out(16u * 128u);
+        CHECK(ftq_vulkan_decode_f32(td_env.ctx, vt_td, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_BACKEND,
+              "vk07 td unconfirmed decode fails cleanly");
+        ftq_vulkan_tensor_destroy(vt_td);
+        CHECK(td_env.ctx->deferred_buffers_head != nullptr &&
+              td_env.ctx->deferred_buffers_head->buf.buffer == td_buf,
+              "vk07 td defers blob before context destroy");
+        ftq_vulkan_destroy(td_env.ctx);
+        td_env.ctx = nullptr;
+        CHECK(hooks.watched_buf_destroyed == 0u && hooks.watched_mem_destroyed == 0u,
+              "vk07 unconfirmed teardown detaches deferred buffer without freeing GPU resources");
+        hooks.fail_device_wait_idle = false;
+        hooks.fail_queue_wait_idle = false;
+        hooks.fail_wait_fences = false;
+        (void)vkDeviceWaitIdle(td_env.dev);
+        vkDestroyBuffer(td_env.dev, td_buf, nullptr);
+        vkFreeMemory(td_env.dev, td_mem, nullptr);
     }
     {
         CoreExtEnv cf_env;

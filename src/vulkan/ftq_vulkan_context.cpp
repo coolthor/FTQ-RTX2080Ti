@@ -996,7 +996,7 @@ static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
             link = &it->next;
         }
     }
-    if (ctx->pending_sync_head == nullptr) {
+    if (ctx->pending_sync_head == nullptr && all_reclaimed) {
         while (ctx->deferred_buffers_head != nullptr) {
             DeferredBufferNode *dn = ctx->deferred_buffers_head;
             ctx->deferred_buffers_head = dn->next;
