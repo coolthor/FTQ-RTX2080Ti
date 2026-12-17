@@ -1534,13 +1534,33 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
         }
     }
     if (!ftq_internal::safe_add_size(wu_bytes, wg_bytes, &total_bytes)) return FTQ_ERROR_BAD_SHAPE;
-    float *tmp_wu = static_cast<float *>(std::malloc(total_bytes));
-    if (!tmp_wu) return FTQ_ERROR_OUT_OF_MEMORY;
+    float *tmp_wu = nullptr;
+    bool own_wu = false;
+    ftq_exec sub_exec_storage{};
+    const ftq_exec *sub_exec = exec;
+    if (exec && exec->ws && exec->ws_bytes >= total_bytes && (((uintptr_t)exec->ws & 3u) == 0u)) {
+        tmp_wu = static_cast<float *>(exec->ws);
+        /* Advance remaining workspace (aligned to 16B) for inner gemv_f32_validated if padded/rotated. */
+        size_t used_aligned = (total_bytes + 15u) & ~size_t(15u);
+        sub_exec_storage = *exec;
+        if (exec->ws_bytes > used_aligned) {
+            sub_exec_storage.ws = static_cast<uint8_t *>(exec->ws) + used_aligned;
+            sub_exec_storage.ws_bytes = exec->ws_bytes - used_aligned;
+        } else {
+            sub_exec_storage.ws = nullptr;
+            sub_exec_storage.ws_bytes = 0u;
+        }
+        sub_exec = &sub_exec_storage;
+    } else {
+        tmp_wu = static_cast<float *>(std::malloc(total_bytes));
+        if (!tmp_wu) return FTQ_ERROR_OUT_OF_MEMORY;
+        own_wu = true;
+    }
     float *tmp_wg = is_packed ? nullptr : (tmp_wu + wu_elems);
 
-    st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, tmp_wu, (ptrdiff_t)((size_t)w->fmt.rows * sizeof(float)), exec);
+    st = ftq_gemm_f32(w, batch, x, x_row_stride_bytes, tmp_wu, (ptrdiff_t)((size_t)w->fmt.rows * sizeof(float)), sub_exec);
     if (st == FTQ_OK && !is_packed) {
-        st = ftq_gemm_f32(w_gate, batch, x, x_row_stride_bytes, tmp_wg, (ptrdiff_t)((size_t)out_rows * sizeof(float)), exec);
+        st = ftq_gemm_f32(w_gate, batch, x, x_row_stride_bytes, tmp_wg, (ptrdiff_t)((size_t)out_rows * sizeof(float)), sub_exec);
     }
     if (st == FTQ_OK) {
         const uint32_t g_off = is_packed ? (is_swapped ? out_rows : 0u) : 0u;
@@ -1556,7 +1576,7 @@ FTQ_API ftq_status ftq_gemm_f32_with_epilogue(
             }
         }
     }
-    std::free(tmp_wu);
+    if (own_wu) std::free(tmp_wu);
     return st;
 }
 

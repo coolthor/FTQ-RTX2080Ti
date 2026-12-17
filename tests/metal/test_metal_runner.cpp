@@ -16,6 +16,11 @@ int ftq_test_metal_suite(void) {
             CHECK(ftq_test_metal_interop() == 0, "Metal fast section gate");
             return 0;
         }
+        if (std::strcmp(sec, "dynamic") == 0) {
+            extern int ftq_test_metal_moe_dynamic(void);
+            CHECK(ftq_test_metal_moe_dynamic() == 0, "Metal dynamic MoE table");
+            return 0;
+        }
     }
     ftq::ThreadPool pool(4);
     const uint32_t R = 128, C = 256;
@@ -167,6 +172,8 @@ int ftq_test_metal_suite(void) {
         }
         extern int ftq_test_metal_interop(void);
         CHECK(ftq_test_metal_interop() == 0, "Metal zero-copy & async MTLCommandBuffer interop");
+        extern int ftq_test_metal_moe_dynamic(void);
+        CHECK(ftq_test_metal_moe_dynamic() == 0, "Metal dynamic MoE table");
     }
 
     return 0;

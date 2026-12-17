@@ -37,6 +37,10 @@ FTQ_CUDA_API ftq_status  ftq_cuda_create(int device_id, ftq_cuda_ctx **out_ctx);
 FTQ_CUDA_API void        ftq_cuda_destroy(ftq_cuda_ctx *ctx);
 FTQ_CUDA_API const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx);
 
+/* Pre-initialize built-in device LUT caches on `ctx->device` (outside CUDA Graph capture). */
+#define FTQ_HAS_CUDA_WARMUP 1
+FTQ_CUDA_API ftq_status  ftq_cuda_warmup(ftq_cuda_ctx *ctx);
+
 /* Returns 1 if `ctx` supports CUDA stream-ordered memory-pool allocations required for
  * zero-host-sync graph capture, or 0 otherwise (including when `ctx` is NULL). */
 FTQ_CUDA_API int         ftq_cuda_ctx_is_graph_capture_safe(const ftq_cuda_ctx *ctx);
@@ -315,6 +319,41 @@ FTQ_CUDA_API ftq_status ftq_cuda_moe_gemm_f32_weighted_reduce(
     uint64_t residual_row_stride_bytes,
     float *d_y,
     uint64_t y_row_stride_bytes,
+    void *cuda_stream);
+
+#define FTQ_HAS_CUDA_MOE_GROUPED_BLOBS 1
+
+/* Query caller-owned workspace size/alignment for pointer-driven CSR grouped MoE dispatch. */
+FTQ_CUDA_API ftq_status ftq_cuda_moe_grouped_workspace_size(
+    ftq_cuda_ctx *ctx,
+    const ftq_moe_grouped_desc *desc,
+    const ftq_epilogue_desc *epilogue,
+    size_t *out_bytes,
+    size_t *out_align);
+
+/* Pointer-driven CSR grouped MoE GEMM on device pointers (CUDA-Graph capture safe after ftq_cuda_warmup).
+ *   d_group_ptrs[0..n_groups-1]:      Device (or pinned/mapped host) base pointers; NULL skips group cleanly.
+ *   d_gate_group_ptrs[0..n_groups-1]: Optional separate gate base pointers for dual GLU; if NULL when
+ *                                     epilogue->glu_op != FTQ_GLU_NONE, uses d_group_ptrs[g] + gate_blob_offset_bytes.
+ *   d_group_starts[0..n_groups]:      CSR offsets into entry arrays [start, end).
+ *   d_n_groups:                       Optional device scalar [1] clamping active groups to <= max_groups (NULL = max_groups).
+ *   d_entry_tok / d_entry_dst:        Optional [max_entries] row indices into d_x / d_y (NULL = identity entry index).
+ *   d_status:                         Optional sticky device uint32_t bitmask (FTQ_MOE_STATUS_*). */
+FTQ_CUDA_API ftq_status ftq_cuda_moe_grouped_gemm_f32_device(
+    ftq_cuda_ctx *ctx,
+    const ftq_moe_grouped_desc *desc,
+    const ftq_epilogue_desc *epilogue,
+    const void *const *d_group_ptrs,
+    const void *const *d_gate_group_ptrs,
+    const int32_t *d_group_starts,
+    const int32_t *d_n_groups,
+    const int32_t *d_entry_tok,
+    const int32_t *d_entry_dst,
+    const float *d_x,
+    float *d_y,
+    void *d_workspace,
+    size_t workspace_bytes,
+    uint32_t *d_status,
     void *cuda_stream);
 
 #ifdef __cplusplus

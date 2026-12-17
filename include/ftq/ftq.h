@@ -503,8 +503,93 @@ FTQ_API ftq_status ftq_gemm_f32(const ftq_tensor *tensor, uint32_t batch,
 #define FTQ_GEMM_STRICT_INT8  (1u << 3)
 #define FTQ_MOE_KEEP_ROT_OUT  (1u << 4)
 
-#define FTQ_HAS_GEMM_I8       1u
-#define FTQ_HAS_MOE_SHARED_ROT 1u
+#define FTQ_HAS_GEMM_I8           1u
+#define FTQ_HAS_MOE_SHARED_ROT    1u
+#define FTQ_HAS_MOE_FORMAT_CLASS  1u
+#define FTQ_HAS_MOE_GROUPED_BLOBS 1u
+
+/* Host-visible format class for dynamic / pointer-driven MoE tables (32 bytes, fixed POD).
+ * Zero-initialize and set struct_size = sizeof(ftq_moe_class_desc), or call ftq_moe_class_desc_init()
+ * / ftq_moe_class_desc_from_header(). v1 dynamic/grouped MoE APIs support unrotated (flags == 0),
+ * static-rate, built-in-LUT classes so kernel specialization and scratch sizing stay host-decided.
+ * Note: when passed standalone, struct_size is [32, 4096] with zeroed tail bytes; when embedded
+ * inside ftq_moe_grouped_desc, weight_class.struct_size must equal sizeof(ftq_moe_class_desc) (32). */
+typedef struct ftq_moe_class_desc {
+    uint32_t struct_size;    /* [32, 4096] standalone, exact 32 when embedded; tail must be 0 */
+    uint32_t rows;           /* Logical output rows N */
+    uint32_t cols;           /* Logical input cols K */
+    uint32_t flags;          /* Exact FTQ_FLAG_* bitmask (v1 dynamic/grouped: 0 only) */
+    uint16_t rate_q3;        /* Fixed rate_q3 (8..64) for every blob in this class */
+    uint8_t  lut_kind;       /* FTQ_LUT_* */
+    uint8_t  scale_kind;     /* FTQ_SCALE_FP16 or FTQ_SCALE_FP32 */
+    uint16_t lut_id;         /* FTQ_LUT_ID_GAUSS_FIB (1) */
+    uint16_t lut_version;    /* FTQ_LUT_VER_V1 (1) */
+    uint32_t reserved[2];    /* Must be 0 */
+} ftq_moe_class_desc;        /* 32 bytes, no padding */
+
+static inline void ftq_moe_class_desc_init(ftq_moe_class_desc *desc) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_moe_class_desc);
+    desc->rows = 0u;
+    desc->cols = 0u;
+    desc->flags = 0u;
+    desc->rate_q3 = FTQ_BPW_4_000;
+    desc->lut_kind = FTQ_LUT_INT8_1024;
+    desc->scale_kind = FTQ_SCALE_FP16;
+    desc->lut_id = FTQ_LUT_ID_GAUSS_FIB;
+    desc->lut_version = FTQ_LUT_VER_V1;
+    desc->reserved[0] = 0u;
+    desc->reserved[1] = 0u;
+}
+
+/* Populate a host-visible MoE class descriptor from a representative 64-byte FTQ1 blob header. */
+FTQ_API ftq_status ftq_moe_class_desc_from_header(const uint8_t hdr64[64], ftq_moe_class_desc *out_desc);
+
+/* Pointer-driven CSR grouped MoE descriptor (104 bytes, fixed POD).
+ * Zero-initialize and set struct_size = sizeof(ftq_moe_grouped_desc), or call ftq_moe_grouped_desc_init().
+ * All strides and blob offsets are BYTE offsets/strides (0 = tight for row strides).
+ * Non-zero offsets must be 8-byte aligned.
+ * If d_entry_tok != NULL, x_rows must be > 0 (0 is allowed only when d_entry_tok == NULL, meaning max_entries).
+ * If d_entry_dst != NULL, y_rows must be > 0 (0 is allowed only when d_entry_dst == NULL, meaning max_entries). */
+typedef struct ftq_moe_grouped_desc {
+    uint32_t           struct_size;            /* [104, 4096]; unknown tail bytes must be 0 */
+    uint32_t           flags;                  /* FTQ_GEMM_* / FTQ_MOE_SKIP_MISSING */
+    uint32_t           max_groups;             /* Capacity / upper bound on active groups */
+    uint32_t           max_entries;            /* Capacity / upper bound on routed entries (<= INT32_MAX - 8) */
+    uint32_t           grid_groups;            /* Optional grid.x cap (0 = auto / max_groups) */
+    uint32_t           x_rows;                 /* Number of rows in x (required > 0 if d_entry_tok != NULL) */
+    uint32_t           y_rows;                 /* Number of rows in y (required > 0 if d_entry_dst != NULL) */
+    uint32_t           reserved[3];            /* Must be 0 */
+    ftq_moe_class_desc weight_class;           /* Format class for primary (or up) expert blobs (32B; struct_size == 32) */
+    uint64_t           blob_offset_bytes;      /* Constant byte offset from d_group_ptrs[g] to primary/up FTQ1 blob (8B aligned) */
+    uint64_t           gate_blob_offset_bytes; /* Constant byte offset to gate FTQ1 blob when dual GLU (must be 0 if FTQ_GLU_NONE) */
+    uint64_t           x_row_stride_bytes;     /* 0 -> cols * sizeof(float) */
+    uint64_t           y_row_stride_bytes;     /* 0 -> rows * sizeof(float) */
+} ftq_moe_grouped_desc;                      /* 104 bytes, no padding */
+
+static inline void ftq_moe_grouped_desc_init(ftq_moe_grouped_desc *desc) {
+    if (!desc) return;
+    desc->struct_size = (uint32_t)sizeof(ftq_moe_grouped_desc);
+    desc->flags = FTQ_GEMM_DEFAULT;
+    desc->max_groups = 0u;
+    desc->max_entries = 0u;
+    desc->grid_groups = 0u;
+    desc->x_rows = 0u;
+    desc->y_rows = 0u;
+    desc->reserved[0] = 0u;
+    desc->reserved[1] = 0u;
+    desc->reserved[2] = 0u;
+    ftq_moe_class_desc_init(&desc->weight_class);
+    desc->blob_offset_bytes = 0u;
+    desc->gate_blob_offset_bytes = 0u;
+    desc->x_row_stride_bytes = 0u;
+    desc->y_row_stride_bytes = 0u;
+}
+
+/* Sticky device error bits written atomically to optional uint32_t *d_status by grouped MoE kernels. */
+#define FTQ_MOE_STATUS_BAD_HEADER     (1u << 0)
+#define FTQ_MOE_STATUS_CLASS_MISMATCH (1u << 1)
+#define FTQ_MOE_STATUS_OOB_INDEX      (1u << 2)
 
 /* Activation dtype and domain constants for pre-quantized INT8 GEMM (distinct from FTQ_SCALE_FP16=0 / FP32=1). */
 #define FTQ_ACT_DTYPE_FP32     0x100u
@@ -628,10 +713,14 @@ static inline void ftq_epilogue_desc_init(ftq_epilogue_desc *desc) {
 
 #if defined(__cplusplus)
 static_assert(sizeof(ftq_act_i8_desc) == 32u, "ftq_act_i8_desc must be 32 bytes");
+static_assert(sizeof(ftq_moe_class_desc) == 32u, "ftq_moe_class_desc must be 32 bytes");
+static_assert(sizeof(ftq_moe_grouped_desc) == 104u, "ftq_moe_grouped_desc must be 104 bytes");
 static_assert(sizeof(ftq_moe_gemm_desc) == 72u, "ftq_moe_gemm_desc must be 72 bytes");
 static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(ftq_act_i8_desc) == 32u, "ftq_act_i8_desc must be 32 bytes");
+_Static_assert(sizeof(ftq_moe_class_desc) == 32u, "ftq_moe_class_desc must be 32 bytes");
+_Static_assert(sizeof(ftq_moe_grouped_desc) == 104u, "ftq_moe_grouped_desc must be 104 bytes");
 _Static_assert(sizeof(ftq_moe_gemm_desc) == 72u, "ftq_moe_gemm_desc must be 72 bytes");
 _Static_assert(sizeof(ftq_epilogue_desc) == 64u, "ftq_epilogue_desc must be 64 bytes");
 #endif
@@ -706,6 +795,13 @@ FTQ_API ftq_status ftq_blob_write(const ftq_tensor *tensor, uint8_t *dst, uint64
                                   uint64_t *out_bytes);
 /* Zero-copy parse of a serialized .ftq blob into a borrowed ftq_tensor view (validates CRC32). */
 FTQ_API ftq_status ftq_blob_read(const uint8_t *blob, uint64_t blob_bytes, ftq_tensor *out_tensor);
+
+/* Hot-path zero-copy bind of a trusted serialized .ftq blob without CRC32 or per-row scale scan.
+ * O(1) for fixed-rate blobs and O(n_tile_rows) for FTQ_FLAG_VAR_RATE blobs. Intended for high-frequency
+ * CPU expert miss pools where blobs were already verified or come from a trusted artifact; rejects
+ * header/size/alignment, LUT, and var-rate row-meta errors cleanly and zeroes *out_tensor on failure. */
+#define FTQ_HAS_BLOB_READ_NOCRC 1u
+FTQ_API ftq_status ftq_blob_read_nocrc(const uint8_t *blob, uint64_t blob_bytes, ftq_tensor *out_tensor);
 
 #ifdef __cplusplus
 }

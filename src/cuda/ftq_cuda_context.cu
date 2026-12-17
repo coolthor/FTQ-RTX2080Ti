@@ -373,6 +373,32 @@ ftq_status get_builtin_lut_entry(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t l
     return FTQ_OK;
 }
 
+ftq_status get_builtin_lut_entry_nocapture(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version,
+                                           cudaStream_t stream, const BuiltinLutCacheEntry **out_entry) {
+    if (!out_entry) return FTQ_ERROR_INVALID_ARG;
+    *out_entry = nullptr;
+    if (!ctx || lut_id != FTQ_LUT_ID_GAUSS_FIB || lut_version != FTQ_LUT_VER_V1 || lut_kind > 3u) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
+        if (!ctx->builtin_luts.empty()) {
+            *out_entry = ctx->builtin_luts[lut_kind].get();
+            return *out_entry ? FTQ_OK : FTQ_ERROR_UNSUPPORTED;
+        }
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+    if (cap_err != cudaSuccess) return status(cap_err);
+    if (cap_status != cudaStreamCaptureStatusNone) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+    FTQ_RETURN_IF_ERROR(ensure_builtin_lut_cache(ctx));
+    std::lock_guard<std::mutex> lock(ctx->lut_cache_mtx);
+    *out_entry = ctx->builtin_luts[lut_kind].get();
+    return *out_entry ? FTQ_OK : FTQ_ERROR_UNSUPPORTED;
+}
+
 ftq_status get_builtin_lut_entry_shared(ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id, uint16_t lut_version,
                                         std::shared_ptr<const BuiltinLutCacheEntry> *out_entry) {
     out_entry->reset();
@@ -472,6 +498,12 @@ const char *ftq_cuda_device_name(const ftq_cuda_ctx *ctx) {
 }
 int ftq_cuda_ctx_is_graph_capture_safe(const ftq_cuda_ctx *ctx) {
     return (ctx && (ctx->scratch_pool || ctx->mempool_supported)) ? 1 : 0;
+}
+ftq_status ftq_cuda_warmup(ftq_cuda_ctx *ctx) {
+    if (!ctx) return FTQ_ERROR_INVALID_ARG;
+    DeviceGuard guard;
+    FTQ_RETURN_IF_ERROR(guard.enter(ctx->device));
+    return ensure_builtin_lut_cache(ctx);
 }
 ftq_status ftq_cuda_tensor_create(ftq_cuda_ctx *ctx, const ftq_tensor *t, ftq_cuda_tensor **out) {
     if (!out) return FTQ_ERROR_INVALID_ARG;

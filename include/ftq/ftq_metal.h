@@ -170,6 +170,32 @@ FTQ_API ftq_status ftq_metal_moe_table_from_blob_buffer(
     uint64_t blob_stride_bytes,
     ftq_metal_moe_table **out_table);
 
+#define FTQ_HAS_METAL_MOE_DYNAMIC 1u
+
+/* Create a mutable MoE table with `max_slots` initially invalid slots backed by one caller-owned
+ * shared MTLBuffer (retained until destroy). Every slot populated later must match `weight_class`
+ * (v1 requires unrotated, static-rate, built-in-LUT classes so pipelines and fixed-stride per-slot
+ * metadata pools are allocated and specialized once upfront). Callers may encode command buffers
+ * before slots are populated (e.g. segmented SSD streaming arenas). */
+FTQ_API ftq_status ftq_metal_moe_table_create_dynamic(
+    ftq_metal_ctx *ctx,
+    const ftq_moe_class_desc *weight_class,
+    uint32_t max_slots,
+    void *mtl_buf,
+    ftq_metal_moe_table **out_table);
+
+/* Populate or replace a single slot in a dynamic MoE table from a .ftq blob at `byte_offset` inside
+ * the backing MTLBuffer (pass hdr64 == NULL to invalidate/evict the slot).
+ * Validates header, format class, and all row scales before modifying slot metadata, so a non-OK
+ * return leaves the previous slot state untouched. Thread-safe across disjoint slot indices; GPU-visibility
+ * synchronization rests on the caller (no in-flight GPU work may read `slot` during the update). */
+FTQ_API ftq_status ftq_metal_moe_table_update_slot(
+    ftq_metal_moe_table *tbl,
+    uint32_t slot,
+    const uint8_t hdr64[64],
+    size_t byte_offset,
+    uint64_t max_blob_bytes);
+
 FTQ_API void ftq_metal_moe_table_destroy(ftq_metal_moe_table *tbl);
 
 /* Returns 1 if every valid slot in `tbl` is W8A8-eligible (INT8 LUT with all tile rows strictly

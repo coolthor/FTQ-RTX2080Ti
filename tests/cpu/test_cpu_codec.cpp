@@ -930,5 +930,61 @@ int ftq_test_cpu_codec(void) {
         printf("[PASS] 12. Row-trellis (1x128, FTQ_FLAG_ROW_TILE) & ftq_get_rows_f32/f16 (incl. 16x16 ROT_BOTH_128) verified\n");
     }
 
+    /* 13. ftq_blob_read_nocrc, ftq_moe_class_desc_from_header, and workspace reuse in dual-GLU epilogue */
+    {
+        const uint32_t R = 32u, C = 64u, B = 3u;
+        std::vector<float> Wg((size_t)R * C), Wu((size_t)R * C), x((size_t)B * C);
+        for (float &v : Wg) v = rng.grand();
+        for (float &v : Wu) v = rng.grand();
+        for (float &v : x) v = rng.grand();
+        auto eg = ftq::encode_f32(Wg.data(), R, C, FTQ_BPW_2_000, 0u, FTQ_QUALITY_FAST, &pool);
+        auto eu = ftq::encode_f32(Wu.data(), R, C, FTQ_BPW_2_000, 0u, FTQ_QUALITY_FAST, &pool);
+        auto tv_g = eg.view(), tv_u = eu.view();
+        uint64_t bsz_g = 0, bsz_u = 0;
+        CHECK(ftq_blob_size(&tv_g, &bsz_g) == FTQ_OK && ftq_blob_size(&tv_u, &bsz_u) == FTQ_OK, "blob_size");
+        std::vector<uint8_t> bg(bsz_g + 8u), bu(bsz_u + 8u);
+        uint8_t *ag = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(bg.data()) + 7u) & ~uintptr_t(7u));
+        uint8_t *au = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(bu.data()) + 7u) & ~uintptr_t(7u));
+        CHECK(ftq_blob_write(&tv_g, ag, bsz_g, &bsz_g) == FTQ_OK &&
+              ftq_blob_write(&tv_u, au, bsz_u, &bsz_u) == FTQ_OK, "blob_write");
+
+        ftq_tensor ref_g{}, ref_u{}, nc_g{}, nc_u{};
+        CHECK(ftq_blob_read(ag, bsz_g, &ref_g) == FTQ_OK &&
+              ftq_blob_read(au, bsz_u, &ref_u) == FTQ_OK, "blob_read");
+        CHECK(ftq_blob_read_nocrc(ag, bsz_g, &nc_g) == FTQ_OK &&
+              ftq_blob_read_nocrc(au, bsz_u, &nc_u) == FTQ_OK, "blob_read_nocrc");
+        CHECK(nc_g.payload == ref_g.payload && nc_g.scales == ref_g.scales && nc_g.lut == ref_g.lut,
+              "blob_read_nocrc matches blob_read spans");
+        ftq_tensor bad = nc_g;
+        CHECK(ftq_blob_read_nocrc(ag + 1, bsz_g, &bad) == FTQ_ERROR_BAD_ALIGNMENT && bad.payload == nullptr,
+              "nocrc alignment guard");
+        bad = nc_g;
+        CHECK(ftq_blob_read_nocrc(ag, bsz_g - 1u, &bad) == FTQ_ERROR_CORRUPT && bad.payload == nullptr,
+              "nocrc length guard");
+
+        ftq_moe_class_desc cls{};
+        CHECK(ftq_moe_class_desc_from_header(ag, &cls) == FTQ_OK, "class_desc_from_header");
+        CHECK(cls.rows == R && cls.cols == C && cls.rate_q3 == FTQ_BPW_2_000 && cls.flags == 0u,
+              "class_desc fields match");
+
+        ftq_epilogue_desc ep{};
+        ftq_epilogue_desc_init(&ep);
+        ep.glu_op = FTQ_GLU_SWIGLU;
+        std::vector<float> y_ref((size_t)B * R, 0.0f), y_ws((size_t)B * R, 0.0f);
+        std::vector<float> ws((size_t)B * R * 2u + 64u, 0.0f);
+        ftq_exec ex{};
+        ex.ws = ws.data();
+        ex.ws_bytes = ws.size() * sizeof(float);
+        CHECK(ftq_gemm_f32_with_epilogue(&ref_u, &ref_g, B, x.data(), (ptrdiff_t)(C * sizeof(float)),
+                                         nullptr, nullptr, &ep, y_ref.data(), (ptrdiff_t)(R * sizeof(float)), nullptr) == FTQ_OK,
+              "epilogue gemm ref");
+        CHECK(ftq_gemm_f32_with_epilogue(&nc_u, &nc_g, B, x.data(), (ptrdiff_t)(C * sizeof(float)),
+                                         nullptr, nullptr, &ep, y_ws.data(), (ptrdiff_t)(R * sizeof(float)), &ex) == FTQ_OK,
+              "epilogue gemm nocrc + workspace");
+        CHECK(std::memcmp(y_ref.data(), y_ws.data(), y_ref.size() * sizeof(float)) == 0,
+              "nocrc + workspace dual-GLU output matches bit-for-bit");
+        printf("[PASS] 13. ftq_blob_read_nocrc, ftq_moe_class_desc_from_header & workspace dual-GLU verified\n");
+    }
+
     return 0;
 }

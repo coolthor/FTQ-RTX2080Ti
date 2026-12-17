@@ -222,6 +222,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_decode.cu
     src/cuda/ftq_cuda_moe_table.cu
     src/cuda/ftq_cuda_moe_gemm.cu
+    src/cuda/ftq_cuda_moe_grouped.cu
     src/cuda/ftq_cuda_moe_prefill_fast.cu
 )
 if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_context.cu")
@@ -520,8 +521,8 @@ if(FTQ_BUILD_TESTS)
     target_link_libraries(test_ftq PRIVATE ${FTQ_LINK_TARGET} Threads::Threads)
 
     if(TARGET ftq_metal)
-        ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm)
-        set_source_files_properties(tests/test_metal_interop.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        ftq_add_test_suite_obj(ftq_test_metal_obj tests/metal/test_metal_runner.cpp tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm)
+        set_source_files_properties(tests/test_metal_interop.mm tests/metal/test_metal_moe_dynamic.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         ftq_add_ctest_suite(test_ftq_metal ftq_test_metal_suite ftq_test_metal_obj ftq_metal "-framework Foundation" "-framework Metal")
         list(APPEND FTQ_TEST_OBJECTS $<TARGET_OBJECTS:ftq_test_metal_obj>)
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_METAL=1)
@@ -533,9 +534,11 @@ if(FTQ_BUILD_TESTS)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_f32_obj tests/cuda/test_cuda_gemm_f32.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_i8_obj tests/cuda/test_cuda_gemm_i8.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_moe_grouped_obj tests/cuda/test_cuda_moe_grouped.cu)
         foreach(cuda_obj IN ITEMS
                 ftq_test_cuda_core_obj ftq_test_cuda_gemm_matrix_obj
-                ftq_test_cuda_gemm_f32_obj ftq_test_cuda_gemm_i8_obj ftq_test_cuda_moe_obj)
+                ftq_test_cuda_gemm_f32_obj ftq_test_cuda_gemm_i8_obj ftq_test_cuda_moe_obj
+                ftq_test_cuda_moe_grouped_obj)
             target_link_libraries(${cuda_obj} PRIVATE ftq_cuda)
         endforeach()
         ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
@@ -543,12 +546,14 @@ if(FTQ_BUILD_TESTS)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_f32 ftq_test_cuda_gemm_f32 ftq_test_cuda_gemm_f32_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_i8 ftq_test_cuda_gemm_i8 ftq_test_cuda_gemm_i8_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_moe ftq_test_cuda_moe ftq_test_cuda_moe_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_moe_grouped ftq_test_cuda_moe_grouped ftq_test_cuda_moe_grouped_obj ftq_cuda)
         list(APPEND FTQ_TEST_OBJECTS
             $<TARGET_OBJECTS:ftq_test_cuda_core_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_matrix_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_f32_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_i8_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_moe_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_moe_grouped_obj>
         )
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
@@ -609,6 +614,7 @@ if(FTQ_BUILD_TESTS)
             test_ftq_cuda_gemm_f32
             test_ftq_cuda_gemm_i8
             test_ftq_cuda_moe
+            test_ftq_cuda_moe_grouped
             PROPERTIES
                 LABELS "cuda;full"
                 ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"

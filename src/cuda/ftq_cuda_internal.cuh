@@ -2394,6 +2394,9 @@ ftq_status probe_actual_i8_overflow(const ::ftq_cuda_tensor &w, bool *out_ovf);
 #endif
 ftq_status get_builtin_lut_entry(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
                                  uint16_t lut_version, const BuiltinLutCacheEntry **out_entry);
+ftq_status get_builtin_lut_entry_nocapture(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
+                                           uint16_t lut_version, cudaStream_t stream,
+                                           const BuiltinLutCacheEntry **out_entry);
 ftq_status get_builtin_lut_entry_shared(::ftq_cuda_ctx *ctx, uint8_t lut_kind, uint16_t lut_id,
                                         uint16_t lut_version,
                                         std::shared_ptr<const BuiltinLutCacheEntry> *out_entry);

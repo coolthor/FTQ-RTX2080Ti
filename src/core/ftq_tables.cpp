@@ -677,4 +677,92 @@ FTQ_API ftq_status ftq_blob_read(const uint8_t *blob, uint64_t blob_bytes, ftq_t
     return ftq_tensor_from_sections(&lay.fmt, &sp, out);
 }
 
+FTQ_API ftq_status ftq_blob_read_nocrc(const uint8_t *blob, uint64_t blob_bytes, ftq_tensor *out) {
+    if (!out) return FTQ_ERROR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    if (!blob || blob_bytes < 64u) return FTQ_ERROR_CORRUPT;
+    if (((uintptr_t)blob & 7u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+
+    ftq_blob_layout lay{};
+    ftq_status st = ftq_blob_parse_header(blob, blob_bytes, &lay);
+    if (st != FTQ_OK) return st;
+
+    const void *lut_ptr = nullptr;
+    if (lay.fmt.flags & FTQ_FLAG_CUSTOM_LUT) {
+        size_t lb = ftq_lut_byte_size(lay.fmt.lut_kind);
+        if (lay.lut_bytes != lb) return FTQ_ERROR_CORRUPT;
+        lut_ptr = blob + lay.lut_offset;
+        if (!ftq_internal::is_lut_int8(lay.fmt.lut_kind)) {
+            if (((uintptr_t)lut_ptr & 1u) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+            uint32_t M = ftq_internal::lut_entry_count(lay.fmt.lut_kind);
+            const uint8_t *raw = static_cast<const uint8_t *>(lut_ptr);
+            for (uint32_t i = 0u; i < 2u * M; ++i) {
+                float v = ftq_internal::fp16_to_fp32(ftq_internal::load_le16(raw + 2u * i));
+                if (!std::isfinite(v)) return FTQ_ERROR_CORRUPT;
+            }
+        } else {
+            uint32_t M = ftq_internal::lut_entry_count(lay.fmt.lut_kind);
+            const int8_t *p = static_cast<const int8_t *>(lut_ptr);
+            for (uint32_t i = 0u; i < 2u * M; ++i) {
+                if (p[i] < 0) return FTQ_ERROR_CORRUPT;
+            }
+        }
+    } else {
+        lut_ptr = ftq_builtin_lut_resolve(lay.fmt.lut_kind, lay.fmt.lut_id, lay.fmt.lut_version);
+        if (!lut_ptr) return FTQ_ERROR_UNSUPPORTED;
+    }
+
+    const ftq_row_meta *rm_ptr = nullptr;
+    if (lay.fmt.flags & FTQ_FLAG_VAR_RATE) {
+        uint32_t pr = ftq_internal::padded_rows_for(lay.fmt);
+        uint32_t pc = ftq_internal::padded_cols_for(lay.fmt);
+        uint32_t tile_rows = pr / FTQ_TILE_DIM;
+        uint32_t tiles_per_row = pc / FTQ_TILE_DIM;
+        uint64_t need_rm = (uint64_t)tile_rows * sizeof(ftq_row_meta);
+        if (lay.row_meta_bytes != need_rm) return FTQ_ERROR_CORRUPT;
+        rm_ptr = reinterpret_cast<const ftq_row_meta *>(blob + lay.row_meta_offset);
+        if (((uintptr_t)rm_ptr & (alignof(ftq_row_meta) - 1u)) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+        uint64_t expect_off = 0u;
+        for (uint32_t tr = 0u; tr < tile_rows; ++tr) {
+            ftq_row_meta rm{};
+            std::memcpy(&rm, reinterpret_cast<const uint8_t *>(rm_ptr) + (size_t)tr * sizeof(ftq_row_meta),
+                        sizeof(ftq_row_meta));
+            if (rm.reserved[0] != 0u || rm.reserved[1] != 0u) return FTQ_ERROR_CORRUPT;
+            if (rm.rate_q3 < FTQ_RATE_Q3_MIN || rm.rate_q3 > FTQ_RATE_Q3_MAX) return FTQ_ERROR_CORRUPT;
+            if (!std::isfinite(rm.fine_delta) || rm.fine_delta < 0.0f) return FTQ_ERROR_CORRUPT;
+            if (rm.byte_offset != expect_off) return FTQ_ERROR_CORRUPT;
+            expect_off += (uint64_t)tiles_per_row * 4u * (uint64_t)rm.rate_q3;
+        }
+        if (lay.payload_bytes != expect_off) return FTQ_ERROR_CORRUPT;
+    }
+
+    out->fmt = lay.fmt;
+    out->payload = blob + lay.payload_offset;
+    out->payload_bytes = lay.payload_bytes;
+    out->scales = blob + lay.scales_offset;
+    out->scales_bytes = lay.scales_bytes;
+    out->lut = lut_ptr;
+    out->signs_in = lay.signs_in_bytes ? (blob + lay.signs_in_offset) : nullptr;
+    out->signs_out = lay.signs_out_bytes ? (blob + lay.signs_out_offset) : nullptr;
+    out->row_meta = rm_ptr;
+    return FTQ_OK;
+}
+
+FTQ_API ftq_status ftq_moe_class_desc_from_header(const uint8_t hdr64[64], ftq_moe_class_desc *out_desc) {
+    if (!hdr64 || !out_desc) return FTQ_ERROR_INVALID_ARG;
+    ftq_blob_layout lay{};
+    ftq_status st = ftq_blob_parse_header_bounded(hdr64, UINT64_MAX, &lay);
+    if (st != FTQ_OK) return st;
+    ftq_moe_class_desc_init(out_desc);
+    out_desc->rows = lay.fmt.rows;
+    out_desc->cols = lay.fmt.cols;
+    out_desc->flags = lay.fmt.flags;
+    out_desc->rate_q3 = lay.fmt.rate_q3;
+    out_desc->lut_kind = lay.fmt.lut_kind;
+    out_desc->scale_kind = lay.fmt.scale_kind;
+    out_desc->lut_id = lay.fmt.lut_id;
+    out_desc->lut_version = lay.fmt.lut_version;
+    return FTQ_OK;
+}
+
 } // extern "C"

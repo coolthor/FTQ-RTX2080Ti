@@ -36,7 +36,8 @@ __attribute__((visibility("hidden")))
     id<MTLLibrary> lib;
     id<MTLLibrary> libFast;
     id<MTLLibrary> libTensor;
-    id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs;
+    id<MTLComputePipelineState> applyDense, applyMoe, applyFwhtDense, applyFwhtMoeSorted, applyFwhtMoePairs,
+        moeIntersectDualSlots;
     std::unordered_map<uint64_t, FTQEpPipes> pipeMap; /* rate key -> specialised fused pipelines */
 }
 @end
@@ -389,14 +390,15 @@ inline int ep_load_raw_id(device const int *ids, constant MetalMoeArgs &ma, uint
 }
 
 inline int ep_resolve_slot(int raw_id, device const int *e2s, constant MetalMoeArgs &ma,
-                           device const MetalMoeSlot *slots) {
+                           device const MetalMoeSlot *slots_a, device const MetalMoeSlot *slots_b, bool dual) {
     int slot = raw_id;
     if (ma.n_logical_experts > 0u) {
         if (raw_id < 0 || uint(raw_id) >= ma.n_logical_experts) return -1;
         slot = e2s[raw_id];
     }
     if (slot < 0 || uint(slot) >= ma.n_slots) return -1;
-    if (slots[slot].valid == 0u) return -1;
+    if (slots_a[slot].valid == 0u) return -1;
+    if (dual && slots_b[slot].valid == 0u) return -1;
     return slot;
 }
 
@@ -1175,7 +1177,7 @@ inline void ep_moe_gemv_impl(device const uint *blob_a, device const TileRowRate
     uint s = p % ma.top_k;
     uint sx = s % ma.n_x_slots;
     int raw_id = ep_load_raw_id(ids, ma, t, s);
-    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a, slots_b, GLU);
     uint r = lane & 15u;
     uint o = 16u * group.x + r;
     device float *y_dst = ep_moe_y_row(y, ma, t, s);
@@ -1429,7 +1431,7 @@ inline float ep_moe_reduce_retry(device const uint *blob, device const TileRowRa
                                  uint tr, uint t, uint r, uint half_base, uint prev_lane, uint o) {
     EpWideFloat sum{}, error{};
     for (uint s = 0u; s < ma.top_k; ++s) {
-        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots);
+        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots, slots, false);
         if (slot < 0) continue;
         float prob = ep_moe_reduce_prob(probs, args, t, s);
         if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
@@ -1474,14 +1476,14 @@ inline void ep_moe_reduce_gemv_impl(device const uint *blob_a, device const Tile
         uint s = sg % ma.top_k;
         uint ks = sg / ma.top_k;
         uint n_ks = (NSG - 1u - s) / ma.top_k + 1u;
-        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+        int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a, slots_a, false);
         if (slot >= 0 && (as_type<uint>(ep_moe_reduce_prob(probs, ra_args, t, s)) & 0x7FFFFFFFu) != 0u) {
             sg_sum = ep_moe_reduce_dot<FBC, CLUT>(blob_a, rr_a, lut_a, l2_tg, slots_a[slot], x, ma,
                                                  group.x, t, s, ks, n_ks, r, half_base, prev_lane, lane);
         }
     } else {
         for (uint s = sg; s < ma.top_k; s += NSG) {
-            int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+            int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a, slots_a, false);
             if (slot < 0) continue;
             float prob = ep_moe_reduce_prob(probs, ra_args, t, s);
             if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
@@ -1501,7 +1503,7 @@ inline void ep_moe_reduce_gemv_impl(device const uint *blob_a, device const Tile
         if (write) {
             if (split_k) {
                 for (uint s = 0u; s < ma.top_k; ++s) {
-                    int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a);
+                    int slot = ep_resolve_slot(ep_load_raw_id(ids, ma, t, s), e2s, ma, slots_a, slots_a, false);
                     if (slot < 0) continue;
                     float prob = ep_moe_reduce_prob(probs, ra_args, t, s);
                     if ((as_type<uint>(prob) & 0x7FFFFFFFu) == 0u) continue;
@@ -1757,7 +1759,7 @@ kernel void ep_apply_moe(device const float *src_u [[buffer(0)]], device const f
     uint t = p / ma.top_k;
     uint s = p % ma.top_k;
     int raw_id = ep_load_raw_id(ids, ma, t, s);
-    int slot = ep_resolve_slot(raw_id, e2s, ma, slots);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots, slots, false);
     device float *y_dst = ep_moe_y_row(y, ma, t, s);
     if (slot < 0) {
         if (aa.skip_missing == 0u) y_dst[r] = 0.0f;
@@ -1851,7 +1853,7 @@ inline void ep_fwht_post_apply_moe_impl(bool is_sorted,
     uint t = p / ma.top_k;
     uint s = p % ma.top_k;
     int raw_id = ep_load_raw_id(ids, ma, t, s);
-    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a);
+    int slot = ep_resolve_slot(raw_id, e2s, ma, slots_a, slots_b, aa.dual != 0u);
     uint blk_off = group.x * 128u;
     uint index = blk_off + lane;
     device float *y_dst = ep_moe_y_row(y, ma, t, s);
@@ -1890,6 +1892,17 @@ inline void ep_fwht_post_apply_moe_impl(bool is_sorted,
             y_dst[r] = val;
         }
     }
+}
+
+kernel void ep_moe_intersect_dual_slots(device const MetalMoeSlot *slots_a [[buffer(0)]],
+                                          device const MetalMoeSlot *slots_b [[buffer(1)]],
+                                          device MetalMoeSlot *slots_out [[buffer(2)]],
+                                          constant uint &n_slots [[buffer(3)]],
+                                          uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_slots) return;
+    MetalMoeSlot sl = slots_a[gid];
+    if (slots_b[gid].valid == 0u) sl.valid = 0u;
+    slots_out[gid] = sl;
 }
 
 kernel void ep_fwht_post_apply_moe_sorted(device const float *y_rot_u [[buffer(0)]],
@@ -2653,8 +2666,9 @@ FTQEpilogueState *epilogue_state(const ftq_metal_ctx *c) {
     st->applyFwhtDense = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_dense", 256u);
     st->applyFwhtMoeSorted = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_sorted", 256u);
     st->applyFwhtMoePairs = make_pipeline(dev, st->lib, @"ep_fwht_post_apply_moe_pairs", 256u);
+    st->moeIntersectDualSlots = make_pipeline(dev, st->libFast, @"ep_moe_intersect_dual_slots", 128u);
     if (!st->applyDense || !st->applyMoe || !st->applyFwhtDense ||
-        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs) {
+        !st->applyFwhtMoeSorted || !st->applyFwhtMoePairs || !st->moeIntersectDualSlots) {
         return nil;
     }
     st->mmaTgMemOk = dev.maxThreadgroupMemoryLength >= 16384u;
@@ -3831,11 +3845,28 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             bool owned = true, conc = false;
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_ERROR_BACKEND;
+            Buffer slots_eff = ta.slots;
+            if (dual) {
+                Buffer merged_slots = br::checkout_scratch(ctx, cmd, size_t(ta.max_slots) * sizeof(MoeSlotMirror));
+                if (!merged_slots) {
+                    if (owned) [e endEncoding];
+                    return FTQ_ERROR_OUT_OF_MEMORY;
+                }
+                [e setComputePipelineState:st->moeIntersectDualSlots];
+                [e setBuffer:ta.slots offset:0 atIndex:0];
+                [e setBuffer:tb.slots offset:0 atIndex:1];
+                [e setBuffer:merged_slots offset:0 atIndex:2];
+                [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((ta.max_slots + 127u) / 128u, 1u, 1u)
+                  threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                stage_barrier(e, conc, merged_slots);
+                slots_eff = merged_slots;
+            }
             if (p_route) {
                 [e setComputePipelineState:p_route];
                 [e setBuffer:bids offset:off_ids atIndex:0];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
-                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:slots_eff offset:0 atIndex:2];
                 [e setBuffer:work offset:off_sorted atIndex:3];
                 [e setBuffer:work offset:off_mtiles atIndex:4];
                 [e setBuffer:work offset:off_totals atIndex:5];
@@ -3855,7 +3886,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 [e setComputePipelineState:p_hist];
                 [e setBuffer:bids offset:off_ids atIndex:0];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
-                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:slots_eff offset:0 atIndex:2];
                 [e setBuffer:work offset:off_slot_count atIndex:3];
                 [e setBytes:&ma length:sizeof(ma) atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake((n_pairs + 255u) / 256u, 1u, 1u)
@@ -3875,7 +3906,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 [e setComputePipelineState:p_scatter];
                 [e setBuffer:bids offset:off_ids atIndex:0];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
-                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:slots_eff offset:0 atIndex:2];
                 [e setBuffer:work offset:off_slot_off atIndex:3];
                 [e setBuffer:work offset:off_slot_cur atIndex:4];
                 [e setBuffer:work offset:off_sorted atIndex:5];
@@ -3906,7 +3937,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 [e setBuffer:work offset:off_totals atIndex:1];
                 [e setBuffer:bids offset:off_ids atIndex:2];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
-                [e setBuffer:ta.slots offset:0 atIndex:4];
+                [e setBuffer:slots_eff offset:0 atIndex:4];
                 [e setBuffer:ta.blob offset:0 atIndex:5];
                 [e setBuffer:x_unique_rot offset:0 atIndex:6];
                 [e setBuffer:x_sorted offset:0 atIndex:7];
@@ -3920,7 +3951,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 [e setBuffer:work offset:off_totals atIndex:1];
                 [e setBuffer:bids offset:off_ids atIndex:2];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:3];
-                [e setBuffer:ta.slots offset:0 atIndex:4];
+                [e setBuffer:slots_eff offset:0 atIndex:4];
                 [e setBuffer:ta.blob offset:0 atIndex:5];
                 [e setBuffer:bx offset:off_x atIndex:6];
                 [e setBuffer:x_sorted offset:0 atIndex:7];
@@ -3936,7 +3967,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                 [e setComputePipelineState:p_zero_missing];
                 [e setBuffer:bids offset:off_ids atIndex:0];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
-                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:slots_eff offset:0 atIndex:2];
                 [e setBuffer:by offset:off_y atIndex:3];
                 [e setBytes:&mz length:sizeof(mz) atIndex:4];
                 [e setBuffer:work offset:off_totals atIndex:5];
@@ -3956,6 +3987,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
                                       atIndex:0];
             }
             bind_moe_table(e, ta, 0u, use_w8a8_grouped);
+            if (dual) [e setBuffer:slots_eff offset:0 atIndex:4];
             bind_moe_table(e, tb, 5u, use_w8a8_grouped);
             [e setBuffer:work offset:off_mtiles atIndex:10];
             [e setBuffer:work offset:off_totals atIndex:11];
@@ -4052,14 +4084,33 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
             Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
             if (!e) return FTQ_ERROR_BACKEND;
             if (prep_a.grouped && !skip_missing) {
+                Buffer slots_zero = ta.slots;
+                if (dual) {
+                    slots_zero = br::checkout_scratch(ctx, cmd, size_t(ta.max_slots) * sizeof(MoeSlotMirror));
+                    if (!slots_zero) {
+                        if (owned) [e endEncoding];
+                        return FTQ_ERROR_OUT_OF_MEMORY;
+                    }
+                    [e setComputePipelineState:st->moeIntersectDualSlots];
+                    [e setBuffer:ta.slots offset:0 atIndex:0];
+                    [e setBuffer:tb.slots offset:0 atIndex:1];
+                    [e setBuffer:slots_zero offset:0 atIndex:2];
+                    [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:3];
+                    [e dispatchThreadgroups:MTLSizeMake((ta.max_slots + 127u) / 128u, 1u, 1u)
+                      threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                    stage_barrier(e, conc, slots_zero);
+                }
                 Pipeline p_zero_missing = br::ctx_pipeline(ctx, br::CtxPipe::moe_zero_missing_f32);
-                if (!p_zero_missing) return FTQ_ERROR_BACKEND;
+                if (!p_zero_missing) {
+                    if (owned) [e endEncoding];
+                    return FTQ_ERROR_BACKEND;
+                }
                 MoeArgsMirror ma_zero = ma;
                 ma_zero.valid_rows = out_rows;
                 [e setComputePipelineState:p_zero_missing];
                 [e setBuffer:bids offset:off_ids atIndex:0];
                 [e setBuffer:e2s_bind offset:e2s_off atIndex:1];
-                [e setBuffer:ta.slots offset:0 atIndex:2];
+                [e setBuffer:slots_zero offset:0 atIndex:2];
                 [e setBuffer:by offset:off_y atIndex:3];
                 [e setBytes:&ma_zero length:sizeof(ma_zero) atIndex:4];
                 [e setBuffer:prep_a.work offset:prep_a.off_totals atIndex:5];
@@ -4161,6 +4212,22 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
         bool owned = true, conc = false;
         Encoder e = br::acquire_encoder(ctx, cmd, &owned, &conc);
         if (!e) return FTQ_ERROR_BACKEND;
+        Buffer slots_apply = ta.slots;
+        if (dual) {
+            slots_apply = br::checkout_scratch(ctx, cmd, size_t(ta.max_slots) * sizeof(MoeSlotMirror));
+            if (!slots_apply) {
+                if (owned) [e endEncoding];
+                return FTQ_ERROR_OUT_OF_MEMORY;
+            }
+            [e setComputePipelineState:st->moeIntersectDualSlots];
+            [e setBuffer:ta.slots offset:0 atIndex:0];
+            [e setBuffer:tg.slots offset:0 atIndex:1];
+            [e setBuffer:slots_apply offset:0 atIndex:2];
+            [e setBytes:&ma.n_slots length:sizeof(ma.n_slots) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((ta.max_slots + 127u) / 128u, 1u, 1u)
+              threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            stage_barrier(e, conc, slots_apply);
+        }
         stage_barrier(e, conc, src_u, (src_g != src_u) ? src_g : nil, by);
         [e setComputePipelineState:st->applyMoe];
         [e setBuffer:(src_u ? src_u : by) offset:(src_u ? 0u : off_y) atIndex:0];
@@ -4171,7 +4238,7 @@ ftq_status ftq_metal_encode_moe_gemm_f32_with_epilogue(
         [e setBytes:&aa length:sizeof(aa) atIndex:5];
         [e setBuffer:bids offset:off_ids atIndex:6];
         [e setBuffer:e2s_bind offset:e2s_off atIndex:7];
-        [e setBuffer:ta.slots offset:0 atIndex:8];
+        [e setBuffer:slots_apply offset:0 atIndex:8];
         [e setBytes:&ma length:sizeof(ma) atIndex:9];
         [e dispatchThreadgroups:MTLSizeMake(size_t((uint64_t(out_rows) + 63u) / 64u), size_t((uint64_t(n_pairs) + 3u) / 4u), 1u)
           threadsPerThreadgroup:MTLSizeMake(64u, 4u, 1u)];
