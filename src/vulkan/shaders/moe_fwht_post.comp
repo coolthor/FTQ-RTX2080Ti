@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer SortedPairBuf {
+    uint sorted_pair[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer TotalsBuf {
+    uint totals[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer IdsBuf {
+    int ids_data[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer E2SBuf {
+    int e2s_data[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta[];
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer YRotBuf {
+    float y_rot[];
+};
+
+layout(set = 0, binding = 7, std430) writeonly buffer YOutBuf {
+    float y_out[];
+};
+
+layout(push_constant) uniform Push {
+    uint sorted_off_elems;
+    uint totals_off_elems;
+    uint ids_off_elems;
+    uint e2s_off_elems;
+    uint y_rot_off_elems;
+    uint y_out_off_elems;
+    uint top_k;
+    uint n_slots;
+    uint n_logical;
+    uint ids_slot_s;
+    uint ids_tok_s;
+    uint y_slot_s;
+    uint y_tok_s;
+    uint pr_max;
+} pc;
+
+shared float sm_fwht[4][128];
+
+#include "common/ftq_fwht.glsl"
+
+float load_sign_bit(uint signs_byte_off, uint i) {
+    uint byte_idx = signs_byte_off + (i >> 3u);
+    uint w = blob[byte_idx >> 2u];
+    uint b = (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+    return ((b >> (i & 7u)) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint pos = gl_WorkGroupID.y * 4u + grp;
+    uint bx = gl_WorkGroupID.x;
+
+    uint n_valid = totals[pc.totals_off_elems + 1u];
+    bool active_grp = (pos < n_valid);
+    uint sl_rows = 0u, sl_pr = 0u, sl_flags = 0u, sl_signs_out = 0u;
+    uint t = 0u, s = 0u;
+    if (active_grp) {
+        uint p = sorted_pair[pc.sorted_off_elems + pos];
+        t = p / pc.top_k;
+        s = p - t * pc.top_k;
+        int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+        int slot = raw_id;
+        if (pc.n_logical > 0u) slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+        uint sb = uint(slot) * 16u;
+        sl_signs_out = slot_meta[sb + 4u];
+        sl_rows = slot_meta[sb + 6u];
+        sl_pr = slot_meta[sb + 8u];
+        sl_flags = slot_meta[sb + 10u];
+        if (bx * 128u >= sl_pr) active_grp = false;
+    }
+
+    vec4 v = vec4(0.0);
+    if (active_grp) {
+        uint blk_off = bx * 128u;
+        uint sbase = pc.y_rot_off_elems + pos * pc.pr_max + blk_off;
+        for (uint j = 0u; j < 4u; ++j) {
+            v[j] = y_rot[sbase + lane + 32u * j];
+        }
+        if ((sl_flags & FTQ_FLAG_ROT_OUT_128) != 0u && SPEC_SUBGROUP32 != 0u) {
+            v = fwht128_step_subgroup32(v, lane);
+            vec4 sg_v;
+            for (uint j = 0u; j < 4u; ++j) {
+                sg_v[j] = load_sign_bit(sl_signs_out, blk_off + lane + 32u * j);
+            }
+            v = v * sg_v;
+        }
+    }
+
+    if (SPEC_SUBGROUP32 == 0u) {
+        vec4 tv = fwht128_step_smem(v, grp, lane);
+        if (active_grp && (sl_flags & FTQ_FLAG_ROT_OUT_128) != 0u) {
+            uint blk_off = bx * 128u;
+            for (uint j = 0u; j < 4u; ++j) {
+                float sg_v = load_sign_bit(sl_signs_out, blk_off + lane + 32u * j);
+                v[j] = tv[j] * sg_v;
+            }
+        }
+    }
+
+    if (active_grp) {
+        uint blk_off = bx * 128u;
+        uint dbase = pc.y_out_off_elems + t * pc.y_tok_s + s * pc.y_slot_s;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint row = blk_off + lane + 32u * j;
+            if (row < sl_rows) {
+                y_out[dbase + row] = v[j];
+            }
+        }
+    }
+}

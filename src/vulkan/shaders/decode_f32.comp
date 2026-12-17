@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf {
+    uint lut_words[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer DstBuf {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint payload_byte_off;
+    uint scales_byte_off;
+    uint lut_byte_off;
+    uint signs_in_byte_off;
+    uint row_meta_byte_off;
+    uint dst_off_elems;
+    uint out_rows;
+    uint out_cols;
+    uint dst_stride_elems;
+    uint tiles_per_row;
+    uint flags;
+    uint static_nc;
+    uint static_fb;
+    float static_fine_delta;
+    uint lut_shift;
+    uint lut_mask;
+    uint scale_kind;
+    uint lut_kind;
+} pc;
+
+shared uint  sm_lut_h2[1024];
+shared float sm_tile[16][132];
+
+#include "common/ftq_tile_decode.glsl"
+#include "common/ftq_lut_load.glsl"
+
+layout(constant_id = 1) const uint SPEC_ROT_IN = 0u;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint tr = gl_WorkGroupID.y;
+
+    ftq_load_lut_h2_to_smem(tid, 128u, pc.flags, pc.lut_kind,
+                            pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
+
+    uint nc = pc.static_nc;
+    uint fb = pc.static_fb;
+    float fine_delta = pc.static_fine_delta;
+    uint row_word_off = 0u;
+    if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+        ftq_read_row_meta(pc.row_meta_byte_off, tr, row_word_off, fine_delta, nc, fb);
+        row_word_off += (pc.payload_byte_off >> 2u);
+    } else {
+        uint stride_w = (nc >> 1u) + 8u * fb;
+        row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.tiles_per_row * stride_w;
+    }
+    uint stride_words = (nc >> 1u) + 8u * fb;
+
+    uint t = 2u * sg + (lane >> 4u);
+    uint r = lane & 15u;
+    uint tc = gl_WorkGroupID.x * 8u + t;
+    bool tile_valid = (tc < pc.tiles_per_row);
+    uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+
+    vec2 pairs[8];
+    ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
+                                   pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+
+    if (tile_valid) {
+        uint row = tr * 16u + r;
+        float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, row);
+        uint cbase = 16u * t;
+        for (uint p = 0u; p < 8u; ++p) {
+            sm_tile[r][cbase + 2u * p + 0u] = pairs[p].x * rs;
+            sm_tile[r][cbase + 2u * p + 1u] = pairs[p].y * rs;
+        }
+    }
+    barrier();
+
+    if (SPEC_ROT_IN != 0u) {
+        uint blk_col = gl_WorkGroupID.x * 128u;
+        vec4 sign = ftq_load_fwht128_signs(pc.signs_in_byte_off, blk_col, lane);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint rr = 4u * sg + k;
+            uint out_row = tr * 16u + rr;
+            vec4 v = vec4(sm_tile[rr][lane], sm_tile[rr][lane + 32u],
+                          sm_tile[rr][lane + 64u], sm_tile[rr][lane + 96u]);
+            if (SPEC_SUBGROUP32 != 0u) {
+                v = fwht128_step_subgroup32(v, lane) * sign;
+            } else {
+                for (uint h = 1u; h < 128u; h <<= 1u) {
+                    for (uint p = 0u; p < 2u; ++p) {
+                        uint idx_pair = lane + 32u * p;
+                        uint blk = idx_pair / h;
+                        uint off = idx_pair % h;
+                        uint j0 = blk * (h << 1u) + off;
+                        uint j1 = j0 + h;
+                        float a = sm_tile[rr][j0];
+                        float b = sm_tile[rr][j1];
+                        barrier();
+                        sm_tile[rr][j0] = a + b;
+                        sm_tile[rr][j1] = a - b;
+                        barrier();
+                    }
+                }
+                v = vec4(sm_tile[rr][lane], sm_tile[rr][lane + 32u],
+                         sm_tile[rr][lane + 64u], sm_tile[rr][lane + 96u]) * (0.08838834764831844 * sign);
+            }
+            if (out_row < pc.out_rows) {
+                uint row_base = pc.dst_off_elems + out_row * pc.dst_stride_elems + blk_col;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint col = blk_col + lane + 32u * j;
+                    if (col < pc.out_cols) {
+                        dst[row_base + lane + 32u * j] = v[j];
+                    }
+                }
+            }
+        }
+    } else {
+        uint col = gl_WorkGroupID.x * 128u + tid;
+        if (col < pc.out_cols) {
+            uint max_r = (pc.out_rows > tr * 16u) ? min(16u, pc.out_rows - tr * 16u) : 0u;
+            uint base_col = pc.dst_off_elems + tr * 16u * pc.dst_stride_elems + col;
+            for (uint rr = 0u; rr < max_r; ++rr) {
+                dst[base_col + rr * pc.dst_stride_elems] = sm_tile[rr][tid];
+            }
+        }
+    }
+}

@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+
+#include "test_common.hpp"
+#include "ftq/ftq_vulkan.h"
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+uint16_t f32_to_f16(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof(b));
+    uint32_t sign = (b >> 16) & 0x8000u;
+    int32_t exp = int32_t((b >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = b & 0x7FFFFFu;
+    if (exp <= 0) return uint16_t(sign);
+    if (exp >= 31) return uint16_t(sign | 0x7C00u);
+    return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
+}
+
+float f16_to_f32(uint16_t h) {
+    uint32_t sign = uint32_t(h >> 15) << 31;
+    uint32_t exp = (h >> 10) & 31u;
+    uint32_t mant = h & 1023u;
+    uint32_t bits;
+    if (exp == 31u) bits = sign | 0x7F800000u | (mant << 13);
+    else if (exp != 0u) bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    else if (mant == 0u) bits = sign;
+    else {
+        exp = 113u;
+        while ((mant & 1024u) == 0u) { mant <<= 1; --exp; }
+        bits = sign | (exp << 23) | ((mant & 1023u) << 13);
+    }
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+float ref_glu(uint32_t op, float g, float u, float alpha, float limit) {
+    switch (op) {
+    case FTQ_GLU_SWIGLU: return (g / (1.0f + std::exp(-g))) * u;
+    case FTQ_GLU_GEGLU:
+        return 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
+    case FTQ_GLU_GEGLU_ERF:
+        return 0.5f * g * (1.0f + std::erf(g * 0.7071067811865475f)) * u;
+    case FTQ_GLU_SWIGLU_OAI: {
+        float a = (alpha != 0.0f) ? alpha : 1.702f;
+        float l = (limit != 0.0f) ? limit : 7.0f;
+        float xg = std::min(g, l);
+        float xu = std::max(-l, std::min(l, u));
+        return (xg / (1.0f + std::exp(-xg * a))) * (1.0f + xu);
+    }
+    case FTQ_GLU_SWIGLU_CLAMP: {
+        float l = (limit != 0.0f) ? limit : 7.0f;
+        float xg = std::min(g, l);
+        float xu = std::max(-l, std::min(l, u));
+        return (xg / (1.0f + std::exp(-xg))) * xu;
+    }
+    case FTQ_GLU_SITU: {
+        float act = (alpha * std::tanh(g / alpha)) / (1.0f + std::exp(-g));
+        float lin = (limit > 0.0f) ? (limit * std::tanh(u / limit)) : u;
+        return act * lin;
+    }
+    default: return u;
+    }
+}
+
+ftq::OwnedTensor make_synth(uint32_t rows, uint32_t cols, uint16_t rate_q3,
+                            uint32_t flags, uint8_t lk, uint8_t sk, uint32_t seed) {
+    ftq::OwnedTensor t;
+    ftq_format_init(&t.fmt, rows, cols, rate_q3);
+    t.fmt.flags = flags;
+    t.fmt.lut_kind = (lk == FTQ_LUT_DEFAULT) ? ftq_default_lut_kind(rate_q3) : lk;
+    t.fmt.scale_kind = sk;
+    if (flags & FTQ_FLAG_CUSTOM_LUT) {
+        t.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+        t.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+    }
+    ftq_buffer_sizes sz{};
+    ftq::check(ftq_encode_sizes(&t.fmt, nullptr, &sz));
+    t.payload.resize(sz.payload_bytes);
+    t.scales.resize(sz.scales_bytes);
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u && sz.lut_bytes > 0u) {
+        t.custom_lut.resize(sz.lut_bytes);
+        if (t.fmt.lut_kind == FTQ_LUT_INT8_512 || t.fmt.lut_kind == FTQ_LUT_INT8_1024) {
+            for (size_t i = 0; i < sz.lut_bytes; ++i) {
+                t.custom_lut[i] = uint8_t(5u + (i * 17u) % 115u);
+            }
+        } else {
+            for (size_t i = 0; i < sz.lut_bytes / 2u; ++i) {
+                uint16_t h = f32_to_f16(0.05f * float((i * 17u) % 60u));
+                t.custom_lut[2u * i + 0u] = uint8_t(h & 0xFFu);
+                t.custom_lut[2u * i + 1u] = uint8_t(h >> 8);
+            }
+        }
+    }
+    if (sz.signs_in_bytes) t.signs_in.resize(sz.signs_in_bytes);
+    if (sz.signs_out_bytes) t.signs_out.resize(sz.signs_out_bytes);
+    if (sz.row_meta_entries) t.row_meta.resize(sz.row_meta_entries);
+    uint32_t st = seed ^ 0xA5A51234u;
+    auto rng = [&]() -> uint32_t { st ^= st << 13; st ^= st >> 17; st ^= st << 5; return st; };
+    for (auto &b : t.payload) b = uint8_t(rng() & 0xFFu);
+    if (sk == FTQ_SCALE_FP32) {
+        auto *fp = reinterpret_cast<float *>(t.scales.data());
+        for (size_t i = 0; i < t.scales.size() / sizeof(float); ++i) fp[i] = 0.2f + 0.05f * float(rng() & 15u);
+    } else {
+        auto *hp = reinterpret_cast<uint16_t *>(t.scales.data());
+        for (size_t i = 0; i < t.scales.size() / sizeof(uint16_t); ++i) hp[i] = f32_to_f16(0.2f + 0.05f * float(rng() & 15u));
+    }
+    for (auto &b : t.signs_in) b = uint8_t(rng() & 0xFFu);
+    for (auto &b : t.signs_out) b = uint8_t(rng() & 0xFFu);
+    return t;
+}
+
+uint32_t find_host_mem(const VkPhysicalDeviceMemoryProperties &mp, uint32_t bits) {
+    const VkMemoryPropertyFlags req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((bits & (1u << i)) != 0u && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
+    }
+    return UINT32_MAX;
+}
+
+struct VkHostEnv {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t qfi = 0;
+    VkCommandPool cpool = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mp{};
+    ftq_vulkan_ctx *ctx = nullptr;
+    ftq_vulkan_encoder *enc = nullptr;
+
+    ~VkHostEnv() {
+        if (enc) ftq_vulkan_encoder_destroy(enc);
+        if (ctx) ftq_vulkan_destroy(ctx);
+        if (cpool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, cpool, nullptr);
+        if (dev != VK_NULL_HANDLE) vkDestroyDevice(dev, nullptr);
+        if (inst != VK_NULL_HANDLE) vkDestroyInstance(inst, nullptr);
+    }
+
+    bool init_matching(const ftq_vulkan_device_info &dinfo) {
+        uint32_t api_ver = VK_API_VERSION_1_0;
+        vkEnumerateInstanceVersion(&api_ver);
+        VkApplicationInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        ai.pApplicationName = "ftq_test_vk_gemm";
+        ai.apiVersion = (api_ver >= VK_API_VERSION_1_2) ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+        uint32_t ni = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &ni, nullptr);
+        std::vector<VkExtensionProperties> iexts(ni);
+        vkEnumerateInstanceExtensionProperties(nullptr, &ni, iexts.data());
+        auto has_ie = [&](const char *n) {
+            for (const auto &e : iexts) if (std::strcmp(e.extensionName, n) == 0) return true;
+            return false;
+        };
+        std::vector<const char *> inst_exts;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &ai;
+#ifdef __APPLE__
+        if (has_ie(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            inst_exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
+#endif
+        if (has_ie(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
+            inst_exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+        }
+        ici.enabledExtensionCount = uint32_t(inst_exts.size());
+        ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+        if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+
+        uint32_t npd = 0;
+        vkEnumeratePhysicalDevices(inst, &npd, nullptr);
+        std::vector<VkPhysicalDevice> pds(npd);
+        vkEnumeratePhysicalDevices(inst, &npd, pds.data());
+        for (VkPhysicalDevice p : pds) {
+            VkPhysicalDeviceIDProperties idp{};
+            idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &idp;
+            vkGetPhysicalDeviceProperties2(p, &p2);
+            if (std::memcmp(idp.deviceUUID, dinfo.device_uuid, 16u) == 0) { pd = p; break; }
+        }
+        if (pd == VK_NULL_HANDLE) return false;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+
+        uint32_t nqf = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(nqf);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &nqf, qfs.data());
+        qfi = UINT32_MAX;
+        for (uint32_t i = 0; i < nqf; ++i) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfi = i; break; }
+        }
+        if (qfi == UINT32_MAX) return false;
+
+        uint32_t nde = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &nde, nullptr);
+        std::vector<VkExtensionProperties> dexts(nde);
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &nde, dexts.data());
+        auto has_de = [&](const char *n) {
+            for (const auto &e : dexts) if (std::strcmp(e.extensionName, n) == 0) return true;
+            return false;
+        };
+        std::vector<const char *> dev_exts;
+        if (has_de("VK_KHR_portability_subset")) dev_exts.push_back("VK_KHR_portability_subset");
+        if (has_de(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+
+        VkPhysicalDeviceVulkan12Features f12{}; f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceVulkan11Features f11{}; f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f11; f11.pNext = &f12;
+        vkGetPhysicalDeviceFeatures2(pd, &f2);
+
+        VkPhysicalDeviceVulkan12Features en12{}; en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        en12.shaderFloat16 = f12.shaderFloat16;
+        en12.shaderInt8 = f12.shaderInt8;
+        en12.storageBuffer8BitAccess = f12.storageBuffer8BitAccess;
+        VkPhysicalDeviceVulkan11Features en11{}; en11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        en11.storageBuffer16BitAccess = f11.storageBuffer16BitAccess;
+        en11.pNext = &en12;
+        VkPhysicalDeviceFeatures2 en2{}; en2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        en2.pNext = &en11;
+
+        float qprio = 1.0f;
+        VkDeviceQueueCreateInfo qci{}; qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = qfi; qci.queueCount = 1u; qci.pQueuePriorities = &qprio;
+        VkDeviceCreateInfo dci{}; dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &en2; dci.queueCreateInfoCount = 1u; dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = uint32_t(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+        if (vkCreateDevice(pd, &dci, nullptr, &dev) != VK_SUCCESS) return false;
+        vkGetDeviceQueue(dev, qfi, 0u, &queue);
+
+        VkCommandPoolCreateInfo cpci{}; cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        cpci.queueFamilyIndex = qfi;
+        if (vkCreateCommandPool(dev, &cpci, nullptr, &cpool) != VK_SUCCESS) return false;
+
+        ftq_vulkan_external_device_desc ed{};
+        ftq_vulkan_external_device_desc_init(&ed);
+        ed.instance = inst;
+        ed.physical_device = pd;
+        ed.device = dev;
+        ed.compute_queue = queue;
+        ed.queue_family_index = qfi;
+        ed.get_instance_proc_addr = vkGetInstanceProcAddr;
+        ed.get_device_proc_addr = vkGetDeviceProcAddr;
+        ed.enabled_features.shader_float16 = en12.shaderFloat16;
+        ed.enabled_features.shader_int8 = en12.shaderInt8;
+        ed.enabled_features.storage_buffer_8bit = en12.storageBuffer8BitAccess;
+        ed.enabled_features.storage_buffer_16bit = en11.storageBuffer16BitAccess;
+        ed.enabled_features.subgroup_shuffle = 1u;
+        ed.enabled_features.subgroup_arithmetic = 1u;
+        ed.enabled_features.push_descriptor = has_de(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) ? 1u : 0u;
+        if (ftq_vulkan_create_with_device(&ed, &ctx) != FTQ_OK) return false;
+        if (ftq_vulkan_encoder_create(ctx, &enc) != FTQ_OK) return false;
+        return true;
+    }
+
+    struct Buf {
+        VkDevice dev = VK_NULL_HANDLE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *mapped = nullptr;
+        VkDeviceSize sz = 0;
+        ~Buf() {
+            if (dev != VK_NULL_HANDLE) {
+                if (mapped) vkUnmapMemory(dev, mem);
+                if (buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, buf, nullptr);
+                if (mem != VK_NULL_HANDLE) vkFreeMemory(dev, mem, nullptr);
+            }
+        }
+        ftq_vulkan_buffer slice(VkDeviceSize off = 0u) const { return ftq_vulkan_buffer_make(buf, off, sz - off); }
+    };
+
+    bool alloc_buf(VkDeviceSize sz, Buf &out) const {
+        out.dev = dev;
+        out.sz = std::max<VkDeviceSize>(sz, 64u);
+        VkBufferCreateInfo bci{}; bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = out.sz;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &bci, nullptr, &out.buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, out.buf, &mr);
+        uint32_t mt = find_host_mem(mp, mr.memoryTypeBits);
+        if (mt == UINT32_MAX) return false;
+        VkMemoryAllocateInfo mai{}; mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        if (vkAllocateMemory(dev, &mai, nullptr, &out.mem) != VK_SUCCESS) return false;
+        if (vkBindBufferMemory(dev, out.buf, out.mem, 0u) != VK_SUCCESS) return false;
+        if (vkMapMemory(dev, out.mem, 0u, out.sz, 0u, &out.mapped) != VK_SUCCESS) return false;
+        std::memset(out.mapped, 0, size_t(out.sz));
+        return true;
+    }
+
+    template <typename Fn>
+    bool submit(Fn &&fn) {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cbai{}; cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = cpool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1u;
+        if (vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        if (ftq_vulkan_encoder_begin(enc, cmd) != FTQ_OK) return false;
+        if (fn(enc) != FTQ_OK) return false;
+        if (ftq_vulkan_encoder_end(enc) != FTQ_OK) return false;
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1u; si.pCommandBuffers = &cmd;
+        if (vkQueueSubmit(queue, 1u, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+        if (vkQueueWaitIdle(queue) != VK_SUCCESS) return false;
+        if (ftq_vulkan_encoder_retire(enc) != FTQ_OK) return false;
+        vkFreeCommandBuffers(dev, cpool, 1u, &cmd);
+        return true;
+    }
+};
+
+} // namespace
+
+int ftq_test_vulkan_gemm(void) {
+    ftq::ThreadPool pool(4);
+    ftq_vulkan_ctx *vctx = nullptr;
+    ftq_status vst = ftq_vulkan_create(-1, &vctx);
+    if (vst == FTQ_ERROR_UNSUPPORTED && std::getenv("FTQ_ALLOW_NO_GPU") != nullptr) {
+        printf("[SKIP] Vulkan GPU unavailable (FTQ_ALLOW_NO_GPU=1)\n");
+        return 0;
+    }
+    CHECK(vst == FTQ_OK && vctx != nullptr, "ftq_vulkan_create");
+
+    ftq_vulkan_device_info dinfo{};
+    dinfo.struct_size = sizeof(dinfo);
+    CHECK(ftq_vulkan_get_device_info(vctx, &dinfo) == FTQ_OK, "get_device_info");
+    printf("[INFO] Vulkan GEMM GPU: %s\n", dinfo.device_name);
+
+    /* 1. Synchronous GEMV f32/f16 & GEMM f32 across rates, rotations, ROW_TILE, VAR_RATE, batches */
+    struct CaseCfg {
+        uint32_t R, C, batch;
+        uint16_t q3;
+        uint32_t flags;
+        uint8_t lk, sk;
+        bool synth;
+    };
+    const std::vector<CaseCfg> cases = {
+        {17,  19,   1,  8,  0u,                       FTQ_LUT_DEFAULT,   FTQ_SCALE_FP16, false},
+        {32,  64,   2,  16, FTQ_FLAG_ROW_TILE,        FTQ_LUT_FP16_1024, FTQ_SCALE_FP16, false},
+        {19,  140,  5,  16, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, false},
+        {64,  128,  1,  24, FTQ_FLAG_ROT_BOTH_128,    FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, false},
+        {135, 140,  8,  24, FTQ_FLAG_ROT_BOTH_128,    FTQ_LUT_DEFAULT,   FTQ_SCALE_FP16, true},
+        {135, 140,  33, 32, FTQ_FLAG_ROT_BOTH_128,    FTQ_LUT_INT8_512,  FTQ_SCALE_FP32, true},
+        {64,  70,   17, 40, 0u,                       FTQ_LUT_DEFAULT,   FTQ_SCALE_FP16, true},
+        {37,  53,   9,  64, FTQ_FLAG_CUSTOM_LUT,      FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, true},
+        {32,  48,   12, 24, FTQ_FLAG_VAR_RATE,        FTQ_LUT_FP16_512,  FTQ_SCALE_FP16, false},
+        {35,  140,  11, 20, FTQ_FLAG_ROW_TILE,        FTQ_LUT_DEFAULT,   FTQ_SCALE_FP16, true},
+    };
+
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto &cc = cases[ci];
+        std::vector<float> W, x0;
+        ftq_test::make_bench_data(std::max(cc.R, 64u), std::max(cc.C, 128u), W, x0);
+        W.resize(size_t(cc.R) * cc.C);
+        ftq::OwnedTensor enc;
+        std::vector<uint16_t> var_rates;
+        if (!cc.synth) {
+            if (cc.flags & FTQ_FLAG_VAR_RATE) {
+                var_rates.resize(cc.R);
+                for (uint32_t r = 0; r < cc.R; ++r) var_rates[r] = uint16_t(16u + 4u * (r % 5u));
+                ftq_encode_opts opts{};
+                ftq_encode_opts_init(&opts);
+                opts.quality = FTQ_QUALITY_FAST;
+                opts.row_rates_q3 = var_rates.data();
+                enc = ftq::encode_f32(W.data(), cc.R, cc.C, cc.q3, cc.flags, FTQ_QUALITY_FAST, &pool, &opts, cc.lk, cc.sk);
+            } else {
+                enc = ftq::encode_f32(W.data(), cc.R, cc.C, cc.q3, cc.flags, FTQ_QUALITY_FAST, &pool, nullptr, cc.lk, cc.sk);
+            }
+        } else {
+            enc = make_synth(cc.R, cc.C, cc.q3, cc.flags, cc.lk, cc.sk, 500u + uint32_t(ci));
+        }
+        auto tv = enc.view();
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "tensor_create gemm");
+
+        std::vector<float> X(size_t(cc.batch) * cc.C);
+        for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin(0.05f * float(i)) * 0.7f;
+        std::vector<float> Y_ref(size_t(cc.batch) * cc.R, 0.0f);
+        std::vector<float> Y_gpu(size_t(cc.batch) * cc.R, 0.0f);
+
+        if ((cc.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+            std::vector<float> Wdec(size_t(cc.R) * cc.C);
+            CHECK(ftq_decode_f32(&tv, 0, 0, Wdec.data(), ptrdiff_t(cc.C * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dec rt");
+            for (uint32_t m = 0; m < cc.batch; ++m) {
+                for (uint32_t r = 0; r < cc.R; ++r) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0; c < cc.C; ++c) s += X[m * cc.C + c] * Wdec[size_t(r) * cc.C + c];
+                    Y_ref[m * cc.R + r] = s;
+                }
+            }
+        } else {
+            CHECK(ftq_gemm_f32(&tv, cc.batch, X.data(), ptrdiff_t(cc.C * sizeof(float)), Y_ref.data(), ptrdiff_t(cc.R * sizeof(float)), nullptr) == FTQ_OK, "cpu gemm");
+        }
+        if (cc.batch == 1u) {
+            CHECK(ftq_vulkan_gemv_f32(vctx, vt, X.data(), Y_gpu.data()) == FTQ_OK, "vk gemv_f32");
+        } else {
+            CHECK(ftq_vulkan_gemm_f32(vctx, vt, cc.batch, X.data(), 0, Y_gpu.data(), 0, 0u) == FTQ_OK, "vk gemm_f32");
+        }
+        for (size_t i = 0; i < Y_ref.size(); ++i) {
+            CHECK(std::fabs(Y_ref[i] - Y_gpu[i]) <= 1e-4f * (1.0f + std::fabs(Y_ref[i])), "vk gemm_f32 matches CPU");
+        }
+
+        if (cc.batch == 1u && dinfo.active_features.shader_float16 && dinfo.active_features.storage_buffer_16bit) {
+            std::vector<uint16_t> Xh(cc.C), Yh(cc.R);
+            for (uint32_t c = 0; c < cc.C; ++c) Xh[c] = f32_to_f16(X[c]);
+            CHECK(ftq_vulkan_gemv_f16(vctx, vt, Xh.data(), Yh.data()) == FTQ_OK, "vk gemv_f16");
+            std::vector<float> Xf_back(cc.C), Y_ref16(cc.R, 0.0f);
+            for (uint32_t c = 0; c < cc.C; ++c) Xf_back[c] = f16_to_f32(Xh[c]);
+            if ((cc.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+                std::vector<float> Wdec(size_t(cc.R) * cc.C);
+                CHECK(ftq_decode_f32(&tv, 0, 0, Wdec.data(), ptrdiff_t(cc.C * sizeof(float)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu dec rt16");
+                for (uint32_t r = 0; r < cc.R; ++r) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0; c < cc.C; ++c) s += Xf_back[c] * Wdec[size_t(r) * cc.C + c];
+                    Y_ref16[r] = s;
+                }
+            } else {
+                CHECK(ftq_gemm_f32(&tv, 1u, Xf_back.data(), ptrdiff_t(cc.C * sizeof(float)), Y_ref16.data(), ptrdiff_t(cc.R * sizeof(float)), nullptr) == FTQ_OK, "cpu gemm f16ref");
+            }
+            for (uint32_t r = 0; r < cc.R; ++r) {
+                float gv = f16_to_f32(Yh[r]);
+                CHECK(std::fabs(Y_ref16[r] - gv) <= 5e-3f * (1.0f + std::fabs(Y_ref16[r])), "vk gemv_f16 matches CPU");
+            }
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+
+    /* 2. Epilogue & GLU fusion + strided x/y + aliasing + batch==0 using external encoder */
+    {
+        VkHostEnv env;
+        CHECK(env.init_matching(dinfo), "VkHostEnv init");
+
+        const uint32_t batch = 10u;
+        const uint32_t out_rows = 36u;
+        const uint32_t cols = 140u;
+        auto enc_up = make_synth(out_rows, cols, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 701u);
+        auto enc_gt = make_synth(out_rows, cols, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 702u);
+        auto enc_pk = make_synth(2u * out_rows, cols, 24u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_FP16_1024, FTQ_SCALE_FP32, 703u);
+
+        auto tv_up = enc_up.view(), tv_gt = enc_gt.view(), tv_pk = enc_pk.view();
+        ftq_vulkan_tensor *vt_up = nullptr, *vt_gt = nullptr, *vt_pk = nullptr;
+        auto upload_blob = [&](const ftq_tensor &tv, VkHostEnv::Buf &buf, ftq_vulkan_tensor **out) -> int {
+            uint64_t bsz = 0, bw = 0;
+            CHECK(ftq_blob_size(&tv, &bsz) == FTQ_OK, "blob_size");
+            std::vector<uint8_t> b(bsz);
+            CHECK(ftq_blob_write(&tv, b.data(), bsz, &bw) == FTQ_OK, "blob_write");
+            CHECK(env.alloc_buf(bsz + 64u, buf), "alloc blob");
+            std::memcpy(buf.mapped, b.data(), bsz);
+            CHECK(ftq_vulkan_tensor_from_blob_buffer(env.ctx, b.data(), buf.slice(), out) == FTQ_OK, "from_blob");
+            return 0;
+        };
+        VkHostEnv::Buf b_wup, b_wgt, b_wpk;
+        if (upload_blob(tv_up, b_wup, &vt_up) != 0) return 1;
+        if (upload_blob(tv_gt, b_wgt, &vt_gt) != 0) return 1;
+        if (upload_blob(tv_pk, b_wpk, &vt_pk) != 0) return 1;
+
+        const uint32_t x_stride_e = cols + 4u;
+        const uint32_t y_stride_e = out_rows + 8u;
+        const uint32_t b_stride_e = out_rows + 4u;
+        VkHostEnv::Buf bx, by, bbias, bgbias;
+        CHECK(env.alloc_buf(batch * x_stride_e * sizeof(float), bx), "bx");
+        CHECK(env.alloc_buf(batch * y_stride_e * sizeof(float), by), "by");
+        CHECK(env.alloc_buf(batch * b_stride_e * sizeof(float), bbias), "bbias");
+        CHECK(env.alloc_buf(batch * b_stride_e * sizeof(float), bgbias), "bgbias");
+
+        auto *px = static_cast<float *>(bx.mapped);
+        auto *pb = static_cast<float *>(bbias.mapped);
+        auto *pgb = static_cast<float *>(bgbias.mapped);
+        for (uint32_t m = 0; m < batch; ++m) {
+            for (uint32_t c = 0; c < cols; ++c) px[m * x_stride_e + c] = std::cos(0.11f * float(m * cols + c)) * 0.5f;
+            for (uint32_t r = 0; r < out_rows; ++r) {
+                pb[m * b_stride_e + r] = std::sin(0.17f * float(m * out_rows + r)) * 0.3f;
+                pgb[m * b_stride_e + r] = std::cos(0.23f * float(m * out_rows + r)) * 0.25f;
+            }
+        }
+
+        std::vector<float> ref_up(batch * out_rows), ref_gt(batch * out_rows), ref_pk(batch * 2u * out_rows);
+        CHECK(ftq_gemm_f32(&tv_up, batch, px, x_stride_e * sizeof(float), ref_up.data(), out_rows * sizeof(float), nullptr) == FTQ_OK, "ref up");
+        CHECK(ftq_gemm_f32(&tv_gt, batch, px, x_stride_e * sizeof(float), ref_gt.data(), out_rows * sizeof(float), nullptr) == FTQ_OK, "ref gt");
+        CHECK(ftq_gemm_f32(&tv_pk, batch, px, x_stride_e * sizeof(float), ref_pk.data(), 2u * out_rows * sizeof(float), nullptr) == FTQ_OK, "ref pk");
+
+        /* Check dual GLU ops (SWIGLU, GEGLU, GEGLU_ERF, SWIGLU_OAI, SWIGLU_CLAMP, SITU) with FULL biases */
+        for (uint32_t glu : {FTQ_GLU_SWIGLU, FTQ_GLU_GEGLU, FTQ_GLU_GEGLU_ERF, FTQ_GLU_SWIGLU_OAI, FTQ_GLU_SWIGLU_CLAMP, FTQ_GLU_SITU}) {
+            ftq_epilogue_desc ep{};
+            ftq_epilogue_desc_init(&ep);
+            ep.glu_op = glu;
+            ep.bias_kind = FTQ_BIAS_FULL;
+            ep.gate_bias_kind = FTQ_BIAS_FULL;
+            ep.bias_row_stride_bytes = b_stride_e * sizeof(float);
+            ep.gate_bias_row_stride_bytes = b_stride_e * sizeof(float);
+            if (glu == FTQ_GLU_SITU) { ep.glu_alpha = 1.5f; ep.glu_limit = 2.0f; }
+
+            CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+                return ftq_vulkan_encode_gemm_f32_with_epilogue(
+                    e, vt_up, vt_gt, batch,
+                    bx.slice(), x_stride_e * sizeof(float),
+                    bbias.slice(), bgbias.slice(), &ep,
+                    by.slice(), y_stride_e * sizeof(float), 0u);
+            }), "submit dual glu");
+
+            const auto *py = static_cast<const float *>(by.mapped);
+            for (uint32_t m = 0; m < batch; ++m) {
+                for (uint32_t r = 0; r < out_rows; ++r) {
+                    float g = ref_gt[m * out_rows + r] + pgb[m * b_stride_e + r];
+                    float u = ref_up[m * out_rows + r] + pb[m * b_stride_e + r];
+                    float rv = ref_glu(glu, g, u, ep.glu_alpha, ep.glu_limit);
+                    float gv = py[m * y_stride_e + r];
+                    CHECK(std::fabs(rv - gv) <= 2e-4f * (1.0f + std::fabs(rv)), "vk dual glu matches CPU");
+                }
+            }
+        }
+
+        /* Check PACKED_GATE_UP + PACKED_SWAPPED + BCAST biases */
+        for (uint32_t swap_flag : {0u, uint32_t(FTQ_EPILOGUE_PACKED_SWAPPED)}) {
+            ftq_epilogue_desc ep{};
+            ftq_epilogue_desc_init(&ep);
+            ep.glu_op = FTQ_GLU_SWIGLU;
+            ep.flags = FTQ_EPILOGUE_PACKED_GATE_UP | swap_flag;
+            ep.bias_kind = FTQ_BIAS_BCAST;
+            ep.gate_bias_kind = FTQ_BIAS_BCAST;
+            CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+                return ftq_vulkan_encode_gemm_f32_with_epilogue(
+                    e, vt_pk, nullptr, batch,
+                    bx.slice(), x_stride_e * sizeof(float),
+                    bbias.slice(), bgbias.slice(), &ep,
+                    by.slice(), y_stride_e * sizeof(float), 0u);
+            }), "submit packed glu");
+            const auto *py = static_cast<const float *>(by.mapped);
+            for (uint32_t m = 0; m < batch; ++m) {
+                for (uint32_t r = 0; r < out_rows; ++r) {
+                    float g = ref_pk[m * 2u * out_rows + (swap_flag ? (out_rows + r) : r)] + pgb[r];
+                    float u = ref_pk[m * 2u * out_rows + (swap_flag ? r : (out_rows + r))] + pb[r];
+                    float rv = ref_glu(FTQ_GLU_SWIGLU, g, u, 0.0f, 0.0f);
+                    float gv = py[m * y_stride_e + r];
+                    CHECK(std::fabs(rv - gv) <= 2e-4f * (1.0f + std::fabs(rv)), "vk packed glu matches CPU");
+                }
+            }
+        }
+
+        /* Check EXT_UP + in-place residual (GLU_NONE with bias==y) + batch==0 */
+        {
+            ftq_epilogue_desc ep{};
+            ftq_epilogue_desc_init(&ep);
+            ep.glu_op = FTQ_GLU_SWIGLU;
+            ep.flags = FTQ_EPILOGUE_EXT_UP;
+            ep.bias_kind = FTQ_BIAS_FULL;
+            ep.bias_row_stride_bytes = b_stride_e * sizeof(float);
+            CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+                return ftq_vulkan_encode_gemm_f32_with_epilogue(
+                    e, vt_gt, nullptr, batch,
+                    bx.slice(), x_stride_e * sizeof(float),
+                    bbias.slice(), ftq_vulkan_buffer_null(), &ep,
+                    by.slice(), y_stride_e * sizeof(float), 0u);
+            }), "submit ext_up");
+            const auto *py = static_cast<const float *>(by.mapped);
+            for (uint32_t m = 0; m < batch; ++m) {
+                for (uint32_t r = 0; r < out_rows; ++r) {
+                    float rv = ref_glu(FTQ_GLU_SWIGLU, ref_gt[m * out_rows + r], pb[m * b_stride_e + r], 0.0f, 0.0f);
+                    CHECK(std::fabs(rv - py[m * y_stride_e + r]) <= 2e-4f * (1.0f + std::fabs(rv)), "vk ext_up");
+                }
+            }
+
+            /* In-place bias==y */
+            auto *py_mut = static_cast<float *>(by.mapped);
+            for (uint32_t m = 0; m < batch; ++m) {
+                for (uint32_t r = 0; r < out_rows; ++r) py_mut[m * y_stride_e + r] = float(m) * 0.5f - float(r) * 0.1f;
+            }
+            std::vector<float> y_before(py_mut, py_mut + batch * y_stride_e);
+            ftq_epilogue_desc ep_res{};
+            ftq_epilogue_desc_init(&ep_res);
+            ep_res.glu_op = FTQ_GLU_NONE;
+            ep_res.bias_kind = FTQ_BIAS_FULL;
+            ep_res.bias_row_stride_bytes = y_stride_e * sizeof(float);
+            CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+                if (ftq_vulkan_encode_gemm_f32_with_epilogue(
+                        e, vt_up, nullptr, 0u, bx.slice(), 0,
+                        by.slice(), ftq_vulkan_buffer_null(), &ep_res,
+                        by.slice(), y_stride_e * sizeof(float), 0u) != FTQ_OK) return FTQ_ERROR_INVALID_ARG;
+                return ftq_vulkan_encode_gemm_f32_with_epilogue(
+                    e, vt_up, nullptr, batch,
+                    bx.slice(), x_stride_e * sizeof(float),
+                    by.slice(), ftq_vulkan_buffer_null(), &ep_res,
+                    by.slice(), y_stride_e * sizeof(float), 0u);
+            }), "submit inplace residual");
+            for (uint32_t m = 0; m < batch; ++m) {
+                for (uint32_t r = 0; r < out_rows; ++r) {
+                    float rv = ref_up[m * out_rows + r] + y_before[m * y_stride_e + r];
+                    CHECK(std::fabs(rv - py_mut[m * y_stride_e + r]) <= 2e-4f * (1.0f + std::fabs(rv)), "vk inplace residual");
+                }
+            }
+        }
+
+        ftq_vulkan_tensor_destroy(vt_up);
+        ftq_vulkan_tensor_destroy(vt_gt);
+        ftq_vulkan_tensor_destroy(vt_pk);
+    }
+
+    ftq_vulkan_destroy(vctx);
+    printf("[PASS] Vulkan GEMM/GEMV (f32, f16, rotations, ROW_TILE, var-rate, GLU, biases, inplace)\n");
+    return 0;
+}

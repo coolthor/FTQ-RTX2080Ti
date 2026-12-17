@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf {
+    uint lut_words[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer ParamsBuf {
+    uvec4 params[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutQBuf {
+    int8_t out_q[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer OutScalesBuf {
+    float out_scales[];
+};
+
+layout(push_constant) uniform Push {
+    uint payload_byte_off;
+    uint lut_byte_off;
+    uint row_meta_byte_off;
+    uint out_q_byte_off;
+    uint out_scales_off_elems;
+    uint out_rows;
+    uint out_cols;
+    uint dst_stride_bytes;
+    uint padded_tiles_per_row;
+    uint flags;
+    uint static_nc;
+    uint static_fb;
+    float static_fine_delta;
+    uint lut_shift;
+    uint lut_mask;
+    uint lut_kind;
+} pc;
+
+shared uint sm_lut_h2[1024];
+shared int8_t sm_q[16][132];
+
+#include "common/ftq_tile_decode.glsl"
+#include "common/ftq_lut_load.glsl"
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint tr = gl_WorkGroupID.y;
+
+    ftq_load_lut_h2_to_smem(tid, 128u, pc.flags, pc.lut_kind,
+                            pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
+
+    uint nc = pc.static_nc;
+    uint fb = pc.static_fb;
+    float fine_delta = pc.static_fine_delta;
+    uint row_word_off = 0u;
+    if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+        ftq_read_row_meta(pc.row_meta_byte_off, tr, row_word_off, fine_delta, nc, fb);
+        row_word_off += (pc.payload_byte_off >> 2u);
+    } else {
+        uint stride_w = (nc >> 1u) + 8u * fb;
+        row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.padded_tiles_per_row * stride_w;
+    }
+    uint stride_words = (nc >> 1u) + 8u * fb;
+    uint valid_tiles = (pc.out_cols + 15u) >> 4u;
+
+    uint t = 2u * sg + (lane >> 4u);
+    uint r = lane & 15u;
+    uint tc = gl_WorkGroupID.x * 8u + t;
+    bool tile_valid = (tc < valid_tiles);
+    uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+
+    vec2 pairs[8];
+    ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
+                                   pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+
+    uint out_row = tr * 16u + r;
+    if (tile_valid && out_row < pc.out_rows) {
+        uvec4 prm_u = params[out_row];
+        float dst_scale = uintBitsToFloat(prm_u.x);
+        float rscale    = uintBitsToFloat(prm_u.y);
+        float inv       = uintBitsToFloat(prm_u.z);
+        uint  is_grid   = prm_u.w;
+
+        if (gl_WorkGroupID.x == 0u && t == 0u) {
+            out_scales[pc.out_scales_off_elems + out_row] = dst_scale;
+        }
+        uint cbase = 16u * t;
+        for (uint p = 0u; p < 8u; ++p) {
+            float qx, qy;
+            if (is_grid == 1u) {
+                qx = roundEven(pairs[p].x * 64.0);
+                qy = roundEven(pairs[p].y * 64.0);
+            } else if (is_grid == 2u) {
+                qx = quant_i8_exact_ratio(pairs[p].x * rscale, inv);
+                qy = quant_i8_exact_ratio(pairs[p].y * rscale, inv);
+            } else if (is_grid == 3u) {
+                qx = quant_i8_exact_ratio(ldexp_pow2_f32(pairs[p].x, 64) * rscale, inv);
+                qy = quant_i8_exact_ratio(ldexp_pow2_f32(pairs[p].y, 64) * rscale, inv);
+            } else {
+                precise float vx = pairs[p].x * rscale;
+                precise float sx = vx * inv;
+                qx = roundEven(sx);
+                precise float vy = pairs[p].y * rscale;
+                precise float sy = vy * inv;
+                qy = roundEven(sy);
+            }
+            sm_q[r][cbase + 2u * p + 0u] = int8_t(int(clamp(qx, -127.0, 127.0)));
+            sm_q[r][cbase + 2u * p + 1u] = int8_t(int(clamp(qy, -127.0, 127.0)));
+        }
+    }
+    barrier();
+
+    uint col = gl_WorkGroupID.x * 128u + tid;
+    if (col < pc.out_cols) {
+        uint max_r = (pc.out_rows > tr * 16u) ? min(16u, pc.out_rows - tr * 16u) : 0u;
+        uint base_col = pc.out_q_byte_off + tr * 16u * pc.dst_stride_bytes + col;
+        for (uint rr = 0u; rr < max_r; ++rr) {
+            out_q[base_col + rr * pc.dst_stride_bytes] = sm_q[rr][tid];
+        }
+    }
+}

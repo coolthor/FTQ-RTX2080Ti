@@ -18,8 +18,8 @@
 
 namespace ftq_bench {
 
-enum class SuiteKind { All, RowTile, MoeRot };
-enum class BackendKind { All, Auto, Cpu, Metal, CUDA };
+enum class SuiteKind { All, RowTile, MoeRot, Dense };
+enum class BackendKind { All, Auto, Cpu, Metal, CUDA, Vulkan };
 enum class GemmMode { W8A8, Fp16, F32 };
 enum class PresetKind { Qwen4, Ngram, Small };
 
@@ -46,6 +46,8 @@ struct BenchConfig {
     uint32_t iters = 15u;
     uint32_t cold_mb = 256u;
     int gpu = 0;
+    int vk_device = -1;
+    std::string device_uuid;
 
     bool custom_moe_shape = false;
 };
@@ -272,6 +274,10 @@ int run_metal_benchmarks(const BenchConfig &cfg);
 
 #if defined(FTQ_BENCH_HAS_CUDA)
 int run_cuda_benchmarks(const BenchConfig &cfg);
+#endif
+
+#if defined(FTQ_BENCH_HAS_VULKAN)
+int run_vulkan_benchmarks(const BenchConfig &cfg);
 #endif
 
 } // namespace ftq_bench

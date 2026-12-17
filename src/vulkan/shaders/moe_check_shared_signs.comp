@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta[];
+};
+
+layout(set = 0, binding = 2, std430) buffer OutFlagsBuf {
+    uint out_flags[]; // [0]=diff_in, [1]=diff_out
+};
+
+layout(push_constant) uniform Push {
+    uint n_slots;
+    uint check_in;
+    uint check_out;
+    uint signs_in_bytes;
+    uint signs_out_bytes;
+} pc;
+
+uint read_blob_u8(uint byte_off) {
+    uint w = blob[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.check_in != 0u) {
+        uint base0 = slot_meta[3u];
+        bool diff = false;
+        for (uint e = 1u; e < pc.n_slots && !diff; ++e) {
+            uint base_e = slot_meta[e * 16u + 3u];
+            for (uint i = tid; i < pc.signs_in_bytes; i += 128u) {
+                if (read_blob_u8(base0 + i) != read_blob_u8(base_e + i)) {
+                    diff = true;
+                    break;
+                }
+            }
+        }
+        if (diff) atomicOr(out_flags[0], 1u);
+    }
+    if (pc.check_out != 0u) {
+        uint base0 = slot_meta[4u];
+        bool diff = false;
+        for (uint e = 1u; e < pc.n_slots && !diff; ++e) {
+            uint base_e = slot_meta[e * 16u + 4u];
+            for (uint i = tid; i < pc.signs_out_bytes; i += 128u) {
+                if (read_blob_u8(base0 + i) != read_blob_u8(base_e + i)) {
+                    diff = true;
+                    break;
+                }
+            }
+        }
+        if (diff) atomicOr(out_flags[1], 1u);
+    }
+}

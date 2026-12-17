@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer IdsBuf {
+    int ids_data[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer E2SBuf {
+    int e2s_data[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer SortedPairBuf {
+    uint sorted_pair[];
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer MTilesBuf {
+    uvec4 m_tiles[];
+};
+
+layout(set = 0, binding = 5, std430) writeonly buffer TotalsBuf {
+    uint totals[];
+};
+
+layout(push_constant) uniform Push {
+    uint ids_off_elems;
+    uint e2s_off_elems;
+    uint sorted_off_elems;
+    uint tiles_off_uvec4;
+    uint totals_off_elems;
+    uint n_pairs;
+    uint top_k;
+    uint n_slots;
+    uint n_logical;
+    uint ids_slot_s;
+    uint ids_tok_s;
+    uint tile_m;
+} pc;
+
+shared uint tg_count[256];
+shared uint tg_off[256];
+shared uint tg_cursor[256];
+shared uint sg_pos[8];
+shared uint sg_til[8];
+
+int resolve_slot(int raw_id) {
+    int slot = raw_id;
+    if (pc.n_logical > 0u) {
+        if (raw_id < 0 || uint(raw_id) >= pc.n_logical) return -1;
+        slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+    }
+    if (slot < 0 || uint(slot) >= pc.n_slots) return -1;
+    if ((slot_meta[uint(slot) * 16u + 10u] & 0x80000000u) == 0u) return -1;
+    return slot;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint tm = (pc.tile_m > 0u) ? pc.tile_m : 32u;
+
+    uint run_pos = 0u;
+    uint run_til = 0u;
+
+    for (uint s0 = 0u; s0 < pc.n_slots; s0 += 256u) {
+        tg_count[tid] = 0u;
+        tg_cursor[tid] = 0u;
+        barrier();
+
+        for (uint p = tid; p < pc.n_pairs; p += 256u) {
+            uint t = p / pc.top_k;
+            uint s = p - t * pc.top_k;
+            int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+            int slot = resolve_slot(raw_id);
+            if (slot >= int(s0) && slot < int(s0 + 256u)) {
+                atomicAdd(tg_count[uint(slot) - s0], 1u);
+            }
+        }
+        barrier();
+
+        uint g_slot = s0 + tid;
+        uint c = (g_slot < pc.n_slots) ? tg_count[tid] : 0u;
+        uint nt = (c > 0u) ? ((c + tm - 1u) / tm) : 0u;
+        uint ep = subgroupExclusiveAdd(c);
+        uint et = subgroupExclusiveAdd(nt);
+        if (lane == 31u) {
+            sg_pos[sg] = ep + c;
+            sg_til[sg] = et + nt;
+        }
+        barrier();
+
+        uint pos0 = run_pos + ep;
+        uint til0 = run_til + et;
+        uint chunk_pos = 0u;
+        uint chunk_til = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            if (i < sg) {
+                pos0 += sg_pos[i];
+                til0 += sg_til[i];
+            }
+            chunk_pos += sg_pos[i];
+            chunk_til += sg_til[i];
+        }
+        tg_off[tid] = pos0;
+        for (uint k = 0u; k < nt; ++k) {
+            m_tiles[pc.tiles_off_uvec4 + til0 + k] = uvec4(g_slot, pos0 + tm * k, min(tm, c - tm * k), 0u);
+        }
+        barrier();
+
+        for (uint p = tid; p < pc.n_pairs; p += 256u) {
+            uint t = p / pc.top_k;
+            uint s = p - t * pc.top_k;
+            int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+            int slot = resolve_slot(raw_id);
+            if (slot >= int(s0) && slot < int(s0 + 256u)) {
+                uint local_s = uint(slot) - s0;
+                uint pos = tg_off[local_s] + atomicAdd(tg_cursor[local_s], 1u);
+                sorted_pair[pc.sorted_off_elems + pos] = p;
+            }
+        }
+        run_pos += chunk_pos;
+        run_til += chunk_til;
+        barrier();
+    }
+
+    if (tid == 0u) {
+        totals[pc.totals_off_elems + 0u] = run_til;
+        totals[pc.totals_off_elems + 1u] = run_pos;
+        totals[pc.totals_off_elems + 2u] = (pc.n_pairs >= run_pos) ? (pc.n_pairs - run_pos) : 0u;
+    }
+}

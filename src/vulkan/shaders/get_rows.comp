@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32 = 1u;
+layout(constant_id = 1) const uint SPEC_ROW_TILE   = 1u; // 1 = 1x128 row-tile, 0 = 16x16 tile
+layout(constant_id = 2) const uint SPEC_IS_GATHER  = 1u; // 1 = get_rows (via row_ids), 0 = full decode
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf {
+    uint lut_words[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer RowIdsBuf {
+    int row_ids[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer DstBuf {
+    float dst[];
+};
+
+layout(push_constant) uniform Push {
+    uint payload_byte_off;
+    uint scales_byte_off;
+    uint lut_byte_off;
+    uint signs_in_byte_off;
+    uint row_meta_byte_off;
+    uint row_ids_off_elems;
+    uint dst_off_elems;
+    uint rows;
+    uint cols;
+    uint padded_cols;
+    uint dst_stride_elems;
+    uint n_rows_gather;
+    uint flags;
+    uint static_nc;
+    uint static_fb;
+    float static_fine_delta;
+    uint lut_shift;
+    uint lut_mask;
+    uint scale_kind;
+    uint lut_kind;
+} pc;
+
+shared uint  sm_lut_h2[1024];
+shared float sm_fwht[8][128];
+
+#include "common/ftq_tile_decode.glsl"
+#include "common/ftq_lut_load.glsl"
+#include "common/ftq_fwht.glsl"
+
+uint read_blob_u8(uint byte_off) {
+    uint w = blob[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_blob_u16_unaligned(uint byte_off) {
+    return read_blob_u8(byte_off) | (read_blob_u8(byte_off + 1u) << 8u);
+}
+
+uint read_blob_u32_unaligned(uint byte_off) {
+    return read_blob_u8(byte_off) |
+           (read_blob_u8(byte_off + 1u) << 8u) |
+           (read_blob_u8(byte_off + 2u) << 16u) |
+           (read_blob_u8(byte_off + 3u) << 24u);
+}
+
+uint row128_unpack_fine(uint fine_byte_off, uint g, uint c16, uint fb) {
+    if (fb == 1u) return (read_blob_u16_unaligned(fine_byte_off + 2u * g) >> c16) & 1u;
+    if (fb == 2u) return (read_blob_u32_unaligned(fine_byte_off + 4u * g) >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        uint lo2 = (read_blob_u32_unaligned(fine_byte_off + 4u * g) >> (2u * c16)) & 3u;
+        uint b1 = (read_blob_u16_unaligned(fine_byte_off + 32u + 2u * g) >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    uint f4 = (read_blob_u32_unaligned(fine_byte_off + ((c16 < 8u) ? 0u : 32u) + 4u * g) >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) return f4 | (((read_blob_u16_unaligned(fine_byte_off + 64u + 2u * g) >> c16) & 1u) << 4u);
+    return f4 | (((read_blob_u32_unaligned(fine_byte_off + 64u + 4u * g) >> (2u * c16)) & 3u) << 4u);
+}
+
+uint tile16_unpack_fine(uint plane_w, uint r_in, uint c16, uint fb) {
+    if (fb == 1u) {
+        uint w = blob[plane_w + (r_in >> 1u)];
+        uint u16 = ((r_in & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+        return (u16 >> c16) & 1u;
+    }
+    if (fb == 2u) return (blob[plane_w + r_in] >> (2u * c16)) & 3u;
+    if (fb == 3u) {
+        uint lo2 = (blob[plane_w + r_in] >> (2u * c16)) & 3u;
+        uint w = blob[plane_w + 16u + (r_in >> 1u)];
+        uint b1 = ((((r_in & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu)) >> c16) & 1u;
+        return lo2 | (b1 << 2u);
+    }
+    uint f4 = (blob[plane_w + ((c16 < 8u) ? 0u : 16u) + r_in] >> (4u * (c16 & 7u))) & 15u;
+    if (fb == 4u) return f4;
+    if (fb == 5u) {
+        uint w = blob[plane_w + 32u + (r_in >> 1u)];
+        uint b1 = ((((r_in & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu)) >> c16) & 1u;
+        return f4 | (b1 << 4u);
+    }
+    return f4 | (((blob[plane_w + 32u + r_in] >> (2u * c16)) & 3u) << 4u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5u;
+    uint lane = tid & 31u;
+
+    ftq_load_lut_h2_to_smem(tid, 256u, pc.flags, pc.lut_kind,
+                            pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
+
+    uint out_idx = gl_WorkGroupID.y * 8u + grp;
+    uint blk = gl_WorkGroupID.x;
+    uint col_base = blk * 128u;
+    uint total_out_rows = (SPEC_IS_GATHER != 0u) ? pc.n_rows_gather : pc.rows;
+    uint tpr_128 = (pc.padded_cols + 127u) >> 7u;
+    bool active_grp = (out_idx < total_out_rows) && (blk < tpr_128);
+
+    int rid = 0;
+    if (active_grp) {
+        rid = (SPEC_IS_GATHER != 0u) ? row_ids[pc.row_ids_off_elems + out_idx] : int(out_idx);
+    }
+
+    if (active_grp && (rid < 0 || uint(rid) >= pc.rows)) {
+        uint row_base = pc.dst_off_elems + out_idx * pc.dst_stride_elems;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = col_base + lane + 32u * k;
+            if (col < pc.cols) dst[row_base + col] = 0.0;
+        }
+        // Still fall through to FWHT barrier if SPEC_SUBGROUP32 == 0!
+        if (SPEC_SUBGROUP32 != 0u) return;
+        active_grp = false;
+    }
+
+    vec4 v = vec4(0.0);
+    bool rot_in = (pc.flags & FTQ_FLAG_ROT_IN_128) != 0u;
+
+    if (active_grp) {
+        uint row = uint(rid);
+        float rscale = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, row);
+        uint side = lane & 1u;
+
+        if (SPEC_ROW_TILE != 0u) {
+            uint nc = pc.static_nc;
+            uint fb = pc.static_fb;
+            uint tile_bytes = nc + 16u * fb;
+            uint row_pitch = tpr_128 * tile_bytes;
+            uint tile_byte_off = pc.payload_byte_off + row * row_pitch + blk * tile_bytes;
+            uint fine_byte_off = tile_byte_off + nc;
+            uint grp_in_half = lane >> 4u;
+            uint pair_in_grp = (lane >> 1u) & 7u;
+            uint col_in_grp = lane & 15u;
+            precise float fcenter = (fb != 0u) ? (0.5 * float((1u << fb) - 1u)) : 0.0;
+            uint total_bits = 8u * nc;
+
+            for (uint k = 0u; k < 4u; ++k) {
+                uint g = 2u * k + grp_in_half;
+                uint j = g * 8u + pair_in_grp;
+                uint end_b = ((j + 1u) * nc) >> 3u;
+                uint start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+                uint i0 = start >> 3u;
+                uint bi = start & 7u;
+                uint i1 = (i0 + 1u == nc) ? 0u : (i0 + 1u);
+                uint i2 = (i1 + 1u == nc) ? 0u : (i1 + 1u);
+                uint w24 = (read_blob_u8(tile_byte_off + i0) << 16u) |
+                           (read_blob_u8(tile_byte_off + i1) << 8u) |
+                           read_blob_u8(tile_byte_off + i2);
+                uint state = (w24 >> (8u - bi)) & 0xFFFFu;
+                uint h = state * FTQ_FIB_HASH;
+                uint packed_h2 = sm_lut_h2[(h >> pc.lut_shift) & pc.lut_mask] ^ (h & 0x80008000u);
+                precise vec2 lp = unpackHalf2x16(packed_h2);
+                precise float w = (side == 0u) ? lp.x : lp.y;
+                if (fb != 0u) {
+                    uint u = row128_unpack_fine(fine_byte_off, g, col_in_grp, fb);
+                    precise float df = (float(u) - fcenter) * pc.static_fine_delta;
+                    w = w + df;
+                }
+                v[k] = w * rscale;
+            }
+        } else {
+            uint tr = row >> 4u;
+            uint r_in = row & 15u;
+            uint nc = pc.static_nc;
+            uint fb = pc.static_fb;
+            float fine_delta = pc.static_fine_delta;
+            uint row_word_off = 0u;
+            uint n_tiles_row = pc.padded_cols >> 4u;
+            if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+                ftq_read_row_meta(pc.row_meta_byte_off, tr, row_word_off, fine_delta, nc, fb);
+                row_word_off += (pc.payload_byte_off >> 2u);
+            } else {
+                uint stride_w = (nc >> 1u) + 8u * fb;
+                row_word_off = (pc.payload_byte_off >> 2u) + tr * n_tiles_row * stride_w;
+            }
+            uint nwords = nc >> 1u;
+            uint stride_words = nwords + 8u * fb;
+            uint total_bits = 16u * nc;
+            precise float fcenter = (fb != 0u) ? (0.5 * float((1u << fb) - 1u)) : 0.0;
+            uint c16 = lane & 15u;
+            uint j = r_in * 8u + (c16 >> 1u);
+            uint end_b = ((j + 1u) * nc) >> 3u;
+            uint start = (end_b >= 16u) ? (end_b - 16u) : (total_bits + end_b - 16u);
+            uint wi = start >> 5u;
+            uint bi = start & 31u;
+            uint wi_next = (wi + 1u == nwords) ? 0u : (wi + 1u);
+
+            for (uint k = 0u; k < 4u; ++k) {
+                uint c128 = lane + 32u * k;
+                uint tc = blk * 8u + (c128 >> 4u);
+                uint col = col_base + c128;
+                if (tc < n_tiles_row && (rot_in || col < pc.cols)) {
+                    uint tile_w = row_word_off + tc * stride_words;
+                    uint w0 = blob[tile_w + wi];
+                    uint state = (bi <= 16u)
+                        ? ((w0 >> (16u - bi)) & 0xFFFFu)
+                        : (((w0 << (bi - 16u)) | (blob[tile_w + wi_next] >> (48u - bi))) & 0xFFFFu);
+                    uint h = state * FTQ_FIB_HASH;
+                    uint packed_h2 = sm_lut_h2[(h >> pc.lut_shift) & pc.lut_mask] ^ (h & 0x80008000u);
+                    precise vec2 lp = unpackHalf2x16(packed_h2);
+                    precise float w = (side == 0u) ? lp.x : lp.y;
+                    if (fb != 0u) {
+                        uint u = tile16_unpack_fine(tile_w + nwords, r_in, c16, fb);
+                        precise float df = (float(u) - fcenter) * fine_delta;
+                        w = w + df;
+                    }
+                    v[k] = w * rscale;
+                }
+            }
+        }
+    }
+
+    if (rot_in) {
+        if (SPEC_SUBGROUP32 != 0u) {
+            v = fwht128_step_subgroup32(v, lane);
+        } else {
+            v = fwht128_step_smem(v, grp, lane);
+        }
+        if (active_grp) {
+            v *= ftq_load_fwht128_signs(pc.signs_in_byte_off, col_base, lane);
+        }
+    }
+
+    if (active_grp) {
+        uint row_base = pc.dst_off_elems + out_idx * pc.dst_stride_elems;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint col = col_base + lane + 32u * k;
+            if (col < pc.cols) dst[row_base + col] = v[k];
+        }
+    }
+}

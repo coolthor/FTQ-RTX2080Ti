@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+#include "common/ftq_glu.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer YUpBuf {
+    float y_up[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer YGateBuf {
+    float y_gate[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer BiasBuf {
+    float bias_data[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer GateBiasBuf {
+    float gate_bias_data[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer IdsBuf {
+    int ids_data[];
+};
+
+layout(set = 0, binding = 5, std430) readonly buffer E2SBuf {
+    int e2s_data[];
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer SlotMetaBuf {
+    uint slot_meta_data[];
+};
+
+layout(set = 0, binding = 7, std430) writeonly buffer YOutBuf {
+    float y_out[];
+};
+
+layout(push_constant) uniform Push {
+    uint up_off_elems;
+    uint gate_off_elems;
+    uint out_off_elems;
+    uint bias_off_elems;
+    uint gbias_off_elems;
+    uint ids_off_elems;
+    uint e2s_off_elems;
+    uint up_row_s;
+    uint up_tok_s;
+    uint gate_row_s;
+    uint gate_tok_s;
+    uint out_row_s;
+    uint out_tok_s;
+    uint bias_row_s;
+    uint bias_tok_s;
+    uint gbias_row_s;
+    uint gbias_tok_s;
+    uint ids_slot_s;
+    uint ids_tok_s;
+    uint out_rows;
+    uint n_tokens;
+    uint top_k;
+    uint glu_op;
+    uint ep_flags;      // bit0 = PACKED_GATE_UP, bit1 = PACKED_SWAPPED, bit2 = EXT_UP, bit31 = IS_MOE
+    uint bias_kind;
+    uint gbias_kind;
+    uint n_slots;
+    uint n_logical;
+    float glu_alpha;
+    float glu_limit;
+} pc;
+
+float read_bias(bool is_gate, uint kind, uint off_elems, uint rs, uint ts,
+                uint t, uint s, int raw_id, uint row) {
+    if (kind == 0u) return 0.0;
+    uint idx = off_elems + row;
+    if (kind == 2u) { // FULL
+        idx = off_elems + t * ts + s * rs + row;
+    } else if (kind == 3u) { // EXPERT
+        idx = off_elems + uint(raw_id) * rs + row;
+    }
+    return is_gate ? gate_bias_data[idx] : bias_data[idx];
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (row >= pc.out_rows) return;
+
+    uint entry = gl_WorkGroupID.y;
+    bool is_moe = (pc.ep_flags & 0x80000000u) != 0u;
+    uint t = is_moe ? (entry / pc.top_k) : entry;
+    uint s = is_moe ? (entry % pc.top_k) : 0u;
+    if (t >= pc.n_tokens) return;
+
+    int raw_id = 0;
+    if (is_moe) {
+        raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+        int slot = raw_id;
+        if (pc.n_logical > 0u) {
+            if (raw_id < 0 || uint(raw_id) >= pc.n_logical) return;
+            slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+        }
+        if (slot < 0 || uint(slot) >= pc.n_slots) return;
+        if ((slot_meta_data[uint(slot) * 16u + 10u] & 0x80000000u) == 0u) return;
+    }
+
+    float b_up = read_bias(false, pc.bias_kind, pc.bias_off_elems, pc.bias_row_s, pc.bias_tok_s, t, s, raw_id, row);
+    bool packed = (pc.ep_flags & 1u) != 0u;
+    bool swapped = (pc.ep_flags & 2u) != 0u;
+    bool ext_up = (pc.ep_flags & 4u) != 0u;
+
+    uint up_base = pc.up_off_elems + t * pc.up_tok_s + s * pc.up_row_s;
+    float out_val = 0.0;
+    if (pc.glu_op == FTQ_GLU_NONE) {
+        out_val = y_up[up_base + row] + b_up;
+    } else if (ext_up) {
+        float g_val = y_up[up_base + row];
+        out_val = ftq_apply_glu(pc.glu_op, g_val, b_up, pc.glu_alpha, pc.glu_limit);
+    } else if (packed) {
+        uint g_idx = swapped ? (pc.out_rows + row) : row;
+        uint u_idx = swapped ? row : (pc.out_rows + row);
+        float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
+        float g_val = y_up[up_base + g_idx] + b_g;
+        float u_val = y_up[up_base + u_idx] + b_up;
+        out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
+    } else {
+        uint gate_base = pc.gate_off_elems + t * pc.gate_tok_s + s * pc.gate_row_s;
+        float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
+        float g_val = y_gate[gate_base + row] + b_g;
+        float u_val = y_up[up_base + row] + b_up;
+        out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
+    }
+
+    y_out[pc.out_off_elems + t * pc.out_tok_s + s * pc.out_row_s + row] = out_val;
+}

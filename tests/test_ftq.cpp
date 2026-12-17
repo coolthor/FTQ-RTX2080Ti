@@ -23,6 +23,12 @@ extern int ftq_test_cuda_moe(void);
 extern int ftq_test_webgpu_suite(void);
 #endif
 
+#if defined(FTQ_WITH_VULKAN)
+extern int ftq_test_vulkan_core(void);
+extern int ftq_test_vulkan_gemm(void);
+extern int ftq_test_vulkan_moe(void);
+#endif
+
 int main(void) {
     if (ftq_test_cpu_codec() != 0) return 1;
 #if defined(FTQ_WITH_METAL)
@@ -37,6 +43,11 @@ int main(void) {
 #endif
 #if defined(FTQ_WITH_WEBGPU)
     if (ftq_test_webgpu_suite() != 0) return 1;
+#endif
+#if defined(FTQ_WITH_VULKAN)
+    if (ftq_test_vulkan_core() != 0) return 1;
+    if (ftq_test_vulkan_gemm() != 0) return 1;
+    if (ftq_test_vulkan_moe() != 0) return 1;
 #endif
     if (ftq_test_cpu_security_ldlq() != 0) return 1;
     std::printf("\nALL FTQ TESTS PASSED!\n");

@@ -108,6 +108,40 @@
         "FTQ_CUDA_LINEINFO": "OFF",
         "FTQ_BUILD_STATIC": "OFF"
       }
+    },
+    {
+      "name": "macos-arm64-vulkan-dev",
+      "displayName": "macOS Apple Silicon + Vulkan Dev (Ninja + ccache)",
+      "inherits": "macos-arm64-dev",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "FTQ_ENABLE_VULKAN": "ON"
+      }
+    },
+    {
+      "name": "linux-x64-vulkan",
+      "displayName": "Linux x86_64 + Vulkan",
+      "inherits": "linux-x64",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "FTQ_ENABLE_VULKAN": "ON"
+      }
+    },
+    {
+      "name": "linux-x64-vulkan-dev",
+      "displayName": "Linux x86_64 + Vulkan Dev (Ninja + ccache)",
+      "inherits": "linux-x64-vulkan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "FTQ_CCACHE": "ON",
+        "FTQ_BUILD_STATIC": "OFF"
+      },
+      "environment": {
+        "CCACHE_BASEDIR": "${sourceDir}/..",
+        "CCACHE_NOHASHDIR": "1"
+      }
     }
   ],
   "buildPresets": [
@@ -117,9 +151,12 @@
     { "name": "windows-msvc",      "configurePreset": "windows-msvc",      "configuration": "Release" },
     { "name": "windows-msvc-cuda", "configurePreset": "windows-msvc-cuda", "configuration": "Release" },
     { "name": "macos-arm64-dev",   "configurePreset": "macos-arm64-dev",   "jobs": 4 },
-    { "name": "linux-x64-cuda-dev","configurePreset": "linux-x64-cuda-dev","jobs": 4 },
     { "name": "macos-arm64-webgpu-dev", "configurePreset": "macos-arm64-webgpu-dev", "jobs": 4 },
-    { "name": "linux-x64-webgpu-dev", "configurePreset": "linux-x64-webgpu-dev", "jobs": 4 }
+    { "name": "macos-arm64-vulkan-dev", "configurePreset": "macos-arm64-vulkan-dev", "jobs": 4 },
+    { "name": "linux-x64-cuda-dev","configurePreset": "linux-x64-cuda-dev","jobs": 4 },
+    { "name": "linux-x64-webgpu-dev", "configurePreset": "linux-x64-webgpu-dev", "jobs": 4 },
+    { "name": "linux-x64-vulkan",  "configurePreset": "linux-x64-vulkan",  "jobs": 4 },
+    { "name": "linux-x64-vulkan-dev", "configurePreset": "linux-x64-vulkan-dev", "jobs": 4 }
   ],
   "testPresets": [
     {

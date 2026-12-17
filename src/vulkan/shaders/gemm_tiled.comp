@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common/ftq_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_SUBGROUP32  = 1u;
+layout(constant_id = 1) const uint SPEC_IS_ROW_TILE = 0u;
+layout(constant_id = 2) const uint SPEC_NC_MODE     = 0u; // 0 = generic, 1 = static nc == 32
+layout(constant_id = 3) const uint SPEC_FB_MODE     = 3u; // 0, 1, 2 specialized, 3 generic
+layout(constant_id = 4) const uint SPEC_TILE_M32    = 0u; // 0 = 64x64x32, 1 = 32x64x32 for small M
+
+layout(set = 0, binding = 0, std430) readonly buffer BlobBuf {
+    uint blob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer LutBuf {
+    uint lut_words[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer XBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer YBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform Push {
+    uint payload_byte_off;
+    uint scales_byte_off;
+    uint lut_byte_off;
+    uint row_meta_byte_off;
+    uint x_off_elems;
+    uint x_stride_elems;
+    uint y_off_elems;
+    uint y_stride_elems;
+    uint rows;
+    uint cols;
+    uint padded_tiles_per_row;
+    uint padded_tile_rows;
+    uint flags;
+    uint static_nc;
+    uint static_fb;
+    float static_fine_delta;
+    uint lut_shift;
+    uint lut_mask;
+    uint scale_kind;
+    uint lut_kind;
+    uint batch_m;
+    uint pad0;
+} pc;
+
+shared uint  sm_lut_h2[1024];
+shared float sm_W[32][65];
+shared float sm_X[32][65];
+
+#include "common/ftq_tile_decode.glsl"
+#include "common/ftq_lut_load.glsl"
+#include "common/ftq_row_tile.glsl"
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+
+    ftq_load_lut_h2_to_smem(tid, 128u, pc.flags, pc.lut_kind,
+                            pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
+
+    const uint M_TILE = (SPEC_TILE_M32 != 0u) ? 32u : 64u;
+    const uint M_ITERS = (SPEC_TILE_M32 != 0u) ? 4u : 8u;
+    uint m_base = gl_WorkGroupID.x * M_TILE;
+    uint n_base = gl_WorkGroupID.y * 64u;
+
+    float acc[8][4];
+    for (uint mi = 0u; mi < 8u; ++mi) {
+        for (uint ni = 0u; ni < 4u; ++ni) {
+            acc[mi][ni] = 0.0;
+        }
+    }
+
+    // 16x16 metadata per subgroup (sg 0..3 -> tr0..tr3)
+    uint tr_local = sg;
+    uint tr = gl_WorkGroupID.y * 4u + tr_local;
+    bool tr_valid = (tr < pc.padded_tile_rows);
+    uint tr_safe = tr_valid ? tr : 0u;
+    uint nc = (SPEC_NC_MODE == 1u && (pc.flags & FTQ_FLAG_VAR_RATE) == 0u) ? 32u : pc.static_nc;
+    uint fb = pc.static_fb;
+    float fine_delta = pc.static_fine_delta;
+    uint row_word_off = 0u;
+    if (SPEC_IS_ROW_TILE == 0u) {
+        if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+            ftq_read_row_meta(pc.row_meta_byte_off, tr_safe, row_word_off, fine_delta, nc, fb);
+            row_word_off += (pc.payload_byte_off >> 2u);
+        } else {
+            uint stride_w = (nc >> 1u) + 8u * fb;
+            row_word_off = (pc.payload_byte_off >> 2u) + tr_safe * pc.padded_tiles_per_row * stride_w;
+        }
+    }
+    uint stride_words = (nc >> 1u) + 8u * fb;
+    uint valid_tiles = (pc.cols + 15u) >> 4u;
+
+    // ROW_TILE constants (64 N-rows x 2 K-groups of 16)
+    uint n_local = tid & 63u;
+    uint rt_k_grp = tid >> 6u;
+    uint rt_row_idx = n_base + n_local;
+    uint rt_tile_bytes = pc.static_nc + 16u * pc.static_fb;
+    uint rt_row_pitch = pc.padded_tiles_per_row * rt_tile_bytes;
+
+    // Load X mapping: 32x32 (8 elems/thr) when SPEC_TILE_M32!=0 else 64x32 (16 elems/thr)
+    uint xml = (SPEC_TILE_M32 != 0u) ? (tid >> 2u) : (tid >> 1u);
+    uint xkl0 = (SPEC_TILE_M32 != 0u) ? ((tid & 3u) * 8u) : ((tid & 1u) * 16u);
+    uint xgm = m_base + xml;
+
+    for (uint kb = 0u; kb < pc.cols; kb += 32u) {
+        if (SPEC_IS_ROW_TILE == 0u) {
+            uint kt = lane >> 4u;
+            uint r = lane & 15u;
+            uint tc = (kb >> 4u) + kt;
+            bool tile_valid = tr_valid && (tc < valid_tiles);
+            uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+
+            vec2 pairs[8];
+            ftq_decode_pairs_uniform_guard_fb(tile_w, tile_valid, r, nc, fb, SPEC_FB_MODE, fine_delta,
+                                              pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+
+            uint wn = tr_local * 16u + r;
+            uint wk0 = kt * 16u;
+            uint c0_tile = tc * 16u;
+            for (uint p = 0u; p < 8u; ++p) {
+                uint c = c0_tile + 2u * p;
+                sm_W[wk0 + 2u * p + 0u][wn] = (tile_valid && c < pc.cols) ? pairs[p].x : 0.0;
+                sm_W[wk0 + 2u * p + 1u][wn] = (tile_valid && c + 1u < pc.cols) ? pairs[p].y : 0.0;
+            }
+        } else {
+            uint blk = kb >> 7u;
+            uint g = ((kb >> 4u) & 7u) + rt_k_grp;
+            uint k_sm0 = rt_k_grp * 16u;
+            if (rt_row_idx < pc.rows) {
+                uint tile_byte_off = pc.payload_byte_off + rt_row_idx * rt_row_pitch + blk * rt_tile_bytes;
+                for (uint p = 0u; p < 8u; ++p) {
+                    uint gc = kb + k_sm0 + 2u * p;
+                    vec2 vp = ftq_row128_decode_pair(tile_byte_off, g, p,
+                                                     pc.static_nc, pc.static_fb, pc.static_fine_delta,
+                                                     pc.lut_shift, pc.lut_mask);
+                    sm_W[k_sm0 + 2u * p + 0u][n_local] = (gc < pc.cols) ? vp.x : 0.0;
+                    sm_W[k_sm0 + 2u * p + 1u][n_local] = (gc + 1u < pc.cols) ? vp.y : 0.0;
+                }
+            } else {
+                for (uint i = 0u; i < 16u; ++i) sm_W[k_sm0 + i][n_local] = 0.0;
+            }
+        }
+
+        if (SPEC_TILE_M32 != 0u) {
+            if (xgm < pc.batch_m) {
+                uint xbase = pc.x_off_elems + xgm * pc.x_stride_elems + kb + xkl0;
+                uint gc0 = kb + xkl0;
+                for (uint i = 0u; i < 8u; ++i) {
+                    sm_X[xkl0 + i][xml] = (gc0 + i < pc.cols) ? x_data[xbase + i] : 0.0;
+                }
+            } else {
+                for (uint i = 0u; i < 8u; ++i) sm_X[xkl0 + i][xml] = 0.0;
+            }
+        } else {
+            if (xgm < pc.batch_m) {
+                uint xbase = pc.x_off_elems + xgm * pc.x_stride_elems + kb + xkl0;
+                uint gc0 = kb + xkl0;
+                for (uint i = 0u; i < 16u; ++i) {
+                    sm_X[xkl0 + i][xml] = (gc0 + i < pc.cols) ? x_data[xbase + i] : 0.0;
+                }
+            } else {
+                for (uint i = 0u; i < 16u; ++i) sm_X[xkl0 + i][xml] = 0.0;
+            }
+        }
+        barrier();
+
+        uint tm = tid >> 4u;
+        uint tn = tid & 15u;
+        uint k_lim = min(32u, pc.cols - kb);
+        for (uint k = 0u; k < k_lim; ++k) {
+            float w0 = sm_W[k][tn + 0u];
+            float w1 = sm_W[k][tn + 16u];
+            float w2 = sm_W[k][tn + 32u];
+            float w3 = sm_W[k][tn + 48u];
+            for (uint mi = 0u; mi < M_ITERS; ++mi) {
+                float xm = sm_X[k][tm + 8u * mi];
+                acc[mi][0] = fma(w0, xm, acc[mi][0]);
+                acc[mi][1] = fma(w1, xm, acc[mi][1]);
+                acc[mi][2] = fma(w2, xm, acc[mi][2]);
+                acc[mi][3] = fma(w3, xm, acc[mi][3]);
+            }
+        }
+        barrier();
+    }
+
+    uint tm = tid >> 4u;
+    uint tn = tid & 15u;
+    float rs[4];
+    for (uint ni = 0u; ni < 4u; ++ni) {
+        uint rn = n_base + tn + 16u * ni;
+        rs[ni] = (rn < pc.rows) ? ftq_read_scale(pc.scales_byte_off, pc.scale_kind, rn) : 0.0;
+    }
+    for (uint mi = 0u; mi < M_ITERS; ++mi) {
+        uint gm = m_base + tm + 8u * mi;
+        if (gm < pc.batch_m) {
+            uint ybase = pc.y_off_elems + gm * pc.y_stride_elems;
+            for (uint ni = 0u; ni < 4u; ++ni) {
+                uint rn = n_base + tn + 16u * ni;
+                if (rn < pc.rows) {
+                    y_data[ybase + rn] = acc[mi][ni] * rs[ni];
+                }
+            }
+        }
+    }
+}
