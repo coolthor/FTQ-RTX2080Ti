@@ -51,9 +51,7 @@ ftq_status encode_fwht_batch_impl(ftq_vulkan_encoder *enc,
     }
 
     uint32_t blocks_per_line = padded_width / 128u;
-    uint32_t spec = (ctx->info.subgroup_size == 32u &&
-                     ctx->info.active_features.subgroup_shuffle &&
-                     ctx->info.active_features.subgroup_arithmetic) ? 1u : 0u;
+    uint32_t spec = use_sg32_vk(ctx) ? 1u : 0u;
     struct Push {
         uint32_t data_off_elems;
         uint32_t signs_byte_off;
@@ -64,6 +62,7 @@ ftq_status encode_fwht_batch_impl(ftq_vulkan_encoder *enc,
         uint32_t blocks_per_line;
         uint32_t pad0;
     } push{};
+    static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "Fwht128 push");
     push.data_off_elems = static_cast<uint32_t>(b_data.byte_delta / elem_size);
     push.signs_byte_off = has_signs ? b_signs.byte_delta : 0u;
     push.step = 1u;
@@ -73,8 +72,12 @@ ftq_status encode_fwht_batch_impl(ftq_vulkan_encoder *enc,
     push.blocks_per_line = blocks_per_line;
 
     VkDescriptorBufferInfo binds[2] = {b_data.info, b_signs.info};
-    uint32_t gx = (batch == 1u) ? ((blocks_per_line + 7u) / 8u) : blocks_per_line;
-    uint32_t gy = (batch == 1u) ? 1u : ((batch + 7u) / 8u);
+    uint32_t gx = (batch == 1u)
+        ? std::min((blocks_per_line + 7u) / 8u, ctx->max_workgroup_count[0])
+        : blocks_per_line;
+    uint32_t gy = (batch == 1u)
+        ? 1u
+        : std::min((batch + 7u) / 8u, ctx->max_workgroup_count[1]);
     return encoder_bind_and_dispatch(
         enc, is_f16 ? ShaderId::Fwht128F16 : ShaderId::Fwht128F32, LayoutKind::Core8,
         &spec, 1u, binds, 2u, &push, sizeof(push), gx, gy, 1u);

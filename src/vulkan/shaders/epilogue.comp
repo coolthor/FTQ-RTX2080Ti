@@ -3,6 +3,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 
+#define FTQ_NO_SUBGROUP 1
 #include "common/ftq_common.glsl"
 #include "common/ftq_glu.glsl"
 
@@ -89,50 +90,53 @@ void main() {
     uint row = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
     if (row >= pc.out_rows) return;
 
-    uint entry = gl_WorkGroupID.y;
     bool is_moe = (pc.ep_flags & 0x80000000u) != 0u;
-    uint t = is_moe ? (entry / pc.top_k) : entry;
-    uint s = is_moe ? (entry % pc.top_k) : 0u;
-    if (t >= pc.n_tokens) return;
-
-    int raw_id = 0;
-    if (is_moe) {
-        raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
-        int slot = raw_id;
-        if (pc.n_logical > 0u) {
-            if (raw_id < 0 || uint(raw_id) >= pc.n_logical) return;
-            slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
-        }
-        if (slot < 0 || uint(slot) >= pc.n_slots) return;
-        if ((slot_meta_data[uint(slot) * 16u + 10u] & 0x80000000u) == 0u) return;
-    }
-
-    float b_up = read_bias(false, pc.bias_kind, pc.bias_off_elems, pc.bias_row_s, pc.bias_tok_s, t, s, raw_id, row);
+    uint total_entries = is_moe ? (pc.n_tokens * pc.top_k) : pc.n_tokens;
     bool packed = (pc.ep_flags & 1u) != 0u;
     bool swapped = (pc.ep_flags & 2u) != 0u;
     bool ext_up = (pc.ep_flags & 4u) != 0u;
 
-    uint up_base = pc.up_off_elems + t * pc.up_tok_s + s * pc.up_row_s;
-    float out_val = 0.0;
-    if (pc.glu_op == FTQ_GLU_NONE) {
-        out_val = y_up[up_base + row] + b_up;
-    } else if (ext_up) {
-        float g_val = y_up[up_base + row];
-        out_val = ftq_apply_glu(pc.glu_op, g_val, b_up, pc.glu_alpha, pc.glu_limit);
-    } else if (packed) {
-        uint g_idx = swapped ? (pc.out_rows + row) : row;
-        uint u_idx = swapped ? row : (pc.out_rows + row);
-        float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
-        float g_val = y_up[up_base + g_idx] + b_g;
-        float u_val = y_up[up_base + u_idx] + b_up;
-        out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
-    } else {
-        uint gate_base = pc.gate_off_elems + t * pc.gate_tok_s + s * pc.gate_row_s;
-        float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
-        float g_val = y_gate[gate_base + row] + b_g;
-        float u_val = y_up[up_base + row] + b_up;
-        out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
-    }
+    for (uint entry = gl_WorkGroupID.y; entry < total_entries; entry += gl_NumWorkGroups.y) {
+        uint t = is_moe ? (entry / pc.top_k) : entry;
+        uint s = is_moe ? (entry % pc.top_k) : 0u;
+        if (t >= pc.n_tokens) continue;
 
-    y_out[pc.out_off_elems + t * pc.out_tok_s + s * pc.out_row_s + row] = out_val;
+        int raw_id = 0;
+        if (is_moe) {
+            raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+            int slot = raw_id;
+            if (pc.n_logical > 0u) {
+                if (raw_id < 0 || uint(raw_id) >= pc.n_logical) continue;
+                slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+            }
+            if (slot < 0 || uint(slot) >= pc.n_slots) continue;
+            if ((slot_meta_data[uint(slot) * 16u + 10u] & 0x80000000u) == 0u) continue;
+        }
+
+        float b_up = read_bias(false, pc.bias_kind, pc.bias_off_elems, pc.bias_row_s, pc.bias_tok_s, t, s, raw_id, row);
+
+        uint up_base = pc.up_off_elems + t * pc.up_tok_s + s * pc.up_row_s;
+        float out_val = 0.0;
+        if (pc.glu_op == FTQ_GLU_NONE) {
+            out_val = y_up[up_base + row] + b_up;
+        } else if (ext_up) {
+            float g_val = y_up[up_base + row];
+            out_val = ftq_apply_glu(pc.glu_op, g_val, b_up, pc.glu_alpha, pc.glu_limit);
+        } else if (packed) {
+            uint g_idx = swapped ? (pc.out_rows + row) : row;
+            uint u_idx = swapped ? row : (pc.out_rows + row);
+            float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
+            float g_val = y_up[up_base + g_idx] + b_g;
+            float u_val = y_up[up_base + u_idx] + b_up;
+            out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
+        } else {
+            uint gate_base = pc.gate_off_elems + t * pc.gate_tok_s + s * pc.gate_row_s;
+            float b_g = read_bias(true, pc.gbias_kind, pc.gbias_off_elems, pc.gbias_row_s, pc.gbias_tok_s, t, s, raw_id, row);
+            float g_val = y_gate[gate_base + row] + b_g;
+            float u_val = y_up[up_base + row] + b_up;
+            out_val = ftq_apply_glu(pc.glu_op, g_val, u_val, pc.glu_alpha, pc.glu_limit);
+        }
+
+        y_out[pc.out_off_elems + t * pc.out_tok_s + s * pc.out_row_s + row] = out_val;
+    }
 }

@@ -121,6 +121,7 @@ bool load_device_dispatch(VkDispatch &vk, VkDevice dev) {
     ok &= load_dev_fn(g, dev, "vkCmdPipelineBarrier", vk.vkCmdPipelineBarrier);
     ok &= load_dev_fn(g, dev, "vkCmdCopyBuffer", vk.vkCmdCopyBuffer);
     ok &= load_dev_fn(g, dev, "vkCmdFillBuffer", vk.vkCmdFillBuffer);
+    load_dev_fn(g, dev, "vkDeviceWaitIdle", vk.vkDeviceWaitIdle);
     load_dev_fn(g, dev, "vkCmdPushDescriptorSetKHR", vk.vkCmdPushDescriptorSetKHR);
     return ok;
 }
@@ -173,6 +174,56 @@ bool has_ext(const std::vector<VkExtensionProperties> &exts, const char *name) {
     return false;
 }
 
+bool shader_uses_subgroups(ShaderId id) {
+    switch (id) {
+    case ShaderId::CopyPad2DF32:
+    case ShaderId::CopyPad2DF16:
+    case ShaderId::Epilogue:
+    case ShaderId::MoeRouteMap:
+    case ShaderId::MoeWeightedReduce:
+    case ShaderId::MoeCheckSharedSigns:
+    case ShaderId::MoeZeroMissing:
+        return false;
+    default:
+        return true;
+    }
+}
+
+struct ShaderResourceReq {
+    uint32_t shared_bytes;
+    uint32_t local_invocations;
+};
+
+ShaderResourceReq shader_resource_req(ShaderId id) {
+    switch (id) {
+    case ShaderId::Fwht128F32:
+    case ShaderId::Fwht128F16:            return {4096u, 256u};
+    case ShaderId::Fwht128ColsF32:
+    case ShaderId::Fwht128ColsF16:        return {10304u, 128u};
+    case ShaderId::DecodeF32:
+    case ShaderId::DecodeF16:             return {14400u, 128u};
+    case ShaderId::PrecomputeI8RowParams: return {6144u, 256u};
+    case ShaderId::DecodeI8:              return {6208u, 128u};
+    case ShaderId::CheckI8Overflow:       return {4100u, 256u};
+    case ShaderId::GetRows:               return {8192u, 256u};
+    case ShaderId::CopyPad2DF32:
+    case ShaderId::CopyPad2DF16:          return {0u, 256u};
+    case ShaderId::GemvF32:
+    case ShaderId::GemvF16:               return {8192u, 128u};
+    case ShaderId::GemmTiledF32:          return {20736u, 128u};
+    case ShaderId::Epilogue:              return {0u, 256u};
+    case ShaderId::MoeRouteMap:           return {5120u, 256u};
+    case ShaderId::MoeFwhtPre:
+    case ShaderId::MoeFwhtPost:           return {2048u, 128u};
+    case ShaderId::MoeGemv:               return {8256u, 128u};
+    case ShaderId::MoeGemm:               return {20992u, 128u};
+    case ShaderId::MoeWeightedReduce:     return {0u, 256u};
+    case ShaderId::MoeCheckSharedSigns:   return {0u, 128u};
+    case ShaderId::MoeZeroMissing:        return {0u, 256u};
+    default:                              return {0u, 128u};
+    }
+}
+
 void query_physical_device_info(ftq_vulkan_ctx *ctx, const ftq_vulkan_features &enabled_feats) {
     VkPhysicalDeviceProperties props{};
     ctx->vk.vkGetPhysicalDeviceProperties(ctx->physical_device, &props);
@@ -193,6 +244,14 @@ void query_physical_device_info(ftq_vulkan_ctx *ctx, const ftq_vulkan_features &
     ctx->info.is_external = ctx->is_external ? 1u : 0u;
     ctx->info.active_features = enabled_feats;
 
+    ctx->max_workgroup_count[0] = props.limits.maxComputeWorkGroupCount[0];
+    ctx->max_workgroup_count[1] = props.limits.maxComputeWorkGroupCount[1];
+    ctx->max_workgroup_count[2] = props.limits.maxComputeWorkGroupCount[2];
+    ctx->max_compute_wg_invocations = props.limits.maxComputeWorkGroupInvocations;
+
+    const char *nosg_env = std::getenv("FTQ_VULKAN_NO_SUBGROUPS");
+    ctx->env_no_subgroups = (nosg_env != nullptr && nosg_env[0] == '1' && nosg_env[1] == '\0');
+
     // Detect UMA (all memory types are host visible, or integrated GPU with device-local+host-visible heap)
     bool any_dev_only = false;
     for (uint32_t i = 0; i < ctx->mem_props.memoryTypeCount; ++i) {
@@ -204,26 +263,111 @@ void query_physical_device_info(ftq_vulkan_ctx *ctx, const ftq_vulkan_features &
     }
     ctx->info.is_uma = (!any_dev_only || props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 1u : 0u;
 
-    ctx->info.subgroup_size = 32u;
+    ctx->info.subgroup_size = 0u;
+    ctx->min_subgroup_size = 0u;
+    ctx->max_subgroup_size = 0u;
+    ctx->required_subgroup_stages = 0u;
+    ctx->has_subgroup_basic = false;
+    ctx->has_subgroup_vote = false;
+    ctx->has_subgroup_compute_stage = false;
+    ctx->has_compute_full_subgroups = false;
+    ctx->can_require_sg32 = false;
+    ctx->sg32_verified = false;
+
+    bool has_dev_sgc_ext = false;
+    if (props.apiVersion >= VK_API_VERSION_1_3) {
+        has_dev_sgc_ext = true;
+    } else {
+        uint32_t dec = 0u;
+        if (ctx->vk.vkEnumerateDeviceExtensionProperties(ctx->physical_device, nullptr, &dec, nullptr) == VK_SUCCESS && dec > 0u) {
+            std::vector<VkExtensionProperties> dexts(dec);
+            VkResult er = ctx->vk.vkEnumerateDeviceExtensionProperties(ctx->physical_device, nullptr, &dec, dexts.data());
+            if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
+                dexts.resize(dec);
+                has_dev_sgc_ext = has_ext(dexts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            }
+        }
+    }
+
     if (ctx->vk.vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceIDProperties id_props{};
         id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceSubgroupSizeControlProperties sgc_props{};
+        sgc_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         VkPhysicalDeviceSubgroupProperties sg_props{};
         sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
         sg_props.pNext = &id_props;
+        if (has_dev_sgc_ext) {
+            id_props.pNext = &sgc_props;
+        }
         VkPhysicalDeviceProperties2 p2{};
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &sg_props;
         ctx->vk.vkGetPhysicalDeviceProperties2(ctx->physical_device, &p2);
         std::memcpy(ctx->info.device_uuid, id_props.deviceUUID, 16u);
-        if (sg_props.subgroupSize != 0u) {
-            ctx->info.subgroup_size = sg_props.subgroupSize;
-        }
-        // Only advertise subgroup shuffle/arithmetic if hardware also reports the bits
-        if ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u)
+        ctx->info.subgroup_size = sg_props.subgroupSize;
+        ctx->has_subgroup_compute_stage = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+        ctx->has_subgroup_basic = (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0u;
+        ctx->has_subgroup_vote = (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0u;
+
+        // Only advertise subgroup shuffle/arithmetic if hardware also reports the bits and compute stage
+        if (!ctx->has_subgroup_compute_stage || !ctx->has_subgroup_basic ||
+            (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u) {
             ctx->info.active_features.subgroup_shuffle = 0u;
-        if ((sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u)
+        }
+        if (!ctx->has_subgroup_compute_stage || !ctx->has_subgroup_basic ||
+            (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u) {
             ctx->info.active_features.subgroup_arithmetic = 0u;
+        }
+
+        if (has_dev_sgc_ext) {
+            ctx->min_subgroup_size = sgc_props.minSubgroupSize;
+            ctx->max_subgroup_size = sgc_props.maxSubgroupSize;
+            ctx->required_subgroup_stages = sgc_props.requiredSubgroupSizeStages;
+            if (ctx->vk.vkGetPhysicalDeviceFeatures2 && ctx->info.active_features.subgroup_size_control != 0u) {
+                VkPhysicalDeviceSubgroupSizeControlFeatures sgc_f{};
+                sgc_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+                VkPhysicalDeviceFeatures2 f2{};
+                f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                f2.pNext = &sgc_f;
+                ctx->vk.vkGetPhysicalDeviceFeatures2(ctx->physical_device, &f2);
+                if (!sgc_f.subgroupSizeControl) {
+                    ctx->info.active_features.subgroup_size_control = 0u;
+                } else {
+                    ctx->has_compute_full_subgroups = !ctx->is_external && (sgc_f.computeFullSubgroups != VK_FALSE);
+                }
+            } else {
+                ctx->info.active_features.subgroup_size_control = 0u;
+            }
+        } else {
+            ctx->info.active_features.subgroup_size_control = 0u;
+        }
+
+        ctx->can_require_sg32 =
+            (ctx->info.active_features.subgroup_size_control != 0u) &&
+            ctx->has_compute_full_subgroups &&
+            ((ctx->required_subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+            (ctx->min_subgroup_size <= 32u && ctx->max_subgroup_size >= 32u);
+
+        const bool has_sg_ops =
+            ctx->has_subgroup_compute_stage &&
+            ctx->has_subgroup_basic &&
+            (ctx->info.active_features.subgroup_shuffle != 0u) &&
+            (ctx->info.active_features.subgroup_arithmetic != 0u);
+
+        const bool verified_wave32 =
+            ctx->can_require_sg32 ||
+            (ctx->info.subgroup_size == 32u &&
+             ((ctx->min_subgroup_size == 32u && ctx->max_subgroup_size == 32u) ||
+              ctx->info.vendor_id == 0x10DEu ||
+              ctx->info.vendor_id == 0x106Bu));
+
+        ctx->sg32_verified = !ctx->env_no_subgroups && has_sg_ops && verified_wave32;
+    } else {
+        ctx->info.subgroup_size = 0u;
+        ctx->info.active_features.subgroup_shuffle = 0u;
+        ctx->info.active_features.subgroup_arithmetic = 0u;
+        ctx->info.active_features.subgroup_size_control = 0u;
     }
     if (!ctx->vk.vkCmdPushDescriptorSetKHR) {
         ctx->info.active_features.push_descriptor = 0u;
@@ -316,8 +460,37 @@ ftq_status init_layouts_and_cache(ftq_vulkan_ctx *ctx) {
     return FTQ_OK;
 }
 
-void get_spv_code(ShaderId id, const uint32_t **out_words, size_t *out_count) {
+void get_spv_code(ShaderId id, bool use_nosg, const uint32_t **out_words, size_t *out_count) {
     using namespace ftq_vulkan_spv;
+    if (use_nosg) {
+        switch (id) {
+        case ShaderId::Fwht128F32:           *out_words = k_fwht128_nosg_words; *out_count = k_fwht128_nosg_word_count; return;
+        case ShaderId::Fwht128F16:           *out_words = k_fwht128_f16_nosg_words; *out_count = k_fwht128_f16_nosg_word_count; return;
+        case ShaderId::Fwht128ColsF32:       *out_words = k_fwht128_cols_nosg_words; *out_count = k_fwht128_cols_nosg_word_count; return;
+        case ShaderId::Fwht128ColsF16:       *out_words = k_fwht128_cols_f16_nosg_words; *out_count = k_fwht128_cols_f16_nosg_word_count; return;
+        case ShaderId::DecodeF32:            *out_words = k_decode_f32_nosg_words; *out_count = k_decode_f32_nosg_word_count; return;
+        case ShaderId::DecodeF16:            *out_words = k_decode_f16_nosg_words; *out_count = k_decode_f16_nosg_word_count; return;
+        case ShaderId::PrecomputeI8RowParams:*out_words = k_precompute_i8_row_params_nosg_words; *out_count = k_precompute_i8_row_params_nosg_word_count; return;
+        case ShaderId::DecodeI8:             *out_words = k_decode_i8_nosg_words; *out_count = k_decode_i8_nosg_word_count; return;
+        case ShaderId::CheckI8Overflow:      *out_words = k_check_i8_overflow_nosg_words; *out_count = k_check_i8_overflow_nosg_word_count; return;
+        case ShaderId::GetRows:              *out_words = k_get_rows_nosg_words; *out_count = k_get_rows_nosg_word_count; return;
+        case ShaderId::CopyPad2DF32:         *out_words = k_copy_pad_2d_nosg_words; *out_count = k_copy_pad_2d_nosg_word_count; return;
+        case ShaderId::CopyPad2DF16:         *out_words = k_copy_pad_2d_f16_nosg_words; *out_count = k_copy_pad_2d_f16_nosg_word_count; return;
+        case ShaderId::GemvF32:              *out_words = k_gemv_nosg_words; *out_count = k_gemv_nosg_word_count; return;
+        case ShaderId::GemvF16:              *out_words = k_gemv_f16_nosg_words; *out_count = k_gemv_f16_nosg_word_count; return;
+        case ShaderId::GemmTiledF32:         *out_words = k_gemm_tiled_nosg_words; *out_count = k_gemm_tiled_nosg_word_count; return;
+        case ShaderId::Epilogue:             *out_words = k_epilogue_nosg_words; *out_count = k_epilogue_nosg_word_count; return;
+        case ShaderId::MoeRouteMap:          *out_words = k_moe_route_map_nosg_words; *out_count = k_moe_route_map_nosg_word_count; return;
+        case ShaderId::MoeFwhtPre:           *out_words = k_moe_fwht_pre_nosg_words; *out_count = k_moe_fwht_pre_nosg_word_count; return;
+        case ShaderId::MoeFwhtPost:          *out_words = k_moe_fwht_post_nosg_words; *out_count = k_moe_fwht_post_nosg_word_count; return;
+        case ShaderId::MoeGemv:              *out_words = k_moe_gemv_nosg_words; *out_count = k_moe_gemv_nosg_word_count; return;
+        case ShaderId::MoeGemm:              *out_words = k_moe_gemm_nosg_words; *out_count = k_moe_gemm_nosg_word_count; return;
+        case ShaderId::MoeWeightedReduce:    *out_words = k_moe_weighted_reduce_nosg_words; *out_count = k_moe_weighted_reduce_nosg_word_count; return;
+        case ShaderId::MoeCheckSharedSigns:  *out_words = k_moe_check_shared_signs_nosg_words; *out_count = k_moe_check_shared_signs_nosg_word_count; return;
+        case ShaderId::MoeZeroMissing:       *out_words = k_moe_zero_missing_nosg_words; *out_count = k_moe_zero_missing_nosg_word_count; return;
+        default:                             *out_words = nullptr; *out_count = 0; return;
+        }
+    }
     switch (id) {
     case ShaderId::Fwht128F32:           *out_words = k_fwht128_words; *out_count = k_fwht128_word_count; return;
     case ShaderId::Fwht128F16:           *out_words = k_fwht128_f16_words; *out_count = k_fwht128_f16_word_count; return;
@@ -364,17 +537,23 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
 
     uint32_t inst_ver = VK_API_VERSION_1_0;
     if (ctx->vk.vkEnumerateInstanceVersion) {
-        ctx->vk.vkEnumerateInstanceVersion(&inst_ver);
+        if (ctx->vk.vkEnumerateInstanceVersion(&inst_ver) != VK_SUCCESS) {
+            inst_ver = VK_API_VERSION_1_0;
+        }
     }
     if (inst_ver < VK_API_VERSION_1_2) {
         return cleanup(FTQ_ERROR_UNSUPPORTED);
     }
 
     uint32_t ext_count = 0;
-    ctx->vk.vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr);
+    if (ctx->vk.vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, nullptr) != VK_SUCCESS) {
+        return cleanup(FTQ_ERROR_BACKEND);
+    }
     std::vector<VkExtensionProperties> inst_exts(ext_count);
     if (ext_count > 0u) {
-        ctx->vk.vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, inst_exts.data());
+        VkResult er = ctx->vk.vkEnumerateInstanceExtensionProperties(nullptr, &ext_count, inst_exts.data());
+        if (er != VK_SUCCESS && er != VK_INCOMPLETE) return cleanup(FTQ_ERROR_BACKEND);
+        inst_exts.resize(ext_count);
     }
 
     std::vector<const char *> enabled_inst_exts;
@@ -411,10 +590,17 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
     }
 
     uint32_t pd_count = 0;
-    ctx->vk.vkEnumeratePhysicalDevices(ctx->instance, &pd_count, nullptr);
+    if (ctx->vk.vkEnumeratePhysicalDevices(ctx->instance, &pd_count, nullptr) != VK_SUCCESS) {
+        return cleanup(FTQ_ERROR_BACKEND);
+    }
     if (pd_count == 0u) return cleanup(FTQ_ERROR_UNSUPPORTED);
     std::vector<VkPhysicalDevice> pds(pd_count);
-    ctx->vk.vkEnumeratePhysicalDevices(ctx->instance, &pd_count, pds.data());
+    {
+        VkResult pdr = ctx->vk.vkEnumeratePhysicalDevices(ctx->instance, &pd_count, pds.data());
+        if (pdr != VK_SUCCESS && pdr != VK_INCOMPLETE) return cleanup(FTQ_ERROR_BACKEND);
+        pds.resize(pd_count);
+        if (pd_count == 0u) return cleanup(FTQ_ERROR_UNSUPPORTED);
+    }
 
     // Resolve target physical device
     uint8_t env_uuid[16]{};
@@ -428,7 +614,7 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
         } else if (const char *idx_s = std::getenv("FTQ_VULKAN_DEVICE")) {
             char *end = nullptr;
             long v = std::strtol(idx_s, &end, 10);
-            if (!end || *end != '\0' || v < 0 || static_cast<uint32_t>(v) >= pd_count) {
+            if (!end || end == idx_s || *end != '\0' || v < 0 || static_cast<uint32_t>(v) >= pd_count) {
                 return cleanup(FTQ_ERROR_INVALID_ARG);
             }
             device_index = static_cast<int>(v);
@@ -496,10 +682,14 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
 
     // Query device extensions & features
     uint32_t dev_ext_count = 0;
-    ctx->vk.vkEnumerateDeviceExtensionProperties(chosen, nullptr, &dev_ext_count, nullptr);
+    if (ctx->vk.vkEnumerateDeviceExtensionProperties(chosen, nullptr, &dev_ext_count, nullptr) != VK_SUCCESS) {
+        return cleanup(FTQ_ERROR_BACKEND);
+    }
     std::vector<VkExtensionProperties> dev_exts(dev_ext_count);
     if (dev_ext_count > 0u) {
-        ctx->vk.vkEnumerateDeviceExtensionProperties(chosen, nullptr, &dev_ext_count, dev_exts.data());
+        VkResult der = ctx->vk.vkEnumerateDeviceExtensionProperties(chosen, nullptr, &dev_ext_count, dev_exts.data());
+        if (der != VK_SUCCESS && der != VK_INCOMPLETE) return cleanup(FTQ_ERROR_BACKEND);
+        dev_exts.resize(dev_ext_count);
     }
 
     std::vector<const char *> enabled_dev_exts;
@@ -536,9 +726,9 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
         tail = reinterpret_cast<VkBaseOutStructure *>(&cm_feats);
     }
 
-    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sgc_feats{};
-    sgc_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
-    if (ext_sg_ctl) {
+    VkPhysicalDeviceSubgroupSizeControlFeatures sgc_feats{};
+    sgc_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+    if (ext_sg_ctl || chosen_props.apiVersion >= VK_API_VERSION_1_3) {
         tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&sgc_feats);
         tail = reinterpret_cast<VkBaseOutStructure *>(&sgc_feats);
     }
@@ -552,20 +742,64 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
         ctx->vk.vkGetPhysicalDeviceFeatures(chosen, &feats2.features);
     }
 
+    // Minimal required device feature chain (leave unrelated features like robustBufferAccess disabled)
+    VkPhysicalDeviceVulkan11Features en_vk11{};
+    en_vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    en_vk11.storageBuffer16BitAccess = vk11.storageBuffer16BitAccess;
+    VkPhysicalDeviceVulkan12Features en_vk12{};
+    en_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    en_vk12.shaderFloat16 = vk12.shaderFloat16;
+    en_vk12.shaderInt8 = vk12.shaderInt8;
+    en_vk12.storageBuffer8BitAccess = vk12.storageBuffer8BitAccess;
+    en_vk12.vulkanMemoryModel = vk12.vulkanMemoryModel;
+    en_vk11.pNext = &en_vk12;
+    VkBaseOutStructure *en_tail = reinterpret_cast<VkBaseOutStructure *>(&en_vk12);
+
+    VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR en_idp{};
+    en_idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+    if (ext_idp) {
+        en_idp.shaderIntegerDotProduct = idp_feats.shaderIntegerDotProduct;
+        en_tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&en_idp);
+        en_tail = reinterpret_cast<VkBaseOutStructure *>(&en_idp);
+    }
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm{};
+    en_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    if (ext_coopmat) {
+        en_cm.cooperativeMatrix = cm_feats.cooperativeMatrix;
+        en_tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&en_cm);
+        en_tail = reinterpret_cast<VkBaseOutStructure *>(&en_cm);
+    }
+
+    VkPhysicalDeviceSubgroupSizeControlFeatures en_sgc{};
+    en_sgc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+    if (ext_sg_ctl || chosen_props.apiVersion >= VK_API_VERSION_1_3) {
+        en_sgc.subgroupSizeControl = sgc_feats.subgroupSizeControl;
+        en_sgc.computeFullSubgroups = sgc_feats.computeFullSubgroups;
+        en_tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&en_sgc);
+        en_tail = reinterpret_cast<VkBaseOutStructure *>(&en_sgc);
+    }
+
+    VkPhysicalDeviceFeatures2 en_feats2{};
+    en_feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    en_feats2.features.shaderInt64 = feats2.features.shaderInt64;
+    en_feats2.pNext = &en_vk11;
+
     ftq_vulkan_features enabled_feats;
     ftq_vulkan_features_init(&enabled_feats);
-    enabled_feats.shader_float16 = vk12.shaderFloat16 ? 1u : 0u;
-    enabled_feats.shader_int8 = vk12.shaderInt8 ? 1u : 0u;
-    enabled_feats.storage_buffer_16bit = vk11.storageBuffer16BitAccess ? 1u : 0u;
-    enabled_feats.storage_buffer_8bit = vk12.storageBuffer8BitAccess ? 1u : 0u;
+    enabled_feats.shader_float16 = en_vk12.shaderFloat16 ? 1u : 0u;
+    enabled_feats.shader_int8 = en_vk12.shaderInt8 ? 1u : 0u;
+    enabled_feats.storage_buffer_16bit = en_vk11.storageBuffer16BitAccess ? 1u : 0u;
+    enabled_feats.storage_buffer_8bit = en_vk12.storageBuffer8BitAccess ? 1u : 0u;
     enabled_feats.subgroup_shuffle = 1u;
     enabled_feats.subgroup_arithmetic = 1u;
-    enabled_feats.subgroup_size_control = (ext_sg_ctl && sgc_feats.subgroupSizeControl) ? 1u : 0u;
+    enabled_feats.subgroup_size_control =
+        ((ext_sg_ctl || chosen_props.apiVersion >= VK_API_VERSION_1_3) && en_sgc.subgroupSizeControl) ? 1u : 0u;
     enabled_feats.push_descriptor = ext_push_desc ? 1u : 0u;
-    enabled_feats.integer_dot_product = (ext_idp && idp_feats.shaderIntegerDotProduct) ? 1u : 0u;
-    enabled_feats.cooperative_matrix = (ext_coopmat && cm_feats.cooperativeMatrix) ? 1u : 0u;
-    enabled_feats.vulkan_memory_model = vk12.vulkanMemoryModel ? 1u : 0u;
-    enabled_feats.shader_int64 = feats2.features.shaderInt64 ? 1u : 0u;
+    enabled_feats.integer_dot_product = (ext_idp && en_idp.shaderIntegerDotProduct) ? 1u : 0u;
+    enabled_feats.cooperative_matrix = (ext_coopmat && en_cm.cooperativeMatrix) ? 1u : 0u;
+    enabled_feats.vulkan_memory_model = en_vk12.vulkanMemoryModel ? 1u : 0u;
+    enabled_feats.shader_int64 = en_feats2.features.shaderInt64 ? 1u : 0u;
 
     float qprio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -576,7 +810,7 @@ ftq_status create_standalone_context(int device_index, const uint8_t *req_uuid, 
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = &feats2;
+    dci.pNext = &en_feats2;
     dci.queueCreateInfoCount = 1u;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
@@ -682,6 +916,93 @@ ftq_status alloc_buffer(ftq_vulkan_ctx *ctx, VkDeviceSize bytes, VkBufferUsageFl
     return FTQ_OK;
 }
 
+static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
+    if (!ctx || ctx->device == VK_NULL_HANDLE) return true;
+    bool all_reclaimed = true;
+    auto it = ctx->pending_sync_submissions.begin();
+    while (it != ctx->pending_sync_submissions.end()) {
+        bool completed = false;
+        if (it->fence != VK_NULL_HANDLE && ctx->vk.vkWaitForFences) {
+            const VkResult fr = ctx->vk.vkWaitForFences(ctx->device, 1u, &it->fence, VK_TRUE, 0u);
+            if (fr == VK_SUCCESS || fr == VK_ERROR_DEVICE_LOST) {
+                completed = true;
+            }
+        }
+        if (!completed && destroying) {
+            const VkResult qr = (ctx->compute_queue != VK_NULL_HANDLE && ctx->vk.vkQueueWaitIdle)
+                ? ctx->vk.vkQueueWaitIdle(ctx->compute_queue)
+                : VK_ERROR_UNKNOWN;
+            VkResult dr = VK_ERROR_UNKNOWN;
+            if (qr != VK_SUCCESS && qr != VK_ERROR_DEVICE_LOST && ctx->vk.vkDeviceWaitIdle) {
+                dr = ctx->vk.vkDeviceWaitIdle(ctx->device);
+            }
+            if (qr == VK_SUCCESS || qr == VK_ERROR_DEVICE_LOST ||
+                dr == VK_SUCCESS || dr == VK_ERROR_DEVICE_LOST) {
+                completed = true;
+            }
+        }
+        if (completed) {
+            if (it->held_encoder) {
+                ftq_vulkan_encoder_retire(it->held_encoder);
+                ftq_vulkan_encoder_destroy(it->held_encoder);
+                it->held_encoder = nullptr;
+            }
+            if (it->cmd != VK_NULL_HANDLE && ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->vk.vkFreeCommandBuffers) {
+                ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &it->cmd);
+                it->cmd = VK_NULL_HANDLE;
+            }
+            it->held_buffers.clear();
+            if (it->fence != VK_NULL_HANDLE && ctx->vk.vkDestroyFence) {
+                ctx->vk.vkDestroyFence(ctx->device, it->fence, nullptr);
+                it->fence = VK_NULL_HANDLE;
+            }
+            it = ctx->pending_sync_submissions.erase(it);
+        } else if (destroying) {
+            all_reclaimed = false;
+            for (auto &b : it->held_buffers) {
+                b.detach();
+            }
+            it->held_buffers.clear();
+            it->held_encoder = nullptr;
+            it->cmd = VK_NULL_HANDLE;
+            it->fence = VK_NULL_HANDLE;
+            it = ctx->pending_sync_submissions.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return all_reclaimed;
+}
+
+static ftq_status submit_sync_and_wait(ftq_vulkan_ctx *ctx, VkCommandBuffer cmd,
+                                       VkFence *out_pending_fence = nullptr) {
+    if (out_pending_fence) *out_pending_fence = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+    if (ctx->vk.vkCreateFence(ctx->device, &fci, nullptr, &fence) != VK_SUCCESS || fence == VK_NULL_HANDLE) {
+        return FTQ_ERROR_BACKEND;
+    }
+    ftq_status st = FTQ_OK;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &cmd, 0u, nullptr};
+    if (ctx->vk.vkQueueSubmit(ctx->compute_queue, 1u, &si, fence) != VK_SUCCESS) {
+        st = FTQ_ERROR_BACKEND;
+    } else if (ctx->vk.vkWaitForFences(ctx->device, 1u, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        st = FTQ_ERROR_BACKEND;
+        const VkResult qr = ctx->vk.vkQueueWaitIdle ? ctx->vk.vkQueueWaitIdle(ctx->compute_queue) : VK_ERROR_UNKNOWN;
+        VkResult dr = VK_ERROR_UNKNOWN;
+        if (qr != VK_SUCCESS && qr != VK_ERROR_DEVICE_LOST && ctx->vk.vkDeviceWaitIdle) {
+            dr = ctx->vk.vkDeviceWaitIdle(ctx->device);
+        }
+        if (qr != VK_SUCCESS && qr != VK_ERROR_DEVICE_LOST &&
+            dr != VK_SUCCESS && dr != VK_ERROR_DEVICE_LOST) {
+            if (out_pending_fence) *out_pending_fence = fence;
+            return st;
+        }
+    }
+    ctx->vk.vkDestroyFence(ctx->device, fence, nullptr);
+    return st;
+}
+
 ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDeviceSize bytes,
                                    VkBufferUsageFlags usage, VulkanBuffer &out_buf) {
     if (!ctx || !src || bytes == 0u) return FTQ_ERROR_INVALID_ARG;
@@ -711,6 +1032,7 @@ ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDevic
         false, out_buf));
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
+    reclaim_pending_sync(ctx, false);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -718,28 +1040,54 @@ ftq_status upload_to_device_buffer(ftq_vulkan_ctx *ctx, const void *src, VkDevic
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1u;
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
+        out_buf.release();
         return FTQ_ERROR_BACKEND;
     }
 
+    ftq_status st = FTQ_OK;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    ctx->vk.vkBeginCommandBuffer(cmd, &bi);
-    VkBufferCopy region{0u, 0u, bytes};
-    ctx->vk.vkCmdCopyBuffer(cmd, staging.buffer, out_buf.buffer, 1u, &region);
-    ctx->vk.vkEndCommandBuffer(cmd);
-
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
-    ctx->vk.vkCreateFence(ctx->device, &fci, nullptr, &fence);
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &cmd, 0u, nullptr};
-    VkResult sr = ctx->vk.vkQueueSubmit(ctx->compute_queue, 1u, &si, fence);
-    if (sr == VK_SUCCESS) {
-        ctx->vk.vkWaitForFences(ctx->device, 1u, &fence, VK_TRUE, UINT64_MAX);
+    if (ctx->vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        st = FTQ_ERROR_BACKEND;
+    } else {
+        VkBufferCopy region{0u, 0u, bytes};
+        ctx->vk.vkCmdCopyBuffer(cmd, staging.buffer, out_buf.buffer, 1u, &region);
+        VkBufferMemoryBarrier bmb{};
+        bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bmb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.buffer = out_buf.buffer;
+        bmb.offset = 0u;
+        bmb.size = bytes;
+        ctx->vk.vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, nullptr, 1u, &bmb, 0u, nullptr);
+        if (ctx->vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            st = FTQ_ERROR_BACKEND;
+        }
     }
-    ctx->vk.vkDestroyFence(ctx->device, fence, nullptr);
+
+    VkFence pending_fence = VK_NULL_HANDLE;
+    if (st == FTQ_OK) {
+        st = submit_sync_and_wait(ctx, cmd, &pending_fence);
+    }
+    if (pending_fence != VK_NULL_HANDLE) {
+        PendingSyncSubmission pending;
+        pending.fence = pending_fence;
+        pending.cmd = cmd;
+        pending.held_buffers.push_back(std::move(staging));
+        pending.held_buffers.push_back(std::move(out_buf));
+        ctx->pending_sync_submissions.push_back(std::move(pending));
+        return st;
+    }
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
-    return (sr == VK_SUCCESS) ? FTQ_OK : FTQ_ERROR_BACKEND;
+    if (st != FTQ_OK) out_buf.release();
+    return st;
 }
 
 ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &src_buf,
@@ -761,6 +1109,7 @@ ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &
         true, staging));
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
+    reclaim_pending_sync(ctx, false);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -770,23 +1119,64 @@ ftq_status download_from_device_buffer(ftq_vulkan_ctx *ctx, const VulkanBuffer &
     if (ctx->vk.vkAllocateCommandBuffers(ctx->device, &cbai, &cmd) != VK_SUCCESS) {
         return FTQ_ERROR_BACKEND;
     }
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-    ctx->vk.vkBeginCommandBuffer(cmd, &bi);
-    VkBufferCopy region{offset, 0u, bytes};
-    ctx->vk.vkCmdCopyBuffer(cmd, src_buf.buffer, staging.buffer, 1u, &region);
-    ctx->vk.vkEndCommandBuffer(cmd);
 
-    VkFence fence = VK_NULL_HANDLE;
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
-    ctx->vk.vkCreateFence(ctx->device, &fci, nullptr, &fence);
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &cmd, 0u, nullptr};
-    VkResult sr = ctx->vk.vkQueueSubmit(ctx->compute_queue, 1u, &si, fence);
-    if (sr == VK_SUCCESS) {
-        ctx->vk.vkWaitForFences(ctx->device, 1u, &fence, VK_TRUE, UINT64_MAX);
+    ftq_status st = FTQ_OK;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    if (ctx->vk.vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        st = FTQ_ERROR_BACKEND;
+    } else {
+        VkBufferMemoryBarrier pre_bmb{};
+        pre_bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        pre_bmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_bmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        pre_bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_bmb.buffer = src_buf.buffer;
+        pre_bmb.offset = offset;
+        pre_bmb.size = bytes;
+        ctx->vk.vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 0u, nullptr, 1u, &pre_bmb, 0u, nullptr);
+
+        VkBufferCopy region{offset, 0u, bytes};
+        ctx->vk.vkCmdCopyBuffer(cmd, src_buf.buffer, staging.buffer, 1u, &region);
+
+        VkBufferMemoryBarrier post_bmb{};
+        post_bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        post_bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        post_bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_bmb.buffer = staging.buffer;
+        post_bmb.offset = 0u;
+        post_bmb.size = bytes;
+        ctx->vk.vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            0u, 0u, nullptr, 1u, &post_bmb, 0u, nullptr);
+
+        if (ctx->vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+            st = FTQ_ERROR_BACKEND;
+        }
     }
-    ctx->vk.vkDestroyFence(ctx->device, fence, nullptr);
+
+    if (st == FTQ_OK) {
+        VkFence pending_fence = VK_NULL_HANDLE;
+        st = submit_sync_and_wait(ctx, cmd, &pending_fence);
+        if (pending_fence != VK_NULL_HANDLE) {
+            PendingSyncSubmission pending;
+            pending.fence = pending_fence;
+            pending.cmd = cmd;
+            pending.held_buffers.push_back(std::move(staging));
+            ctx->pending_sync_submissions.push_back(std::move(pending));
+            return st;
+        }
+    }
     ctx->vk.vkFreeCommandBuffers(ctx->device, ctx->sync_cmd_pool, 1u, &cmd);
-    if (sr != VK_SUCCESS) return FTQ_ERROR_BACKEND;
+    if (st != FTQ_OK) return st;
 
     std::memcpy(dst, staging.mapped, static_cast<size_t>(bytes));
     return FTQ_OK;
@@ -803,7 +1193,7 @@ ftq_status make_ssbo_binding(const ftq_vulkan_ctx *ctx, ftq_vulkan_buffer buf,
     if (required_bytes > buf.size) {
         return FTQ_ERROR_BUFFER_TOO_SMALL;
     }
-    uint64_t align = std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 1u);
+    uint64_t align = std::max<uint64_t>(ctx->info.min_storage_buffer_offset_alignment, 4u);
     uint64_t aligned_off = (buf.offset / align) * align;
     uint64_t delta = buf.offset - aligned_off;
     uint64_t span = (required_bytes > 0u ? required_bytes : buf.size) + delta;
@@ -861,8 +1251,44 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
     size_t sid = static_cast<size_t>(shader);
     if (sid >= static_cast<size_t>(ShaderId::Count)) return FTQ_ERROR_INVALID_ARG;
 
+    ShaderResourceReq req = shader_resource_req(shader);
+    if (req.shared_bytes > ctx->info.max_compute_shared_memory_size ||
+        req.local_invocations > ctx->max_compute_wg_invocations) {
+        return FTQ_ERROR_UNSUPPORTED;
+    }
+
+    bool use_nosg = false;
+    VkPipelineShaderStageCreateFlags stage_flags = 0u;
+    bool attach_req_sg32 = false;
+    if (shader_uses_subgroups(shader)) {
+        const bool want_sg = (n_spec > 0u && spec_vals && spec_vals[0] != 0u);
+        if (!want_sg || ctx->env_no_subgroups) {
+            use_nosg = true;
+        } else {
+            bool caps_ok = ctx->has_subgroup_compute_stage &&
+                           ctx->has_subgroup_basic &&
+                           (ctx->info.active_features.subgroup_shuffle != 0u) &&
+                           ((shader == ShaderId::CheckI8Overflow)
+                                ? ctx->has_subgroup_vote
+                                : (ctx->info.active_features.subgroup_arithmetic != 0u));
+            if (!caps_ok || !ctx->sg32_verified) {
+                return FTQ_ERROR_UNSUPPORTED;
+            }
+            if (ctx->can_require_sg32) {
+                stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+                attach_req_sg32 = true;
+            } else if (ctx->info.active_features.subgroup_size_control != 0u && ctx->has_compute_full_subgroups) {
+                stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            }
+        }
+    }
+
     PipelineKey key{};
     key.shader_id = static_cast<uint32_t>(shader);
+    key.layout_kind = static_cast<uint32_t>(layout_kind);
+    key.n_spec = n_spec;
+    key.stage_flags = static_cast<uint32_t>(stage_flags) | (attach_req_sg32 ? 0x80000000u : 0u);
+    key.use_nosg = use_nosg ? 1u : 0u;
     if (n_spec > 0u) key.spec0 = spec_vals[0];
     if (n_spec > 1u) key.spec1 = spec_vals[1];
     if (n_spec > 2u) key.spec2 = spec_vals[2];
@@ -880,16 +1306,17 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
         return FTQ_OK;
     }
 
-    if (ctx->modules[sid] == VK_NULL_HANDLE) {
+    const size_t mod_idx = use_nosg ? 1u : 0u;
+    if (ctx->modules[sid][mod_idx] == VK_NULL_HANDLE) {
         const uint32_t *words = nullptr;
         size_t word_count = 0;
-        get_spv_code(shader, &words, &word_count);
+        get_spv_code(shader, use_nosg, &words, &word_count);
         if (!words || word_count == 0u) return FTQ_ERROR_UNSUPPORTED;
         VkShaderModuleCreateInfo sm_ci{};
         sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         sm_ci.codeSize = word_count * sizeof(uint32_t);
         sm_ci.pCode = words;
-        if (ctx->vk.vkCreateShaderModule(ctx->device, &sm_ci, nullptr, &ctx->modules[sid]) != VK_SUCCESS) {
+        if (ctx->vk.vkCreateShaderModule(ctx->device, &sm_ci, nullptr, &ctx->modules[sid][mod_idx]) != VK_SUCCESS) {
             return FTQ_ERROR_BACKEND;
         }
     }
@@ -908,11 +1335,17 @@ ftq_status get_pipeline(ftq_vulkan_ctx *ctx, ShaderId shader, LayoutKind layout_
     spec_info.dataSize = n_spec * sizeof(uint32_t);
     spec_info.pData = data;
 
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg_ci{};
+    req_sg_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    req_sg_ci.requiredSubgroupSize = 32u;
+
     VkComputePipelineCreateInfo cp_ci{};
     cp_ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cp_ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp_ci.stage.pNext = attach_req_sg32 ? &req_sg_ci : nullptr;
+    cp_ci.stage.flags = stage_flags;
     cp_ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cp_ci.stage.module = ctx->modules[sid];
+    cp_ci.stage.module = ctx->modules[sid][mod_idx];
     cp_ci.stage.pName = "main";
     cp_ci.stage.pSpecializationInfo = (n_spec > 0u) ? &spec_info : nullptr;
     cp_ci.layout = pl;
@@ -937,6 +1370,7 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
     FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encoder_create(ctx, &enc));
 
     std::lock_guard<std::mutex> qlock(ctx->queue_mu);
+    reclaim_pending_sync(ctx, false);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -966,17 +1400,15 @@ ftq_status run_sync_encode(ftq_vulkan_ctx *ctx, SyncEncodeFn fn, void *user) {
     }
 
     if (st == FTQ_OK) {
-        VkFence fence = VK_NULL_HANDLE;
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
-        if (ctx->vk.vkCreateFence(ctx->device, &fci, nullptr, &fence) != VK_SUCCESS) {
-            st = FTQ_ERROR_BACKEND;
-        } else {
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0u, nullptr, nullptr, 1u, &cmd, 0u, nullptr};
-            if (ctx->vk.vkQueueSubmit(ctx->compute_queue, 1u, &si, fence) != VK_SUCCESS ||
-                ctx->vk.vkWaitForFences(ctx->device, 1u, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-                st = FTQ_ERROR_BACKEND;
-            }
-            ctx->vk.vkDestroyFence(ctx->device, fence, nullptr);
+        VkFence pending_fence = VK_NULL_HANDLE;
+        st = submit_sync_and_wait(ctx, cmd, &pending_fence);
+        if (pending_fence != VK_NULL_HANDLE) {
+            PendingSyncSubmission pending;
+            pending.fence = pending_fence;
+            pending.cmd = cmd;
+            pending.held_encoder = enc;
+            ctx->pending_sync_submissions.push_back(std::move(pending));
+            return st;
         }
     }
 
@@ -1024,8 +1456,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
         return FTQ_ERROR_UNSUPPORTED;
     }
     if (desc->flags != FTQ_VULKAN_EXTERNAL_DEFAULT) return FTQ_ERROR_UNSUPPORTED;
-    if (desc->enabled_features.struct_size < sizeof(ftq_vulkan_features) ||
-        desc->enabled_features.struct_size > 4096u ||
+    if (desc->enabled_features.struct_size != sizeof(ftq_vulkan_features) ||
         desc->enabled_features.abi_version != FTQ_VULKAN_ABI_VERSION) {
         return FTQ_ERROR_ABI_MISMATCH;
     }
@@ -1064,7 +1495,88 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
         return cleanup(FTQ_ERROR_UNSUPPORTED);
     }
 
-    query_physical_device_info(ctx, desc->enabled_features);
+    // Validate queue_family_index (< queue family count and supports compute)
+    {
+        uint32_t qf_count = 0u;
+        ctx->vk.vkGetPhysicalDeviceQueueFamilyProperties(ctx->physical_device, &qf_count, nullptr);
+        if (desc->queue_family_index >= qf_count) {
+            return cleanup(FTQ_ERROR_INVALID_ARG);
+        }
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        ctx->vk.vkGetPhysicalDeviceQueueFamilyProperties(ctx->physical_device, &qf_count, qfs.data());
+        if ((qfs[desc->queue_family_index].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0u) {
+            return cleanup(FTQ_ERROR_INVALID_ARG);
+        }
+    }
+
+    // Intersect caller-declared enabled_features with hardware physical device features
+    ftq_vulkan_features eff_feats = desc->enabled_features;
+    if (ctx->vk.vkGetPhysicalDeviceFeatures2) {
+        uint32_t dec = 0u;
+        std::vector<VkExtensionProperties> dexts;
+        if (ctx->vk.vkEnumerateDeviceExtensionProperties(ctx->physical_device, nullptr, &dec, nullptr) == VK_SUCCESS && dec > 0u) {
+            dexts.resize(dec);
+            VkResult der = ctx->vk.vkEnumerateDeviceExtensionProperties(ctx->physical_device, nullptr, &dec, dexts.data());
+            if (der == VK_SUCCESS || der == VK_INCOMPLETE) {
+                dexts.resize(dec);
+            } else {
+                dexts.clear();
+            }
+        }
+        const bool has_idp = has_ext(dexts, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) ||
+                             props.apiVersion >= VK_API_VERSION_1_3;
+        const bool has_cm  = has_ext(dexts, "VK_KHR_cooperative_matrix");
+        const bool has_sgc = has_ext(dexts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) ||
+                             props.apiVersion >= VK_API_VERSION_1_3;
+
+        VkPhysicalDeviceVulkan11Features vk11{};
+        vk11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        VkPhysicalDeviceVulkan12Features vk12{};
+        vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        vk11.pNext = &vk12;
+        VkBaseOutStructure *tail = reinterpret_cast<VkBaseOutStructure *>(&vk12);
+
+        VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR idp_f{};
+        idp_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+        if (has_idp) {
+            tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&idp_f);
+            tail = reinterpret_cast<VkBaseOutStructure *>(&idp_f);
+        }
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_f{};
+        cm_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        if (has_cm) {
+            tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&cm_f);
+            tail = reinterpret_cast<VkBaseOutStructure *>(&cm_f);
+        }
+        VkPhysicalDeviceSubgroupSizeControlFeatures sgc_f{};
+        sgc_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        if (has_sgc) {
+            tail->pNext = reinterpret_cast<VkBaseOutStructure *>(&sgc_f);
+            tail = reinterpret_cast<VkBaseOutStructure *>(&sgc_f);
+        }
+
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &vk11;
+        ctx->vk.vkGetPhysicalDeviceFeatures2(ctx->physical_device, &f2);
+
+        if (!vk12.shaderFloat16) eff_feats.shader_float16 = 0u;
+        if (!vk12.shaderInt8) eff_feats.shader_int8 = 0u;
+        if (!vk11.storageBuffer16BitAccess) eff_feats.storage_buffer_16bit = 0u;
+        if (!vk12.storageBuffer8BitAccess) eff_feats.storage_buffer_8bit = 0u;
+        if (!has_sgc || !sgc_f.subgroupSizeControl) eff_feats.subgroup_size_control = 0u;
+        if (!has_idp || !idp_f.shaderIntegerDotProduct) eff_feats.integer_dot_product = 0u;
+        if (!has_cm || !cm_f.cooperativeMatrix) eff_feats.cooperative_matrix = 0u;
+        if (!vk12.vulkanMemoryModel) eff_feats.vulkan_memory_model = 0u;
+        if (!f2.features.shaderInt64) eff_feats.shader_int64 = 0u;
+    } else if (ctx->vk.vkGetPhysicalDeviceFeatures) {
+        VkPhysicalDeviceFeatures f1{};
+        ctx->vk.vkGetPhysicalDeviceFeatures(ctx->physical_device, &f1);
+        if (!f1.shaderInt64) eff_feats.shader_int64 = 0u;
+        eff_feats.subgroup_size_control = 0u;
+    }
+
+    query_physical_device_info(ctx, eff_feats);
 
     if (ctx->compute_queue != VK_NULL_HANDLE) {
         VkCommandPoolCreateInfo cp_ci{};
@@ -1072,7 +1584,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
         cp_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
         cp_ci.queueFamilyIndex = ctx->queue_family_index;
         if (ctx->vk.vkCreateCommandPool(ctx->device, &cp_ci, nullptr, &ctx->sync_cmd_pool) != VK_SUCCESS) {
-            ctx->sync_cmd_pool = VK_NULL_HANDLE;
+            return cleanup(FTQ_ERROR_BACKEND);
         }
     }
 
@@ -1087,6 +1599,11 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_create_with_device(const ftq_vulkan_externa
 FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
     if (!ctx) return;
     if (ctx->device != VK_NULL_HANDLE) {
+        bool sync_reclaimed = true;
+        {
+            std::lock_guard<std::mutex> qlock(ctx->queue_mu);
+            sync_reclaimed = reclaim_pending_sync(ctx, true);
+        }
         ctx->builtin_lut_buf.release();
         ctx->dummy_buf.release();
         for (auto &kv : ctx->pipelines) {
@@ -1095,10 +1612,12 @@ FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
             }
         }
         ctx->pipelines.clear();
-        for (VkShaderModule &m : ctx->modules) {
-            if (m != VK_NULL_HANDLE) {
-                ctx->vk.vkDestroyShaderModule(ctx->device, m, nullptr);
-                m = VK_NULL_HANDLE;
+        for (auto &pair_mod : ctx->modules) {
+            for (VkShaderModule &m : pair_mod) {
+                if (m != VK_NULL_HANDLE) {
+                    ctx->vk.vkDestroyShaderModule(ctx->device, m, nullptr);
+                    m = VK_NULL_HANDLE;
+                }
             }
         }
         if (ctx->pipe_cache != VK_NULL_HANDLE) {
@@ -1110,7 +1629,9 @@ FTQ_VULKAN_API void ftq_vulkan_destroy(ftq_vulkan_ctx *ctx) {
         if (ctx->dsl_core8 != VK_NULL_HANDLE) ctx->vk.vkDestroyDescriptorSetLayout(ctx->device, ctx->dsl_core8, nullptr);
         if (ctx->dsl_ext12 != VK_NULL_HANDLE) ctx->vk.vkDestroyDescriptorSetLayout(ctx->device, ctx->dsl_ext12, nullptr);
         if (ctx->sync_cmd_pool != VK_NULL_HANDLE) {
-            ctx->vk.vkDestroyCommandPool(ctx->device, ctx->sync_cmd_pool, nullptr);
+            if (sync_reclaimed) {
+                ctx->vk.vkDestroyCommandPool(ctx->device, ctx->sync_cmd_pool, nullptr);
+            }
             ctx->sync_cmd_pool = VK_NULL_HANDLE;
         }
         if (ctx->owns_device && ctx->vk.vkDestroyDevice) {

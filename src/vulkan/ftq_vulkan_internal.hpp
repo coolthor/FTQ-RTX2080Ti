@@ -61,7 +61,6 @@ enum class LayoutKind : uint32_t {
 };
 
 struct VkDispatch {
-    void *lib_handle = nullptr;
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr   vkGetDeviceProcAddr   = nullptr;
 
@@ -125,6 +124,7 @@ struct VkDispatch {
     PFN_vkResetFences                  vkResetFences                  = nullptr;
     PFN_vkQueueSubmit                  vkQueueSubmit                  = nullptr;
     PFN_vkQueueWaitIdle                vkQueueWaitIdle                = nullptr;
+    PFN_vkDeviceWaitIdle               vkDeviceWaitIdle               = nullptr;
     PFN_vkCmdBindPipeline              vkCmdBindPipeline              = nullptr;
     PFN_vkCmdBindDescriptorSets        vkCmdBindDescriptorSets        = nullptr;
     PFN_vkCmdPushConstants             vkCmdPushConstants             = nullptr;
@@ -170,20 +170,43 @@ struct VulkanBuffer {
     }
     ~VulkanBuffer() { release(); }
 
+    void detach() noexcept {
+        owner = nullptr;
+        buffer = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        size = 0;
+        mapped = nullptr;
+        device_local = false;
+        host_visible = false;
+    }
+
     void release();
 };
 
+struct PendingSyncSubmission {
+    VkFence                   fence = VK_NULL_HANDLE;
+    VkCommandBuffer           cmd   = VK_NULL_HANDLE;
+    std::vector<VulkanBuffer> held_buffers;
+    ftq_vulkan_encoder       *held_encoder = nullptr;
+};
+
 struct PipelineKey {
-    uint32_t shader_id = 0;
-    uint32_t spec0     = 0;
-    uint32_t spec1     = 0;
-    uint32_t spec2     = 0;
-    uint32_t spec3     = 0;
-    uint32_t spec4     = 0;
-    uint32_t spec5     = 0;
+    uint32_t shader_id   = 0;
+    uint32_t layout_kind = 0;
+    uint32_t n_spec      = 0;
+    uint32_t stage_flags = 0;
+    uint32_t use_nosg    = 0;
+    uint32_t spec0       = 0;
+    uint32_t spec1       = 0;
+    uint32_t spec2       = 0;
+    uint32_t spec3       = 0;
+    uint32_t spec4       = 0;
+    uint32_t spec5       = 0;
 
     bool operator==(const PipelineKey &o) const {
-        return shader_id == o.shader_id && spec0 == o.spec0 && spec1 == o.spec1 &&
+        return shader_id == o.shader_id && layout_kind == o.layout_kind &&
+               n_spec == o.n_spec && stage_flags == o.stage_flags &&
+               use_nosg == o.use_nosg && spec0 == o.spec0 && spec1 == o.spec1 &&
                spec2 == o.spec2 && spec3 == o.spec3 && spec4 == o.spec4 && spec5 == o.spec5;
     }
 };
@@ -194,6 +217,10 @@ struct PipelineKeyHash {
         auto mix = [&](uint32_t v) {
             h ^= std::hash<uint32_t>{}(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         };
+        mix(k.layout_kind);
+        mix(k.n_spec);
+        mix(k.stage_flags);
+        mix(k.use_nosg);
         mix(k.spec0);
         mix(k.spec1);
         mix(k.spec2);
@@ -213,12 +240,6 @@ struct PipelineBundle {
 struct SsboBinding {
     VkDescriptorBufferInfo info{};
     uint32_t               byte_delta = 0;
-};
-
-struct I8RowParamsCache {
-    std::atomic<bool> ready{false};
-    std::mutex        mu;
-    VulkanBuffer      buf;
 };
 
 enum I8GridMode : uint32_t {
@@ -258,7 +279,7 @@ struct GpuMoeSlotMeta {
     uint32_t signs_out_byte_off;
     uint32_t row_meta_byte_off;
     uint32_t rows;
-    uint32_t cols;
+    uint32_t blob_end_words;
     uint32_t pr;
     uint32_t pc;
     uint32_t meta_flags;       // [15:0]=fmt.flags, [19:16]=lut_kind, [23:20]=scale_kind, [31]=valid
@@ -277,6 +298,18 @@ inline ftq_status check_blob_dst_overlap_vk(const ftq_vulkan_buffer &blob_buf,
         return FTQ_ERROR_INVALID_ARG;
     }
     return FTQ_OK;
+}
+
+inline bool safe_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0ull && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+inline bool safe_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) return false;
+    *out = a + b;
+    return true;
 }
 
 uint32_t builtin_lut_u32_offset(uint8_t lut_kind);
@@ -298,9 +331,24 @@ struct ftq_vulkan_ctx {
     ftq_vulkan_device_info               info{};
     VkPhysicalDeviceMemoryProperties     mem_props{};
 
+    // Private hardware limits & subgroup verification state (C11 ABI preserved)
+    uint32_t           max_workgroup_count[3]{65535u, 65535u, 65535u};
+    uint32_t           max_compute_wg_invocations  = 128u;
+    uint32_t           min_subgroup_size           = 0u;
+    uint32_t           max_subgroup_size           = 0u;
+    VkShaderStageFlags required_subgroup_stages    = 0u;
+    bool               has_subgroup_basic          = false;
+    bool               has_subgroup_vote           = false;
+    bool               has_subgroup_compute_stage  = false;
+    bool               has_compute_full_subgroups  = false;
+    bool               can_require_sg32            = false;
+    bool               sg32_verified               = false;
+    bool               env_no_subgroups            = false;
+
     // Standalone queue/submit synchronization
-    std::mutex      queue_mu;
-    VkCommandPool   sync_cmd_pool = VK_NULL_HANDLE;
+    std::mutex                                          queue_mu;
+    VkCommandPool                                       sync_cmd_pool = VK_NULL_HANDLE;
+    std::vector<ftq_vulkan_internal::PendingSyncSubmission> pending_sync_submissions;
 
     // Built-in LUT GPU buffer (all 4 half2 LUTs packed, 12288 B, host-visible so external never submits)
     ftq_vulkan_internal::VulkanBuffer builtin_lut_buf;
@@ -314,7 +362,7 @@ struct ftq_vulkan_ctx {
     VkPipelineLayout                                                             pl_core8   = VK_NULL_HANDLE;
     VkPipelineLayout                                                             pl_ext12   = VK_NULL_HANDLE;
     VkPipelineCache                                                              pipe_cache = VK_NULL_HANDLE;
-    VkShaderModule                                                               modules[(size_t)ftq_vulkan_internal::ShaderId::Count]{};
+    VkShaderModule                                                               modules[(size_t)ftq_vulkan_internal::ShaderId::Count][2]{};
     std::unordered_map<ftq_vulkan_internal::PipelineKey, VkPipeline, ftq_vulkan_internal::PipelineKeyHash> pipelines;
 };
 
@@ -361,11 +409,6 @@ struct ftq_vulkan_tensor {
     bool     has_actual_i8_overflow    = false;
     bool     w8a8_eligible             = false;
     bool     fp16_mma_safe             = false;
-
-    // Tiny host-visible-coherent per-tile-row eligibility buffer (4B per tile-row) for mixed var-rate dequant_i8
-    ftq_vulkan_internal::VulkanBuffer tile_row_i8_eligible_buf;
-    // Cached per-row I8RowParam buffers for [0]=logical, [1]=padded
-    std::shared_ptr<ftq_vulkan_internal::I8RowParamsCache> i8_params[2];
 };
 
 struct ftq_vulkan_moe_table {
@@ -378,9 +421,9 @@ struct ftq_vulkan_moe_table {
     ftq_vulkan_buffer blob_buf{};
     // Host-visible-coherent array of GPU slot descriptors + W8A8/rot flags
     ftq_vulkan_internal::VulkanBuffer slot_meta_buf;
-    std::vector<uint8_t>              slot_valid;
-    std::vector<uint64_t>             slot_blob_offsets;
-    std::vector<uint64_t>             slot_blob_bytes;
+    std::unique_ptr<uint8_t[]>        slot_valid;
+    std::unique_ptr<uint64_t[]>       slot_blob_offsets;
+    std::unique_ptr<uint64_t[]>       slot_blob_bytes;
     bool              w8a8_eligible = false;
     bool              shared_rot_in = false;
     bool              shared_rot_out = false;
@@ -396,6 +439,7 @@ struct ftq_vulkan_encoder {
     // Optional caller-provided scratch buffer
     ftq_vulkan_buffer user_scratch{};
     VkDeviceSize      user_scratch_cursor = 0;
+    bool              user_scratch_needs_barrier = false;
 
     // Internal scratch pool (kept alive until retire())
     std::vector<ftq_vulkan_internal::VulkanBuffer> used_scratches;
@@ -411,9 +455,11 @@ struct ftq_vulkan_encoder {
 namespace ftq_vulkan_internal {
 
 inline bool use_sg32_vk(const ftq_vulkan_ctx *ctx) {
-    return ctx->info.subgroup_size == 32u &&
-           ctx->info.active_features.subgroup_shuffle &&
-           ctx->info.active_features.subgroup_arithmetic;
+    return ctx && ctx->sg32_verified;
+}
+
+inline bool use_sg32_vote_vk(const ftq_vulkan_ctx *ctx) {
+    return ctx && ctx->sg32_verified && ctx->has_subgroup_vote;
 }
 
 ftq_status encoder_checkout_scratch(ftq_vulkan_encoder *enc, VkDeviceSize bytes, VkDeviceSize align,
@@ -445,17 +491,18 @@ ftq_status validate_vk_bias_spec(
 ftq_status encode_vk_copy_pad_2d(
     ftq_vulkan_encoder *enc, ftq_vulkan_buffer src, uint32_t src_stride_elems,
     ftq_vulkan_buffer dst, uint32_t dst_stride_elems,
-    uint32_t copy_cols, uint32_t dst_cols, uint32_t n_rows, bool is_f16);
+    uint32_t copy_cols, uint32_t dst_cols, uint32_t n_rows,
+    bool src_is_f16, bool dst_is_f16);
 ftq_status encode_vk_epilogue_dispatch(
     ftq_vulkan_encoder *enc, const ftq_epilogue_desc *ep,
     bool is_moe, uint32_t out_rows, uint32_t n_tokens, uint32_t top_k,
     uint32_t n_slots, uint32_t n_logical,
-    ftq_vulkan_buffer y_up, uint32_t up_row_s, uint32_t up_tok_s,
-    ftq_vulkan_buffer y_gate, uint32_t gate_row_s, uint32_t gate_tok_s,
+    ftq_vulkan_buffer y_up, uint32_t up_row_s, uint32_t up_tok_s, uint64_t up_span,
+    ftq_vulkan_buffer y_gate, uint32_t gate_row_s, uint32_t gate_tok_s, uint64_t gate_span,
     const ResolvedVkBias &bias, const ResolvedVkBias &gbias,
-    ftq_vulkan_buffer ids, uint32_t ids_slot_s, uint32_t ids_tok_s,
-    ftq_vulkan_buffer e2s, ftq_vulkan_buffer slot_meta,
-    ftq_vulkan_buffer y_out, uint32_t out_row_s, uint32_t out_tok_s);
+    ftq_vulkan_buffer ids, uint32_t ids_slot_s, uint32_t ids_tok_s, uint64_t ids_span,
+    ftq_vulkan_buffer e2s, uint64_t e2s_span, ftq_vulkan_buffer slot_meta,
+    ftq_vulkan_buffer y_out, uint32_t out_row_s, uint32_t out_tok_s, uint64_t out_span);
 
 } // namespace ftq_vulkan_internal
 

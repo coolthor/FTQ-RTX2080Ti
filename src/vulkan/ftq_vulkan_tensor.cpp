@@ -17,7 +17,8 @@ bool check_fp16_mma_safe_host(const ftq_internal::PairLutF32 &lut, const ftq_for
         max_lut = std::max(max_lut, std::max(std::fabs(lut.a[i]), std::fabs(lut.b[i])));
     }
     if (max_lut > 65504.0f) return false;
-    if ((fmt.flags & FTQ_FLAG_VAR_RATE) && row_meta) {
+    if ((fmt.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+        if (!row_meta) return false;
         for (uint32_t r = 0u; r < nr; ++r) {
             ftq_rate_spec rs{};
             if (ftq_rate_info(row_meta[r].rate_q3, &rs) != FTQ_OK) return false;
@@ -109,9 +110,6 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
         t->static_fine_delta = 0.0f;
     }
 
-    t->i8_params[0] = std::make_shared<I8RowParamsCache>();
-    t->i8_params[1] = std::make_shared<I8RowParamsCache>();
-
     // Determine W8A8 / INT8 eligibility & FP16 safety
     const uint32_t nr = (t->is_row_tile) ? t->fmt.rows : (t->pr / 16u);
     if (!t->is_custom_lut || custom_lut != nullptr) {
@@ -147,89 +145,116 @@ ftq_status populate_tensor_metadata(ftq_vulkan_ctx *ctx, ftq_vulkan_tensor *t,
                 }
                 t->i8_grid_mode = (n_elig == 0u) ? i8_grid_none_eligible
                                                  : (n_elig == nr ? i8_grid_all_eligible : i8_grid_mixed);
+            } else {
+                t->i8_grid_mode = i8_grid_none_eligible;
             }
         }
     } else {
         // Custom LUT embedded in GPU blob (no host copy available without readback):
-        // stay safe (assume FP32 unless verified; precompute_i8_row_params handles INT8 on GPU).
+        // stay safe for FP16; compute static INT8 grid eligibility from hdr64, conservative on VAR_RATE.
         t->fp16_mma_safe = false;
         if (!t->is_row_tile && ftq_internal::is_lut_int8(layout.fmt.lut_kind)) {
-            t->i8_grid_mode = t->is_var_rate ? i8_grid_mixed : i8_grid_all_eligible;
-            t->may_have_i8_grid_overflow = true;
+            if (!t->is_var_rate) {
+                int hs = 0;
+                bool elig = ftq_internal::is_tile_row_i8_grid_eligible(
+                    layout.fmt.lut_kind, rs.fine_bits, t->static_fine_delta, &hs);
+                t->i8_grid_mode = elig ? i8_grid_all_eligible : i8_grid_none_eligible;
+                t->may_have_i8_grid_overflow = elig && (rs.fine_bits > 0u);
+            } else {
+                t->i8_grid_mode = i8_grid_none_eligible;
+            }
         }
     }
 
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
-    if (t->i8_grid_mode == i8_grid_all_eligible && t->may_have_i8_grid_overflow &&
-        ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->compute_queue != VK_NULL_HANDLE && !ctx->is_external) {
-        // Run overflow probe on GPU for standalone tensors
-        VulkanBuffer ovf_buf;
-        FTQ_VK_RETURN_IF_ERR(alloc_buffer(
-            ctx, sizeof(uint32_t),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            true, ovf_buf));
-        *static_cast<uint32_t *>(ovf_buf.mapped) = 0u;
+    if (t->i8_grid_mode == i8_grid_all_eligible && t->may_have_i8_grid_overflow) {
+        if (ctx->sync_cmd_pool != VK_NULL_HANDLE && ctx->compute_queue != VK_NULL_HANDLE && !ctx->is_external) {
+            // Run overflow probe on GPU for standalone tensors
+            VulkanBuffer ovf_buf;
+            FTQ_VK_RETURN_IF_ERR(alloc_buffer(
+                ctx, sizeof(uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                true, ovf_buf));
+            *static_cast<uint32_t *>(ovf_buf.mapped) = 0u;
 
-        struct ProbeArgs {
-            ftq_vulkan_tensor *t;
-            VkBuffer ovf_buf;
-        } args{t, ovf_buf.buffer};
+            struct ProbeArgs {
+                ftq_vulkan_tensor *t;
+                VkBuffer ovf_buf;
+            } args{t, ovf_buf.buffer};
 
-        ftq_status pst = run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
-            auto *a = static_cast<ProbeArgs *>(u);
-            ftq_vulkan_tensor *wt = a->t;
-            ftq_vulkan_ctx *c = wt->owner;
-            SsboBinding b_blob{}, b_lut{}, b_ovf{};
-            FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(c, wt->blob_buf, wt->blob_buf.size, 4u, &b_blob));
-            if (wt->is_custom_lut) {
-                b_lut = b_blob;
-            } else {
+            ftq_status pst = run_sync_encode(ctx, [](ftq_vulkan_encoder *enc, void *u) -> ftq_status {
+                auto *a = static_cast<ProbeArgs *>(u);
+                ftq_vulkan_tensor *wt = a->t;
+                ftq_vulkan_ctx *c = wt->owner;
+                SsboBinding b_blob{}, b_lut{}, b_ovf{};
+                FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(c, wt->blob_buf, wt->blob_buf.size, 4u, &b_blob));
+                if (wt->is_custom_lut) {
+                    b_lut = b_blob;
+                } else {
+                    FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
+                        c, ftq_vulkan_buffer_make(c->builtin_lut_buf.buffer, 0u, c->builtin_lut_buf.size),
+                        c->builtin_lut_buf.size, 4u, &b_lut));
+                }
                 FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
-                    c, ftq_vulkan_buffer_make(c->builtin_lut_buf.buffer, 0u, c->builtin_lut_buf.size),
-                    c->builtin_lut_buf.size, 4u, &b_lut));
-            }
-            FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
-                c, ftq_vulkan_buffer_make(a->ovf_buf, 0u, sizeof(uint32_t)), sizeof(uint32_t), 4u, &b_ovf));
-            VkDescriptorBufferInfo binds[3] = {b_blob.info, b_lut.info, b_ovf.info};
-            uint32_t spec = (c->info.subgroup_size == 32u && c->info.active_features.subgroup_shuffle) ? 1u : 0u;
-            struct Push {
-                uint32_t payload_byte_off;
-                uint32_t lut_byte_off;
-                uint32_t row_meta_byte_off;
-                uint32_t ovf_rows;
-                uint32_t ovf_cols;
-                uint32_t padded_tiles_per_row;
-                uint32_t flags;
-                uint32_t static_nc;
-                uint32_t static_fb;
-                float    static_fine_delta;
-                uint32_t lut_shift;
-                uint32_t lut_mask;
-                uint32_t lut_kind;
-            } push{};
-            push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->payload_rel_off);
-            push.lut_byte_off = wt->is_custom_lut
-                ? (b_blob.byte_delta + static_cast<uint32_t>(wt->lut_rel_off))
-                : builtin_lut_u32_offset(wt->fmt.lut_kind);
-            push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->row_meta_rel_off);
-            push.ovf_rows = wt->has_rot_out ? wt->pr : wt->fmt.rows;
-            push.ovf_cols = wt->has_rot_in ? wt->pc : wt->fmt.cols;
-            push.padded_tiles_per_row = wt->pc / 16u;
-            push.flags = wt->fmt.flags;
-            push.static_nc = wt->static_nc;
-            push.static_fb = wt->static_fb;
-            push.static_fine_delta = wt->static_fine_delta;
-            push.lut_shift = wt->lut_shift;
-            push.lut_mask = wt->lut_mask;
-            push.lut_kind = wt->fmt.lut_kind;
-            return encoder_bind_and_dispatch(
-                enc, ShaderId::CheckI8Overflow, LayoutKind::Core8,
-                &spec, 1u, binds, 3u, &push, sizeof(push), wt->pr / 16u, 1u, 1u);
-        }, &args);
-        if (pst != FTQ_OK) return pst;
-        t->has_actual_i8_overflow = (*static_cast<const uint32_t *>(ovf_buf.mapped) != 0u);
+                    c, ftq_vulkan_buffer_make(a->ovf_buf, 0u, sizeof(uint32_t)), sizeof(uint32_t), 4u, &b_ovf));
+                VkDescriptorBufferInfo binds[3] = {b_blob.info, b_lut.info, b_ovf.info};
+                uint32_t spec = use_sg32_vote_vk(c) ? 1u : 0u;
+                struct Push {
+                    uint32_t payload_byte_off;
+                    uint32_t lut_byte_off;
+                    uint32_t row_meta_byte_off;
+                    uint32_t ovf_rows;
+                    uint32_t ovf_cols;
+                    uint32_t padded_tiles_per_row;
+                    uint32_t flags;
+                    uint32_t static_nc;
+                    uint32_t static_fb;
+                    float    static_fine_delta;
+                    uint32_t lut_shift;
+                    uint32_t lut_mask;
+                    uint32_t lut_kind;
+                    uint32_t blob_words;
+                } push{};
+                static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "CheckI8Overflow push");
+                push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->payload_rel_off);
+                push.lut_byte_off = wt->is_custom_lut
+                    ? (b_blob.byte_delta + static_cast<uint32_t>(wt->lut_rel_off))
+                    : builtin_lut_u32_offset(wt->fmt.lut_kind);
+                push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(wt->row_meta_rel_off);
+                push.ovf_rows = wt->has_rot_out ? wt->pr : wt->fmt.rows;
+                push.ovf_cols = wt->has_rot_in ? wt->pc : wt->fmt.cols;
+                push.padded_tiles_per_row = wt->pc / 16u;
+                push.flags = wt->fmt.flags;
+                push.static_nc = wt->static_nc;
+                push.static_fb = wt->static_fb;
+                push.static_fine_delta = wt->static_fine_delta;
+                push.lut_shift = wt->lut_shift;
+                push.lut_mask = wt->lut_mask;
+                push.lut_kind = wt->fmt.lut_kind;
+                push.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
+                uint32_t gx = std::min(wt->pr / 16u, c->max_workgroup_count[0]);
+                FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
+                    enc, ShaderId::CheckI8Overflow, LayoutKind::Core8,
+                    &spec, 1u, binds, 3u, &push, sizeof(push), gx, 1u, 1u));
+                VkMemoryBarrier hmb{};
+                hmb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                hmb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                hmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                c->vk.vkCmdPipelineBarrier(
+                    enc->cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    0u, 1u, &hmb, 0u, nullptr, 0u, nullptr);
+                return FTQ_OK;
+            }, &args);
+            if (pst != FTQ_OK) return pst;
+            t->has_actual_i8_overflow = (*static_cast<const uint32_t *>(ovf_buf.mapped) != 0u);
+        } else {
+            // Probe could not run (e.g., external context); remain conservative.
+            t->has_actual_i8_overflow = true;
+        }
     }
 #endif
 
@@ -250,18 +275,20 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_create(ftq_vulkan_ctx *ctx, const ft
     uint64_t blob_bytes = 0u;
     FTQ_VK_RETURN_IF_ERR(ftq_blob_size(host_tensor, &blob_bytes));
     if (blob_bytes > ctx->info.max_storage_buffer_range) return FTQ_ERROR_BAD_SHAPE;
+    if (blob_bytes > uint64_t(SIZE_MAX)) return FTQ_ERROR_OUT_OF_MEMORY;
 
-    std::vector<uint8_t> blob(static_cast<size_t>(blob_bytes));
+    std::unique_ptr<uint8_t[]> blob(new (std::nothrow) uint8_t[static_cast<size_t>(blob_bytes)]);
+    if (!blob) return FTQ_ERROR_OUT_OF_MEMORY;
     uint64_t written = 0u;
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.data(), blob_bytes, &written));
+    FTQ_VK_RETURN_IF_ERR(ftq_blob_write(host_tensor, blob.get(), blob_bytes, &written));
     ftq_blob_layout layout{};
-    FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.data(), written, &layout));
+    FTQ_VK_RETURN_IF_ERR(ftq_blob_parse_header_bounded(blob.get(), written, &layout));
 
     ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
     if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
 
     ftq_status st = upload_to_device_buffer(
-        ctx, blob.data(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
+        ctx, blob.get(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
     if (st != FTQ_OK) {
         delete t;
         return st;
@@ -310,7 +337,6 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_from_blob_buffer(ftq_vulkan_ctx *ctx
 FTQ_VULKAN_API void ftq_vulkan_tensor_destroy(ftq_vulkan_tensor *tensor) {
     if (!tensor) return;
     tensor->owned_blob.release();
-    tensor->tile_row_i8_eligible_buf.release();
     delete tensor;
 }
 

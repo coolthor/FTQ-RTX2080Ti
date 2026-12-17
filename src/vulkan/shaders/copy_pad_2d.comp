@@ -25,8 +25,9 @@ layout(push_constant) uniform Push {
 
 void main() {
     uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.y;
-    if (row >= pc.n_rows || col >= pc.dst_cols) return;
-    float v = (col < pc.copy_cols) ? src_data[pc.src_off_elems + row * pc.src_stride_elems + col] : 0.0;
-    dst_data[pc.dst_off_elems + row * pc.dst_stride_elems + col] = v;
+    if (col >= pc.dst_cols) return;
+    for (uint row = gl_WorkGroupID.y; row < pc.n_rows; row += gl_NumWorkGroups.y) {
+        float v = (col < pc.copy_cols) ? src_data[pc.src_off_elems + row * pc.src_stride_elems + col] : 0.0;
+        dst_data[pc.dst_off_elems + row * pc.dst_stride_elems + col] = v;
+    }
 }

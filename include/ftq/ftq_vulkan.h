@@ -102,7 +102,10 @@ static inline void ftq_vulkan_features_init(ftq_vulkan_features *f) {
 
 /* External Vulkan device descriptor for zero-copy, zero-sync embedding (e.g. llama.cpp ggml-vulkan).
  * When created via ftq_vulkan_create_with_device(), FTQ never calls vkQueueSubmit, vkQueueWaitIdle,
- * or vkDeviceWaitIdle internally during async encode or tensor/table wrapping. */
+ * or vkDeviceWaitIdle internally during async encode or tensor/table wrapping.
+ * If compute_queue != VK_NULL_HANDLE and the caller invokes synchronous convenience APIs or
+ * ftq_vulkan_tensor_create(), the caller must externally serialize any concurrent submissions on
+ * compute_queue; command buffers passed to ftq_vulkan_encoder_begin() must belong to queue_family_index. */
 typedef struct ftq_vulkan_external_device_desc {
     uint32_t                  struct_size;
     uint32_t                  abi_version;
@@ -145,6 +148,14 @@ typedef struct ftq_vulkan_device_info {
     ftq_vulkan_features active_features;
 } ftq_vulkan_device_info;
 
+static inline void ftq_vulkan_device_info_init(ftq_vulkan_device_info *info) {
+    if (!info) return;
+    uint8_t *p = (uint8_t *)info;
+    for (size_t i = 0; i < sizeof(*info); ++i) p[i] = 0;
+    info->struct_size = (uint32_t)sizeof(*info);
+    info->abi_version = FTQ_VULKAN_ABI_VERSION;
+}
+
 /* ---------- Context Management ---------- */
 
 /* Create a standalone Vulkan context.
@@ -154,6 +165,8 @@ FTQ_VULKAN_API ftq_status  ftq_vulkan_create(int device_index, ftq_vulkan_ctx **
 FTQ_VULKAN_API ftq_status  ftq_vulkan_create_by_uuid(const uint8_t device_uuid[16], ftq_vulkan_ctx **out_ctx);
 FTQ_VULKAN_API ftq_status  ftq_vulkan_create_with_device(const ftq_vulkan_external_device_desc *desc,
                                                          ftq_vulkan_ctx **out_ctx);
+/* Destroy ctx. Does NOT wait for GPU completion; all tensors, MoE tables, and encoders
+ * created from ctx must be destroyed before calling ftq_vulkan_destroy(ctx). */
 FTQ_VULKAN_API void        ftq_vulkan_destroy(ftq_vulkan_ctx *ctx);
 FTQ_VULKAN_API const char *ftq_vulkan_device_name(const ftq_vulkan_ctx *ctx);
 FTQ_VULKAN_API ftq_status  ftq_vulkan_get_device_info(const ftq_vulkan_ctx *ctx,
@@ -163,7 +176,12 @@ FTQ_VULKAN_API ftq_status  ftq_vulkan_get_device_info(const ftq_vulkan_ctx *ctx,
 
 /* Create/destroy an encoder holding per-recording descriptor arena and scratch allocations.
  * An encoder records into one caller VkCommandBuffer between begin() and end(), and keeps
- * temporary descriptors/scratch alive until retire() is called after GPU completion. */
+ * temporary descriptors/scratch alive until retire() is called after ALL GPU work recorded
+ * since the previous retire() has completed execution.
+ * Async encode calls emit barriers between their own internal stages, but callers are
+ * responsible for barriers before the first / between successive encode calls.
+ * When set_scratch() is called, scratch.offset must be aligned to max(min_align, 16), and
+ * repeated set_scratch() calls in the same recording must not alias active prior slices. */
 FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_create(ftq_vulkan_ctx *ctx, ftq_vulkan_encoder **out_enc);
 FTQ_VULKAN_API void       ftq_vulkan_encoder_destroy(ftq_vulkan_encoder *enc);
 FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_begin(ftq_vulkan_encoder *enc, VkCommandBuffer cmd_buf);
@@ -171,7 +189,8 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_set_scratch(ftq_vulkan_encoder *enc
 FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_end(ftq_vulkan_encoder *enc);
 FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_retire(ftq_vulkan_encoder *enc);
 
-/* Query upper-bound scratch workspace bytes & alignment for async encode calls. */
+/* Query upper-bound scratch workspace bytes & alignment for async encode calls.
+ * Note: FTQ_VULKAN_OP_MOE_GEMM returns FTQ_ERROR_UNSUPPORTED; use ftq_vulkan_moe_workspace_size(). */
 FTQ_VULKAN_API ftq_status ftq_vulkan_workspace_size(const ftq_vulkan_ctx *ctx, uint32_t op,
                                                     const ftq_vulkan_tensor *w, uint32_t batch,
                                                     uint32_t flags, size_t *out_bytes, size_t *out_align);
@@ -197,7 +216,9 @@ FTQ_VULKAN_API int        ftq_vulkan_tensor_is_w8a8_eligible(const ftq_vulkan_te
 
 /* Immutable MoE table borrowing n_slots .ftq blobs inside one caller VkBuffer slice.
  * host_headers64: n_slots * 64 consecutive header bytes on host.
- * blob_stride_bytes == 0: sequential tight blobs; > 0: >= 64, 8B-aligned fixed stride. */
+ * blob_stride_bytes == 0: sequential tight blobs; > 0: >= 64, 8B-aligned fixed stride.
+ * Note: on external contexts with n_slots > 1, shared_rot_in/out conservatively report 0
+ * because table creation never submits GPU work on external contexts. */
 FTQ_VULKAN_API ftq_status ftq_vulkan_moe_table_from_blob_buffer(ftq_vulkan_ctx *ctx,
                                                                 uint32_t n_slots,
                                                                 const uint8_t *host_headers64,

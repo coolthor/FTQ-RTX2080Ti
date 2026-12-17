@@ -35,9 +35,11 @@ layout(push_constant) uniform Push {
     uint lut_shift;
     uint lut_mask;
     uint lut_kind;
+    uint blob_words;
 } pc;
 
 shared uint sm_lut_h2[1024];
+shared uint sm_any;
 
 #include "common/ftq_tile_decode.glsl"
 #include "common/ftq_lut_load.glsl"
@@ -46,54 +48,68 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint tr = gl_WorkGroupID.x;
 
     ftq_load_lut_h2_to_smem(tid, 256u, pc.flags, pc.lut_kind,
                             pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
 
-    uint nc = pc.static_nc;
-    uint fb = pc.static_fb;
-    float fine_delta = pc.static_fine_delta;
-    uint row_word_off = 0u;
-    if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
-        ftq_read_row_meta(pc.row_meta_byte_off, tr, row_word_off, fine_delta, nc, fb);
-        row_word_off += (pc.payload_byte_off >> 2u);
-    } else {
-        uint stride_w = (nc >> 1u) + 8u * fb;
-        row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.padded_tiles_per_row * stride_w;
-    }
-    uint stride_words = (nc >> 1u) + 8u * fb;
+    uint total_tr = (pc.ovf_rows + 15u) >> 4u;
     uint valid_tiles = (pc.ovf_cols + 15u) >> 4u;
     uint r = lane & 15u;
     uint half_sg = 2u * sg + (lane >> 4u);
-    bool row_valid = (tr * 16u + r) < pc.ovf_rows;
+    uint n_iters = (valid_tiles + 15u) >> 4u;
     bool local_ovf = false;
 
-    uint n_iters = (valid_tiles + 15u) >> 4u;
-    for (uint it = 0u; it < n_iters; ++it) {
-        uint tc = it * 16u + half_sg;
-        bool tile_valid = (tc < valid_tiles);
-        uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
-        vec2 pairs[8];
-        ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
-                                       pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
-        if (tile_valid && row_valid) {
-            uint col_base = tc * 16u;
-            for (uint p = 0u; p < 8u; ++p) {
-                uint c0 = col_base + 2u * p;
-                if (c0 < pc.ovf_cols) {
-                    float q0 = roundEven(pairs[p].x * 64.0);
-                    if (q0 < -127.0 || q0 > 127.0) local_ovf = true;
-                }
-                if (c0 + 1u < pc.ovf_cols) {
-                    float q1 = roundEven(pairs[p].y * 64.0);
-                    if (q1 < -127.0 || q1 > 127.0) local_ovf = true;
+    for (uint tr = gl_WorkGroupID.x; tr < total_tr; tr += gl_NumWorkGroups.x) {
+        uint nc = pc.static_nc;
+        uint fb = pc.static_fb;
+        float fine_delta = pc.static_fine_delta;
+        uint row_word_off = 0u;
+        bool row_meta_valid = true;
+        if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+            ftq_read_row_meta_checked(pc.blob_words, pc.row_meta_byte_off, pc.payload_byte_off >> 2u,
+                                      tr, valid_tiles, row_word_off, fine_delta, nc, fb, row_meta_valid);
+        } else {
+            uint stride_w = (nc >> 1u) + 8u * fb;
+            row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.padded_tiles_per_row * stride_w;
+        }
+        uint stride_words = (nc >> 1u) + 8u * fb;
+        bool row_valid = row_meta_valid && ((tr * 16u + r) < pc.ovf_rows);
+
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint tc = it * 16u + half_sg;
+            bool tile_valid = row_meta_valid && (tc < valid_tiles);
+            uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+            vec2 pairs[8];
+            ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
+                                           pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+            if (tile_valid && row_valid) {
+                uint col_base = tc * 16u;
+                for (uint p = 0u; p < 8u; ++p) {
+                    uint c0 = col_base + 2u * p;
+                    if (c0 < pc.ovf_cols) {
+                        float q0 = roundEven(pairs[p].x * 64.0);
+                        if (q0 < -127.0 || q0 > 127.0) local_ovf = true;
+                    }
+                    if (c0 + 1u < pc.ovf_cols) {
+                        float q1 = roundEven(pairs[p].y * 64.0);
+                        if (q1 < -127.0 || q1 > 127.0) local_ovf = true;
+                    }
                 }
             }
         }
     }
 
+#ifndef FTQ_NO_SUBGROUP
     if (subgroupAny(local_ovf) && subgroupElect()) {
         atomicOr(out_ovf[0], 1u);
     }
+#else
+    if (tid == 0u) sm_any = 0u;
+    barrier();
+    if (local_ovf) atomicOr(sm_any, 1u);
+    barrier();
+    if (tid == 0u && sm_any != 0u) {
+        atomicOr(out_ovf[0], 1u);
+    }
+#endif
 }

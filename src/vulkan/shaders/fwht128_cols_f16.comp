@@ -35,8 +35,8 @@ layout(push_constant) uniform Push {
     uint dst_stride_elems;
 } pc;
 
-shared float sm[32][129];
-shared float sm_fwht[8][128];
+shared float sm[16][129];
+shared float sm_fwht[4][128];
 
 #include "common/ftq_fwht.glsl"
 
@@ -52,44 +52,55 @@ void main() {
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint row_base = gl_WorkGroupID.x * 128u;
-    uint col_base = gl_WorkGroupID.y * 32u;
-
-    if (col_base + lane < pc.pc_cols) {
-        for (uint r = sg; r < 128u; r += 4u) {
-            sm[lane][r] = src[pc.src_off_elems + (row_base + r) * pc.pc_cols + col_base + lane];
-        }
-    }
-    barrier();
+    uint c_ld = tid & 15u;
+    uint r_off = tid >> 4u;
 
     vec4 sign;
     for (uint j = 0u; j < 4u; ++j) {
         sign[j] = load_out_sign(row_base + lane + 32u * j);
     }
+    uvec4 sign_mask = mix(uvec4(0u), uvec4(0x80000000u), lessThan(sign, vec4(0.0)));
 
-    for (uint k = 0u; k < 8u; ++k) {
-        uint c = 8u * sg + k;
-        bool active_c = (col_base + c < pc.pc_cols);
-        vec4 v = active_c ? vec4(sm[c][lane], sm[c][lane + 32u], sm[c][lane + 64u], sm[c][lane + 96u]) : vec4(0.0);
-        if (SPEC_SUBGROUP32 != 0u) {
-            v = fwht128_step_subgroup32(v, lane);
-        } else {
-            v = fwht128_step_smem(v, sg, lane);
-        }
-        if (active_c) {
-            v *= sign;
-            sm[c][lane]       = v.x;
-            sm[c][lane + 32u] = v.y;
-            sm[c][lane + 64u] = v.z;
-            sm[c][lane + 96u] = v.w;
-        }
-    }
-    barrier();
+    uint total_y = (pc.pc_cols + 15u) >> 4u;
+    for (uint y_grp = gl_WorkGroupID.y; y_grp < total_y; y_grp += gl_NumWorkGroups.y) {
+        uint col_base = y_grp * 16u;
 
-    uint col = col_base + lane;
-    if (col < pc.out_cols) {
-        uint max_r = (pc.out_rows > row_base) ? min(128u, pc.out_rows - row_base) : 0u;
-        for (uint r = sg; r < max_r; r += 4u) {
-            dst[pc.dst_off_elems + (row_base + r) * pc.dst_stride_elems + col] = float16_t(sm[lane][r]);
+        if (col_base + c_ld < pc.pc_cols) {
+            for (uint r = r_off; r < 128u; r += 8u) {
+                sm[c_ld][r] = src[pc.src_off_elems + (row_base + r) * pc.pc_cols + col_base + c_ld];
+            }
         }
+        barrier();
+
+        for (uint k = 0u; k < 4u; ++k) {
+            uint c = 4u * sg + k;
+            bool active_c = (col_base + c < pc.pc_cols);
+            vec4 v = active_c ? vec4(sm[c][lane], sm[c][lane + 32u], sm[c][lane + 64u], sm[c][lane + 96u]) : vec4(0.0);
+#ifndef FTQ_NO_SUBGROUP
+            if (SPEC_SUBGROUP32 != 0u) {
+                v = fwht128_step_subgroup32(v, lane);
+            } else
+#endif
+            {
+                v = fwht128_step_smem(v, sg, lane);
+            }
+            if (active_c) {
+                v = uintBitsToFloat(floatBitsToUint(v) ^ sign_mask);
+                sm[c][lane]       = v.x;
+                sm[c][lane + 32u] = v.y;
+                sm[c][lane + 64u] = v.z;
+                sm[c][lane + 96u] = v.w;
+            }
+        }
+        barrier();
+
+        uint col = col_base + c_ld;
+        if (col < pc.out_cols) {
+            uint max_r = (pc.out_rows > row_base) ? min(128u, pc.out_rows - row_base) : 0u;
+            for (uint r = r_off; r < max_r; r += 8u) {
+                dst[pc.dst_off_elems + (row_base + r) * pc.dst_stride_elems + col] = float16_t(sm[c_ld][r]);
+            }
+        }
+        barrier();
     }
 }

@@ -3,6 +3,7 @@
 
 #include "test_common.hpp"
 #include "ftq/ftq_vulkan.h"
+#include "../../src/vulkan/ftq_vulkan_internal.hpp"
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -124,6 +125,56 @@ uint32_t find_host_mem(const VkPhysicalDeviceMemoryProperties &mp, uint32_t bits
         if ((bits & (1u << i)) != 0u && (mp.memoryTypes[i].propertyFlags & req) == req) return i;
     }
     return UINT32_MAX;
+}
+
+struct GemmMockHooks {
+    uint32_t override_max_wg_y   = 0u;
+    uint32_t override_shared_mem = 0u;
+    uint32_t override_max_ssbo   = 0u;
+    PFN_vkGetPhysicalDeviceProperties  real_get_props  = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 real_get_props2 = nullptr;
+};
+
+thread_local GemmMockHooks *g_gemm_mock = nullptr;
+
+struct GemmMockScope {
+    explicit GemmMockScope(GemmMockHooks *h) { g_gemm_mock = h; }
+    ~GemmMockScope() { g_gemm_mock = nullptr; }
+};
+
+VKAPI_ATTR void VKAPI_CALL gemm_mock_get_pd_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties *props) {
+    if (g_gemm_mock && g_gemm_mock->real_get_props) g_gemm_mock->real_get_props(pd, props);
+    else vkGetPhysicalDeviceProperties(pd, props);
+    if (g_gemm_mock && props) {
+        if (g_gemm_mock->override_max_wg_y > 0u) props->limits.maxComputeWorkGroupCount[1] = g_gemm_mock->override_max_wg_y;
+        if (g_gemm_mock->override_shared_mem > 0u) props->limits.maxComputeSharedMemorySize = g_gemm_mock->override_shared_mem;
+        if (g_gemm_mock->override_max_ssbo > 0u) props->limits.maxStorageBufferRange = g_gemm_mock->override_max_ssbo;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL gemm_mock_get_pd_props2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *props2) {
+    if (g_gemm_mock && g_gemm_mock->real_get_props2) g_gemm_mock->real_get_props2(pd, props2);
+    else vkGetPhysicalDeviceProperties2(pd, props2);
+    if (g_gemm_mock && props2) {
+        if (g_gemm_mock->override_max_wg_y > 0u) props2->properties.limits.maxComputeWorkGroupCount[1] = g_gemm_mock->override_max_wg_y;
+        if (g_gemm_mock->override_shared_mem > 0u) props2->properties.limits.maxComputeSharedMemorySize = g_gemm_mock->override_shared_mem;
+        if (g_gemm_mock->override_max_ssbo > 0u) props2->properties.limits.maxStorageBufferRange = g_gemm_mock->override_max_ssbo;
+    }
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL gemm_mock_gipa(VkInstance inst, const char *name) {
+    if (g_gemm_mock && name) {
+        if (std::strcmp(name, "vkGetPhysicalDeviceProperties") == 0) {
+            g_gemm_mock->real_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(vkGetInstanceProcAddr(inst, name));
+            if (g_gemm_mock->real_get_props) return reinterpret_cast<PFN_vkVoidFunction>(gemm_mock_get_pd_props);
+        }
+        if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0 ||
+            std::strcmp(name, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+            g_gemm_mock->real_get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(vkGetInstanceProcAddr(inst, name));
+            if (g_gemm_mock->real_get_props2) return reinterpret_cast<PFN_vkVoidFunction>(gemm_mock_get_pd_props2);
+        }
+    }
+    return vkGetInstanceProcAddr(inst, name);
 }
 
 struct VkHostEnv {
@@ -253,7 +304,7 @@ struct VkHostEnv {
         ed.device = dev;
         ed.compute_queue = queue;
         ed.queue_family_index = qfi;
-        ed.get_instance_proc_addr = vkGetInstanceProcAddr;
+        ed.get_instance_proc_addr = g_gemm_mock ? gemm_mock_gipa : vkGetInstanceProcAddr;
         ed.get_device_proc_addr = vkGetDeviceProcAddr;
         ed.enabled_features.shader_float16 = en12.shaderFloat16;
         ed.enabled_features.shader_int8 = en12.shaderInt8;
@@ -327,6 +378,202 @@ struct VkHostEnv {
         return true;
     }
 };
+
+int test_vk03_gemm_large_rows_and_clamped_wg(ftq_vulkan_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
+    const uint32_t R70k = 70000u, C = 128u;
+    ftq::OwnedTensor t70 = make_synth(R70k, C, 16u, FTQ_FLAG_ROW_TILE, FTQ_LUT_DEFAULT, FTQ_SCALE_FP16, 3003u);
+    auto tv70 = t70.view();
+    ftq_vulkan_tensor *vt70 = nullptr;
+    CHECK(ftq_vulkan_tensor_create(vctx, &tv70, &vt70) == FTQ_OK, "vk03 create rows=70000");
+
+    std::vector<float> x2(2u * C), gpu_y2(2u * R70k);
+    for (size_t i = 0; i < x2.size(); ++i) x2[i] = std::sin(0.03f * float(i));
+    CHECK(ftq_vulkan_gemm_f32(vctx, vt70, 2u, x2.data(), 0, gpu_y2.data(), 0, 0u) == FTQ_OK, "vk03 gpu gemm2 rows=70000");
+    std::vector<float> row_w(C);
+    for (uint32_t r : {0u, 65535u, 65536u, 69999u}) {
+        CHECK(ftq_decode_f32(&tv70, r, r + 1u, row_w.data(), C * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu decode row");
+        for (uint32_t m = 0; m < 2u; ++m) {
+            float rv = 0.0f;
+            for (uint32_t c = 0u; c < C; ++c) rv += x2[size_t(m) * C + c] * row_w[c];
+            float gv = gpu_y2[size_t(m) * R70k + r];
+            CHECK(std::fabs(rv - gv) <= 5e-4f * (1.0f + std::fabs(rv)), "vk03 rows=70000 gemm matches CPU");
+        }
+    }
+    ftq_vulkan_tensor_destroy(vt70);
+
+    GemmMockHooks hooks;
+    hooks.override_max_wg_y = 4u;
+    VkHostEnv env;
+    {
+        GemmMockScope scope(&hooks);
+        CHECK(env.init_matching(dinfo), "vk03 clamped init_matching");
+    }
+    CHECK(env.ctx->max_workgroup_count[1] == 4u, "vk03 clamped max_workgroup_count[1] == 4");
+
+    for (uint32_t fl : {0u, uint32_t(FTQ_FLAG_ROW_TILE)}) {
+        ftq::OwnedTensor t = make_synth(32u, 128u, 24u, fl, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 3004u + fl);
+        auto tv = t.view();
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(env.ctx, &tv, &vt) == FTQ_OK, "vk03 clamped tensor");
+        VkHostEnv::Buf bx, by;
+        CHECK(env.alloc_buf(4u * 128u * sizeof(float), bx) && env.alloc_buf(4u * 32u * sizeof(float), by), "vk03 bufs");
+        auto *px = static_cast<float *>(bx.mapped);
+        for (uint32_t i = 0; i < 4u * 128u; ++i) px[i] = std::cos(0.05f * float(i));
+        std::vector<float> ref(4u * 32u, 0.0f);
+        if ((fl & FTQ_FLAG_ROW_TILE) != 0u) {
+            std::vector<float> Wdec(32u * 128u);
+            CHECK(ftq_decode_f32(&tv, 0, 0, Wdec.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "vk03 cpu dec rt");
+            for (uint32_t m = 0; m < 4u; ++m) {
+                for (uint32_t r = 0; r < 32u; ++r) {
+                    float s = 0.0f;
+                    for (uint32_t c = 0; c < 128u; ++c) s += px[m * 128u + c] * Wdec[r * 128u + c];
+                    ref[m * 32u + r] = s;
+                }
+            }
+        } else {
+            for (uint32_t m = 0; m < 4u; ++m) CHECK(ftq_gemv_f32(&tv, px + m * 128u, ref.data() + m * 32u, nullptr) == FTQ_OK, "vk03 cpu");
+        }
+        CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+            return ftq_vulkan_encode_gemm_f32(e, vt, 4u, bx.slice(), 0, by.slice(), 0, 0u);
+        }), "vk03 clamped submit");
+        const auto *py = static_cast<const float *>(by.mapped);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::fabs(ref[i] - py[i]) <= 5e-4f * (1.0f + std::fabs(ref[i])), "vk03 clamped gemv matches CPU");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+    return 0;
+}
+
+int test_vk05_gemv_f16_rotated_fp32_intermediates(ftq_vulkan_ctx *vctx, const ftq_vulkan_device_info &dinfo) {
+    if (!dinfo.active_features.shader_float16 || !dinfo.active_features.storage_buffer_16bit) {
+        return 0;
+    }
+
+    /* 1. ROT_IN_128 with >65504 intermediate after input FWHT */
+    {
+        ftq::OwnedTensor t = make_synth(16u, 128u, 24u, FTQ_FLAG_ROT_IN_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 5001u);
+        std::fill(t.signs_in.begin(), t.signs_in.end(), 0u);
+        auto *sp = reinterpret_cast<float *>(t.scales.data());
+        for (size_t i = 0; i < t.scales.size() / sizeof(float); ++i) sp[i] = 0.005f;
+        auto tv = t.view();
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vk05 rot_in tensor");
+
+        std::vector<uint16_t> x16(128u, f32_to_f16(8000.0f)), y16(16u, 0u);
+        std::vector<float> xf32(128u), yf32(16u);
+        for (size_t i = 0; i < 128u; ++i) xf32[i] = f16_to_f32(x16[i]);
+        CHECK(ftq_gemv_f32(&tv, xf32.data(), yf32.data(), nullptr) == FTQ_OK, "vk05 rot_in cpu");
+        CHECK(ftq_vulkan_gemv_f16(vctx, vt, x16.data(), y16.data()) == FTQ_OK, "vk05 rot_in gemv_f16");
+        for (uint32_t r = 0; r < 16u; ++r) {
+            float gv = f16_to_f32(y16[r]);
+            CHECK(std::isfinite(gv), "vk05 rot_in finite");
+            CHECK(std::fabs(yf32[r] - gv) <= 5e-3f * (1.0f + std::fabs(yf32[r])), "vk05 rot_in >65504 intermediate matches CPU F32");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+
+    /* 2. ROT_OUT_128 with >65504 pre-inverse-FWHT intermediate */
+    {
+        ftq::OwnedTensor t = make_synth(128u, 128u, 32u, FTQ_FLAG_ROT_OUT_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 5002u);
+        std::fill(t.signs_out.begin(), t.signs_out.end(), 0u);
+        auto *sp = reinterpret_cast<float *>(t.scales.data());
+        std::fill(sp, sp + t.scales.size() / sizeof(float), 0.0f);
+        for (uint32_t b = 0; b < 4u; ++b) sp[0u * 4u + b] = 200.0f;
+        auto tv = t.view();
+        std::vector<float> w_rot(128u * 128u);
+        CHECK(ftq_decode_f32(&tv, 0, 0, w_rot.data(), 128 * sizeof(float), FTQ_DECODE_KEEP_ROTATED, nullptr) == FTQ_OK, "vk05 keep_rot");
+
+        std::vector<uint16_t> x16(128u), y16(128u, 0u);
+        std::vector<float> xf32(128u), yf32(128u);
+        double rot0 = 0.0;
+        for (uint32_t c = 0; c < 128u; ++c) {
+            float xv = (w_rot[c] >= 0.0f) ? 16.0f : -16.0f;
+            x16[c] = f32_to_f16(xv);
+            xf32[c] = f16_to_f32(x16[c]);
+            rot0 += double(w_rot[c]) * double(xf32[c]);
+        }
+        CHECK(rot0 > 70000.0, "vk05 rot_out intermediate exceeds 65504");
+
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(vctx, &tv, &vt) == FTQ_OK, "vk05 rot_out tensor");
+        CHECK(ftq_gemv_f32(&tv, xf32.data(), yf32.data(), nullptr) == FTQ_OK, "vk05 rot_out cpu");
+        CHECK(ftq_vulkan_gemv_f16(vctx, vt, x16.data(), y16.data()) == FTQ_OK, "vk05 rot_out gemv_f16");
+        for (uint32_t r = 0; r < 128u; ++r) {
+            float gv = f16_to_f32(y16[r]);
+            CHECK(std::isfinite(gv), "vk05 rot_out finite");
+            CHECK(std::fabs(yf32[r] - gv) <= 5e-3f * (1.0f + std::fabs(yf32[r])), "vk05 rot_out >65504 intermediate matches CPU F32");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+    return 0;
+}
+
+int test_vk08_vk10_gemm_limits_and_tight_spans(const ftq_vulkan_device_info &dinfo) {
+    /* VK-08: maxComputeSharedMemorySize = 16384 (< 20736) forces chunked GemvF32 fallback for batch = 12 */
+    {
+        GemmMockHooks hooks;
+        hooks.override_shared_mem = 16384u;
+        VkHostEnv env;
+        {
+            GemmMockScope scope(&hooks);
+            CHECK(env.init_matching(dinfo), "vk08 gemm init_matching");
+        }
+        ftq::OwnedTensor t = make_synth(64u, 128u, 24u, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 8008u);
+        auto tv = t.view();
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(env.ctx, &tv, &vt) == FTQ_OK, "vk08 gemm tensor");
+        const uint32_t batch = 12u;
+        VkHostEnv::Buf bx, by, bscr;
+        CHECK(env.alloc_buf(batch * 128u * sizeof(float), bx) &&
+              env.alloc_buf(batch * 64u * sizeof(float), by) &&
+              env.alloc_buf(64u * 1024u, bscr), "vk08 gemm bufs");
+        auto *px = static_cast<float *>(bx.mapped);
+        for (uint32_t i = 0; i < batch * 128u; ++i) px[i] = std::sin(0.07f * float(i));
+        std::vector<float> ref(batch * 64u);
+        CHECK(ftq_gemm_f32(&tv, batch, px, 128u * sizeof(float), ref.data(), 64u * sizeof(float), nullptr) == FTQ_OK, "vk08 gemm cpu");
+        CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+            FTQ_VK_RETURN_IF_ERR(ftq_vulkan_encoder_set_scratch(e, bscr.slice()));
+            return ftq_vulkan_encode_gemm_f32(e, vt, batch, bx.slice(), 0, by.slice(), 0, 0u);
+        }), "vk08 gemm fallback submit");
+        const auto *py = static_cast<const float *>(by.mapped);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::fabs(ref[i] - py[i]) <= 5e-4f * (1.0f + std::fabs(ref[i])), "vk08 shared mem fallback gemm matches CPU");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+
+    /* VK-10: maxStorageBufferRange = 1 MiB, caller passes 2 MiB buffers for small GEMM -> tight spans succeed */
+    {
+        GemmMockHooks hooks;
+        hooks.override_max_ssbo = 1024u * 1024u;
+        VkHostEnv env;
+        {
+            GemmMockScope scope(&hooks);
+            CHECK(env.init_matching(dinfo), "vk10 gemm init_matching");
+        }
+        ftq::OwnedTensor t = make_synth(64u, 128u, 24u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 10010u);
+        auto tv = t.view();
+        ftq_vulkan_tensor *vt = nullptr;
+        CHECK(ftq_vulkan_tensor_create(env.ctx, &tv, &vt) == FTQ_OK, "vk10 gemm tensor");
+        const uint32_t batch = 4u;
+        VkHostEnv::Buf bx, by;
+        CHECK(env.alloc_buf(2u * 1024u * 1024u, bx) && env.alloc_buf(2u * 1024u * 1024u, by), "vk10 2MiB bufs");
+        auto *px = static_cast<float *>(bx.mapped);
+        for (uint32_t i = 0; i < batch * 128u; ++i) px[i] = std::cos(0.09f * float(i));
+        std::vector<float> ref(batch * 64u);
+        CHECK(ftq_gemm_f32(&tv, batch, px, 128u * sizeof(float), ref.data(), 64u * sizeof(float), nullptr) == FTQ_OK, "vk10 gemm cpu");
+        CHECK(env.submit([&](ftq_vulkan_encoder *e) {
+            return ftq_vulkan_encode_gemm_f32(e, vt, batch, bx.slice(), 0, by.slice(), 0, 0u);
+        }), "vk10 tight SSBO span submit");
+        const auto *py = static_cast<const float *>(by.mapped);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::fabs(ref[i] - py[i]) <= 5e-4f * (1.0f + std::fabs(ref[i])), "vk10 tight SSBO span gemm matches CPU");
+        }
+        ftq_vulkan_tensor_destroy(vt);
+    }
+    return 0;
+}
 
 } // namespace
 
@@ -614,7 +861,11 @@ int ftq_test_vulkan_gemm(void) {
         ftq_vulkan_tensor_destroy(vt_pk);
     }
 
+    CHECK(test_vk03_gemm_large_rows_and_clamped_wg(vctx, dinfo) == 0, "VK-03 gemm regression");
+    CHECK(test_vk05_gemv_f16_rotated_fp32_intermediates(vctx, dinfo) == 0, "VK-05 gemv_f16 regression");
+    CHECK(test_vk08_vk10_gemm_limits_and_tight_spans(dinfo) == 0, "VK-08/10 gemm regression");
+
     ftq_vulkan_destroy(vctx);
-    printf("[PASS] Vulkan GEMM/GEMV (f32, f16, rotations, ROW_TILE, var-rate, GLU, biases, inplace)\n");
+    printf("[PASS] Vulkan GEMM/GEMV (f32, f16, rotations, ROW_TILE, var-rate, GLU, biases, inplace, VK-03/05/08/10 regressions)\n");
     return 0;
 }

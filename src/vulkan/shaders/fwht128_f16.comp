@@ -46,44 +46,75 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint grp = tid >> 5u;
     uint lane = tid & 31u;
-
-    uint bx, by;
-    if (pc.lines == 1u) {
-        bx = gl_WorkGroupID.x * 8u + grp;
-        by = 0u;
-    } else {
-        bx = gl_WorkGroupID.x;
-        by = gl_WorkGroupID.y * 8u + grp;
-    }
-    bool active_grp = (bx < pc.blocks_per_line) && (by < pc.lines);
-
-    uint index = bx * 128u + lane;
     bool pre_sign = (pc.flags & 1u) != 0u;
     bool has_signs = (pc.flags & 2u) != 0u;
 
-    vec4 v = vec4(0.0);
-    vec4 sign = vec4(1.0);
-    if (active_grp) {
-        uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint i = index + 32u * j;
-            if (has_signs) sign[j] = load_sign_bit(i);
-            v[j] = float(data[base + j * 32u * pc.step]);
+    if (pc.lines == 1u) {
+        uint total_bx_ceil8 = (pc.blocks_per_line + 7u) & ~7u;
+        for (uint bx_base = gl_WorkGroupID.x * 8u; bx_base < total_bx_ceil8; bx_base += gl_NumWorkGroups.x * 8u) {
+            uint bx = bx_base + grp;
+            bool active_grp = (bx < pc.blocks_per_line);
+            uint index = bx * 128u + lane;
+            vec4 v = vec4(0.0);
+            vec4 sign = vec4(1.0);
+            if (active_grp) {
+                uint base = pc.data_off_elems + index * pc.step;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint i = index + 32u * j;
+                    if (has_signs) sign[j] = load_sign_bit(i);
+                    v[j] = float(data[base + j * 32u * pc.step]);
+                }
+                if (has_signs && pre_sign) v *= sign;
+            }
+#ifndef FTQ_NO_SUBGROUP
+            if (SPEC_SUBGROUP32 != 0u) {
+                v = fwht128_step_subgroup32(v, lane);
+            } else
+#endif
+            {
+                v = fwht128_step_smem(v, grp, lane);
+            }
+            if (active_grp) {
+                if (has_signs && !pre_sign) v *= sign;
+                uint base = pc.data_off_elems + index * pc.step;
+                for (uint j = 0u; j < 4u; ++j) {
+                    data[base + j * 32u * pc.step] = float16_t(v[j]);
+                }
+            }
         }
-        if (has_signs && pre_sign) v *= sign;
-    }
-
-    if (SPEC_SUBGROUP32 != 0u) {
-        v = fwht128_step_subgroup32(v, lane);
     } else {
-        v = fwht128_step_smem(v, grp, lane);
-    }
-
-    if (active_grp) {
-        if (has_signs && !pre_sign) v *= sign;
-        uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
-        for (uint j = 0u; j < 4u; ++j) {
-            data[base + j * 32u * pc.step] = float16_t(v[j]);
+        uint bx = gl_WorkGroupID.x;
+        uint index = bx * 128u + lane;
+        uint total_by_ceil8 = (pc.lines + 7u) & ~7u;
+        for (uint by_base = gl_WorkGroupID.y * 8u; by_base < total_by_ceil8; by_base += gl_NumWorkGroups.y * 8u) {
+            uint by = by_base + grp;
+            bool active_grp = (bx < pc.blocks_per_line) && (by < pc.lines);
+            vec4 v = vec4(0.0);
+            vec4 sign = vec4(1.0);
+            if (active_grp) {
+                uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint i = index + 32u * j;
+                    if (has_signs) sign[j] = load_sign_bit(i);
+                    v[j] = float(data[base + j * 32u * pc.step]);
+                }
+                if (has_signs && pre_sign) v *= sign;
+            }
+#ifndef FTQ_NO_SUBGROUP
+            if (SPEC_SUBGROUP32 != 0u) {
+                v = fwht128_step_subgroup32(v, lane);
+            } else
+#endif
+            {
+                v = fwht128_step_smem(v, grp, lane);
+            }
+            if (active_grp) {
+                if (has_signs && !pre_sign) v *= sign;
+                uint base = pc.data_off_elems + by * pc.line_stride + index * pc.step;
+                for (uint j = 0u; j < 4u; ++j) {
+                    data[base + j * 32u * pc.step] = float16_t(v[j]);
+                }
+            }
         }
     }
 }

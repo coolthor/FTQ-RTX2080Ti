@@ -20,6 +20,62 @@ float ftq_read_scale(uint scales_byte_off, uint scale_kind, uint r) {
     return fp16_bits_to_f32(h);
 }
 
+void ftq_read_row_meta_checked(uint blob_words, uint row_meta_byte_off, uint payload_word_off,
+                               uint tr, uint check_tiles,
+                               out uint abs_row_word_off, out float fine_delta, out uint nc, out uint fb,
+                               out bool row_valid) {
+    uint base = (row_meta_byte_off >> 2u) + tr * 4u;
+    if (blob_words < 4u || base > blob_words - 4u) {
+        abs_row_word_off = 0u;
+        fine_delta = 0.0;
+        nc = 32u;
+        fb = 0u;
+        row_valid = false;
+        return;
+    }
+    uint lo = blob[base + 0u];
+    uint hi = blob[base + 1u];
+    uint rel_word_off = (lo >> 2u) | (hi << 30u);
+    uint fd_u = blob[base + 2u];
+    fine_delta = uintBitsToFloat(fd_u);
+    uint word3 = blob[base + 3u];
+    uint rate_q3 = word3 & 0xFFFFu;
+    bool fd_nan_inf = (fd_u & 0x7F800000u) == 0x7F800000u;
+    bool fd_neg = ((fd_u & 0x80000000u) != 0u) && ((fd_u & 0x7FFFFFFFu) != 0u);
+    if ((hi >> 2u) != 0u || (lo & 3u) != 0u || (word3 >> 16u) != 0u ||
+        fd_nan_inf || fd_neg || rate_q3 < 8u || rate_q3 > 64u) {
+        abs_row_word_off = 0u;
+        fine_delta = 0.0;
+        nc = 32u;
+        fb = 0u;
+        row_valid = false;
+        return;
+    }
+    fb = (rate_q3 < 24u) ? 0u : ((rate_q3 - 16u) >> 3u);
+    nc = (rate_q3 - 8u * fb) << 1u;
+    uint stride_w = (nc >> 1u) + 8u * fb;
+    if (rel_word_off > blob_words || payload_word_off > blob_words - rel_word_off) {
+        abs_row_word_off = 0u;
+        fine_delta = 0.0;
+        nc = 32u;
+        fb = 0u;
+        row_valid = false;
+        return;
+    }
+    uint start_w = payload_word_off + rel_word_off;
+    uint avail_w = blob_words - start_w;
+    if (stride_w == 0u || check_tiles > avail_w / stride_w) {
+        abs_row_word_off = 0u;
+        fine_delta = 0.0;
+        nc = 32u;
+        fb = 0u;
+        row_valid = false;
+        return;
+    }
+    abs_row_word_off = start_w;
+    row_valid = true;
+}
+
 void ftq_read_row_meta(uint row_meta_byte_off, uint tr,
                        out uint rel_word_off, out float fine_delta, out uint nc, out uint fb) {
     uint base = (row_meta_byte_off >> 2u) + tr * 4u;
@@ -28,6 +84,13 @@ void ftq_read_row_meta(uint row_meta_byte_off, uint tr,
     rel_word_off = (lo >> 2u) | (hi << 30u);
     fine_delta = uintBitsToFloat(blob[base + 2u]);
     uint rate_q3 = blob[base + 3u] & 0xFFFFu;
+    if (rate_q3 < 8u || rate_q3 > 64u) {
+        rel_word_off = 0u;
+        fine_delta = 0.0;
+        nc = 32u;
+        fb = 0u;
+        return;
+    }
     fb = (rate_q3 < 24u) ? 0u : ((rate_q3 - 16u) >> 3u);
     nc = (rate_q3 - 8u * fb) << 1u;
 }
@@ -63,6 +126,7 @@ uint ftq_ring_state_blob(uint tile_w, uint r, uint p, uint nc) {
 // Load all 8 coarse states for row r using subgroup shuffle when subgroupSize == 32 & nc == 32,
 // else planned 3-word window or generic ring.
 void ftq_load_tile_row_states(uint tile_w, uint r, uint nc, bool use_sg32, out uint st[8]) {
+#ifndef FTQ_NO_SUBGROUP
     if (nc == 32u && use_sg32) {
         uint lane = gl_SubgroupInvocationID;
         uint half_base = lane & 16u;
@@ -72,7 +136,9 @@ void ftq_load_tile_row_states(uint tile_w, uint r, uint nc, bool use_sg32, out u
         for (uint p = 0u; p < 8u; ++p) {
             st[p] = state32(curr, prev, p);
         }
-    } else if (nc <= 48u) {
+    } else
+#endif
+    if (nc <= 48u) {
         RingRowPlan rp = make_ring_row_plan(r, nc);
         uint w0 = blob[tile_w + rp.w0_idx];
         uint w1 = blob[tile_w + rp.w1_idx];
@@ -155,6 +221,7 @@ void ftq_decode_pairs_uniform_guard_fb(uint tile_w, bool tile_valid, uint r, uin
                                        float fine_delta, uint lut_shift, uint lut_mask, bool use_sg32,
                                        out vec2 pairs[8]) {
     uint st[8];
+#ifndef FTQ_NO_SUBGROUP
     if (nc == 32u && use_sg32) {
         uint lane = gl_SubgroupInvocationID;
         uint half_base = lane & 16u;
@@ -164,7 +231,9 @@ void ftq_decode_pairs_uniform_guard_fb(uint tile_w, bool tile_valid, uint r, uin
         for (uint p = 0u; p < 8u; ++p) {
             st[p] = state32(curr, prev, p);
         }
-    } else if (tile_valid) {
+    } else
+#endif
+    if (tile_valid) {
         ftq_load_tile_row_states(tile_w, r, nc, false, st);
     } else {
         for (uint p = 0u; p < 8u; ++p) st[p] = 0u;

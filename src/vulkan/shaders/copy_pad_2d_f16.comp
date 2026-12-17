@@ -8,12 +8,23 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer SrcBuf {
-    float16_t src_data[];
+layout(constant_id = 0) const uint SPEC_SRC_F32 = 0u;
+layout(constant_id = 1) const uint SPEC_DST_F32 = 0u;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcF16Buf {
+    float16_t src_f16[];
 };
 
-layout(set = 0, binding = 1, std430) writeonly buffer DstBuf {
-    float16_t dst_data[];
+layout(set = 0, binding = 1, std430) writeonly buffer DstF16Buf {
+    float16_t dst_f16[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer SrcF32Buf {
+    float src_f32[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer DstF32Buf {
+    float dst_f32[];
 };
 
 layout(push_constant) uniform Push {
@@ -28,10 +39,18 @@ layout(push_constant) uniform Push {
 
 void main() {
     uint col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.y;
-    if (row >= pc.n_rows || col >= pc.dst_cols) return;
-    float16_t v = (col < pc.copy_cols)
-        ? src_data[pc.src_off_elems + row * pc.src_stride_elems + col]
-        : float16_t(0.0);
-    dst_data[pc.dst_off_elems + row * pc.dst_stride_elems + col] = v;
+    if (col >= pc.dst_cols) return;
+    for (uint row = gl_WorkGroupID.y; row < pc.n_rows; row += gl_NumWorkGroups.y) {
+        float v = 0.0;
+        if (col < pc.copy_cols) {
+            uint sidx = pc.src_off_elems + row * pc.src_stride_elems + col;
+            v = (SPEC_SRC_F32 != 0u) ? src_f32[sidx] : float(src_f16[sidx]);
+        }
+        uint didx = pc.dst_off_elems + row * pc.dst_stride_elems + col;
+        if (SPEC_DST_F32 != 0u) {
+            dst_f32[didx] = v;
+        } else {
+            dst_f16[didx] = float16_t(v);
+        }
+    }
 }

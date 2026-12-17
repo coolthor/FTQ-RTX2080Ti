@@ -7,12 +7,6 @@ using namespace ftq_vulkan_internal;
 
 namespace {
 
-bool use_sg32(const ftq_vulkan_ctx *ctx) {
-    return ctx->info.subgroup_size == 32u &&
-           ctx->info.active_features.subgroup_shuffle &&
-           ctx->info.active_features.subgroup_arithmetic;
-}
-
 ftq_status check_blob_dst_overlap(const ftq_vulkan_tensor *w, ftq_vulkan_buffer dst, uint64_t dst_span) {
     if (w->blob_buf.buffer == dst.buffer &&
         ftq_internal::byte_ranges_overlap(w->blob_buf.offset, w->blob_buf.size, dst.offset, dst_span)) {
@@ -62,19 +56,22 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
     }
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, dst, dst_span, elem_size, &b_dst));
 
-    const uint32_t sg32 = use_sg32(ctx) ? 1u : 0u;
+    const uint32_t sg32 = use_sg32_vk(ctx) ? 1u : 0u;
 
     if (w->is_row_tile) {
-        if (is_f16) {
-            // Decode ROW_TILE to F32 scratch if direct f16 row_tile isn't split out, or support via F32 ->?
-            //Wait: let's add a clean conversion or keep ROW_TILE decode_f16 supported via F32->F16?
-            //Wait: ROW_TILE decode_f16 can also just decode in F32 scratch? No, better yet let's support F32 directly!
-            return FTQ_ERROR_UNSUPPORTED;
-        }
         SsboBinding b_dummy{};
         FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(
             ctx, ftq_vulkan_buffer_make(ctx->dummy_buf.buffer, 0u, ctx->dummy_buf.size),
             ctx->dummy_buf.size, 4u, &b_dummy));
+
+        ftq_vulkan_buffer tmp_f32{};
+        SsboBinding b_tmp{};
+        if (is_f16) {
+            uint64_t tmp_bytes = static_cast<uint64_t>(w->fmt.rows) * w->fmt.cols * sizeof(float);
+            FTQ_VK_RETURN_IF_ERR(encoder_checkout_scratch(enc, tmp_bytes, 16u, &tmp_f32));
+            FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, tmp_f32, tmp_bytes, 4u, &b_tmp));
+        }
+
         uint32_t specs[3] = {sg32, 1u, 0u};
         struct Push {
             uint32_t payload_byte_off;
@@ -97,7 +94,9 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
             uint32_t lut_mask;
             uint32_t scale_kind;
             uint32_t lut_kind;
+            uint32_t blob_words;
         } push{};
+        static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "RowTile decode push");
         push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->payload_rel_off);
         push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
         push.lut_byte_off = w->is_custom_lut
@@ -105,11 +104,11 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
             : builtin_lut_u32_offset(w->fmt.lut_kind);
         push.signs_in_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->signs_in_rel_off);
         push.row_meta_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->row_meta_rel_off);
-        push.dst_off_elems = static_cast<uint32_t>(b_dst.byte_delta / elem_size);
+        push.dst_off_elems = is_f16 ? (b_tmp.byte_delta / 4u) : static_cast<uint32_t>(b_dst.byte_delta / elem_size);
         push.rows = w->fmt.rows;
         push.cols = w->fmt.cols;
         push.padded_cols = w->pc;
-        push.dst_stride_elems = stride_elems;
+        push.dst_stride_elems = is_f16 ? w->fmt.cols : stride_elems;
         push.n_rows_gather = w->fmt.rows;
         push.flags = keep_rot ? (w->fmt.flags & ~FTQ_FLAG_ROT_IN_128) : w->fmt.flags;
         push.static_nc = w->static_nc;
@@ -119,11 +118,20 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
         push.lut_mask = w->lut_mask;
         push.scale_kind = w->fmt.scale_kind;
         push.lut_kind = w->fmt.lut_kind;
-        VkDescriptorBufferInfo binds[4] = {b_blob.info, b_lut.info, b_dummy.info, b_dst.info};
-        return encoder_bind_and_dispatch(
+        push.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
+        VkDescriptorBufferInfo binds[4] = {b_blob.info, b_lut.info, b_dummy.info, is_f16 ? b_tmp.info : b_dst.info};
+        uint32_t gy = std::min((w->fmt.rows + 7u) / 8u, ctx->max_workgroup_count[1]);
+        FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
             enc, ShaderId::GetRows, LayoutKind::Core8,
             specs, 3u, binds, 4u, &push, sizeof(push),
-            (w->pc + 127u) / 128u, (w->fmt.rows + 7u) / 8u, 1u);
+            (w->pc + 127u) / 128u, gy, 1u));
+        if (is_f16) {
+            encoder_compute_barrier(enc);
+            return encode_vk_copy_pad_2d(
+                enc, tmp_f32, w->fmt.cols, dst, stride_elems,
+                w->fmt.cols, w->fmt.cols, w->fmt.rows, false, true);
+        }
+        return FTQ_OK;
     }
 
     const bool unrot_in = (!keep_rot && w->has_rot_in);
@@ -148,7 +156,9 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
         uint32_t lut_mask;
         uint32_t scale_kind;
         uint32_t lut_kind;
+        uint32_t blob_words;
     } push{};
+    static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "DecodePush");
 
     push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->payload_rel_off);
     push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
@@ -166,7 +176,9 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
     push.lut_mask = w->lut_mask;
     push.scale_kind = w->fmt.scale_kind;
     push.lut_kind = w->fmt.lut_kind;
+    push.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
 
+    const uint32_t dec_gy = std::min(w->pr / 16u, ctx->max_workgroup_count[1]);
     if (!unrot_out) {
         push.dst_off_elems = static_cast<uint32_t>(b_dst.byte_delta / elem_size);
         push.out_rows = out_rows;
@@ -177,7 +189,7 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
         return encoder_bind_and_dispatch(
             enc, is_f16 ? ShaderId::DecodeF16 : ShaderId::DecodeF32, LayoutKind::Core8,
             specs, 2u, binds, 3u, &push, sizeof(push),
-            (push.tiles_per_row + 7u) / 8u, w->pr / 16u, 1u);
+            (push.tiles_per_row + 7u) / 8u, dec_gy, 1u);
     }
 
     // Need scratch [pr, pc] F32 followed by column-wise FWHT-128 + crop
@@ -196,7 +208,7 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
     FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
         enc, ShaderId::DecodeF32, LayoutKind::Core8,
         specs_dec, 2u, binds_dec, 3u, &push, sizeof(push),
-        (push.tiles_per_row + 7u) / 8u, w->pr / 16u, 1u));
+        (push.tiles_per_row + 7u) / 8u, dec_gy, 1u));
 
     encoder_compute_barrier(enc);
 
@@ -210,6 +222,7 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
         uint32_t out_cols;
         uint32_t dst_stride_elems;
     } cpush{};
+    static_assert(sizeof(cpush) <= 128u && (sizeof(cpush) % 4u) == 0u, "ColPush");
     cpush.signs_out_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->signs_out_rel_off);
     cpush.src_off_elems = b_scr.byte_delta / 4u;
     cpush.dst_off_elems = static_cast<uint32_t>(b_dst.byte_delta / elem_size);
@@ -220,10 +233,11 @@ ftq_status encode_decode_impl(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *
     cpush.dst_stride_elems = stride_elems;
 
     VkDescriptorBufferInfo binds_col[3] = {b_blob.info, b_scr.info, b_dst.info};
+    const uint32_t col_gy = std::min((w->pc + 15u) / 16u, ctx->max_workgroup_count[1]);
     return encoder_bind_and_dispatch(
         enc, is_f16 ? ShaderId::Fwht128ColsF16 : ShaderId::Fwht128ColsF32, LayoutKind::Core8,
         &sg32, 1u, binds_col, 3u, &cpush, sizeof(cpush),
-        w->pr / 128u, (w->pc + 31u) / 32u, 1u);
+        w->pr / 128u, col_gy, 1u);
 }
 
 } // namespace
@@ -275,10 +289,6 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
         ? out_cols
         : static_cast<uint32_t>(dst_row_stride_bytes);
 
-    uint64_t params_bytes = static_cast<uint64_t>(out_rows) * 16u;
-    ftq_vulkan_buffer params_buf{};
-    FTQ_VK_RETURN_IF_ERR(encoder_checkout_scratch(enc, params_bytes, 16u, &params_buf));
-
     SsboBinding b_blob{}, b_lut{}, b_params{}, b_q8{}, b_sc{};
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, w->blob_buf, w->blob_buf.size, 8u, &b_blob));
     if (w->is_custom_lut) {
@@ -288,11 +298,15 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
             ctx, ftq_vulkan_buffer_make(ctx->builtin_lut_buf.buffer, 0u, ctx->builtin_lut_buf.size),
             ctx->builtin_lut_buf.size, 4u, &b_lut));
     }
-    FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, params_buf, params_bytes, 16u, &b_params));
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, dst_q8, q8_span, 1u, &b_q8));
     FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, dst_scales, sc_span, 4u, &b_sc));
 
-    const uint32_t sg32 = use_sg32(ctx) ? 1u : 0u;
+    uint64_t params_bytes = static_cast<uint64_t>(out_rows) * 16u;
+    ftq_vulkan_buffer params_buf{};
+    FTQ_VK_RETURN_IF_ERR(encoder_checkout_scratch(enc, params_bytes, 16u, &params_buf));
+    FTQ_VK_RETURN_IF_ERR(make_ssbo_binding(ctx, params_buf, params_bytes, 16u, &b_params));
+
+    const uint32_t sg32 = use_sg32_vk(ctx) ? 1u : 0u;
     const uint32_t lut_off = w->is_custom_lut
         ? (b_blob.byte_delta + static_cast<uint32_t>(w->lut_rel_off))
         : builtin_lut_u32_offset(w->fmt.lut_kind);
@@ -314,7 +328,9 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
         uint32_t scale_kind;
         uint32_t lut_kind;
         uint32_t verify_overflow;
+        uint32_t blob_words;
     } ppush{};
+    static_assert(sizeof(ppush) <= 128u && (sizeof(ppush) % 4u) == 0u, "PrePush");
     ppush.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->payload_rel_off);
     ppush.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
     ppush.lut_byte_off = lut_off;
@@ -335,12 +351,14 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
 #else
     ppush.verify_overflow = 0u;
 #endif
+    ppush.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
 
     VkDescriptorBufferInfo binds_pre[3] = {b_blob.info, b_lut.info, b_params.info};
+    uint32_t pre_gx = std::min((out_rows + 15u) / 16u, ctx->max_workgroup_count[0]);
     FTQ_VK_RETURN_IF_ERR(encoder_bind_and_dispatch(
         enc, ShaderId::PrecomputeI8RowParams, LayoutKind::Core8,
         &sg32, 1u, binds_pre, 3u, &ppush, sizeof(ppush),
-        (out_rows + 15u) / 16u, 1u, 1u));
+        pre_gx, 1u, 1u));
 
     encoder_compute_barrier(enc);
 
@@ -361,7 +379,9 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
         uint32_t lut_shift;
         uint32_t lut_mask;
         uint32_t lut_kind;
+        uint32_t blob_words;
     } dpush{};
+    static_assert(sizeof(dpush) <= 128u && (sizeof(dpush) % 4u) == 0u, "DecI8Push");
     dpush.payload_byte_off = ppush.payload_byte_off;
     dpush.lut_byte_off = lut_off;
     dpush.row_meta_byte_off = ppush.row_meta_byte_off;
@@ -378,13 +398,15 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_dequant_i8(ftq_vulkan_encoder *enc, 
     dpush.lut_shift = w->lut_shift;
     dpush.lut_mask = w->lut_mask;
     dpush.lut_kind = w->fmt.lut_kind;
+    dpush.blob_words = ppush.blob_words;
 
     uint32_t valid_tiles = (out_cols + 15u) / 16u;
+    uint32_t dec_gy = std::min((out_rows + 15u) / 16u, ctx->max_workgroup_count[1]);
     VkDescriptorBufferInfo binds_dec[5] = {b_blob.info, b_lut.info, b_params.info, b_q8.info, b_sc.info};
     return encoder_bind_and_dispatch(
         enc, ShaderId::DecodeI8, LayoutKind::Core8,
         &sg32, 1u, binds_dec, 5u, &dpush, sizeof(dpush),
-        (valid_tiles + 7u) / 8u, (out_rows + 15u) / 16u, 1u);
+        (valid_tiles + 7u) / 8u, dec_gy, 1u);
 }
 
 FTQ_VULKAN_API ftq_status ftq_vulkan_encode_get_rows_f32(ftq_vulkan_encoder *enc, const ftq_vulkan_tensor *w,
@@ -420,7 +442,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_get_rows_f32(ftq_vulkan_encoder *enc
         ? w->fmt.cols
         : static_cast<uint32_t>(static_cast<size_t>(dst_row_stride_bytes) / sizeof(float));
 
-    uint32_t specs[3] = {use_sg32(ctx) ? 1u : 0u, w->is_row_tile ? 1u : 0u, 1u};
+    uint32_t specs[3] = {use_sg32_vk(ctx) ? 1u : 0u, w->is_row_tile ? 1u : 0u, 1u};
     struct Push {
         uint32_t payload_byte_off;
         uint32_t scales_byte_off;
@@ -442,7 +464,9 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_get_rows_f32(ftq_vulkan_encoder *enc
         uint32_t lut_mask;
         uint32_t scale_kind;
         uint32_t lut_kind;
+        uint32_t blob_words;
     } push{};
+    static_assert(sizeof(push) <= 128u && (sizeof(push) % 4u) == 0u, "GetRows push");
     push.payload_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->payload_rel_off);
     push.scales_byte_off = b_blob.byte_delta + static_cast<uint32_t>(w->scales_rel_off);
     push.lut_byte_off = w->is_custom_lut
@@ -465,12 +489,14 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encode_get_rows_f32(ftq_vulkan_encoder *enc
     push.lut_mask = w->lut_mask;
     push.scale_kind = w->fmt.scale_kind;
     push.lut_kind = w->fmt.lut_kind;
+    push.blob_words = static_cast<uint32_t>(b_blob.info.range / 4ull);
 
     VkDescriptorBufferInfo binds[4] = {b_blob.info, b_lut.info, b_ids.info, b_dst.info};
+    uint32_t gy = std::min((n_rows + 7u) / 8u, ctx->max_workgroup_count[1]);
     return encoder_bind_and_dispatch(
         enc, ShaderId::GetRows, LayoutKind::Core8,
         specs, 3u, binds, 4u, &push, sizeof(push),
-        (w->pc + 127u) / 128u, (n_rows + 7u) / 8u, 1u);
+        (w->pc + 127u) / 128u, gy, 1u);
 }
 
 FTQ_VULKAN_API ftq_status ftq_vulkan_decode_f32(ftq_vulkan_ctx *ctx, const ftq_vulkan_tensor *w,
@@ -609,11 +635,16 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_get_rows_f32(ftq_vulkan_ctx *ctx, const ftq
     if (dst_row_stride_bytes == 0 || size_t(dst_row_stride_bytes) == size_t(w->fmt.cols) * sizeof(float)) {
         return download_from_device_buffer(ctx, dst_buf, 0u, dst, tight_bytes);
     }
-    std::vector<float> tmp(size_t(n_rows) * w->fmt.cols);
-    FTQ_VK_RETURN_IF_ERR(download_from_device_buffer(ctx, dst_buf, 0u, tmp.data(), tight_bytes));
+    size_t n_elems = 0u;
+    if (!ftq_internal::safe_mul_size(static_cast<size_t>(n_rows), static_cast<size_t>(w->fmt.cols), &n_elems)) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    std::unique_ptr<float[]> tmp(new (std::nothrow) float[n_elems]);
+    if (!tmp) return FTQ_ERROR_OUT_OF_MEMORY;
+    FTQ_VK_RETURN_IF_ERR(download_from_device_buffer(ctx, dst_buf, 0u, tmp.get(), tight_bytes));
     for (uint32_t r = 0u; r < n_rows; ++r) {
         std::memcpy(reinterpret_cast<uint8_t *>(dst) + size_t(r) * size_t(dst_row_stride_bytes),
-                    tmp.data() + size_t(r) * w->fmt.cols, size_t(w->fmt.cols) * sizeof(float));
+                    tmp.get() + size_t(r) * w->fmt.cols, size_t(w->fmt.cols) * sizeof(float));
     }
     return FTQ_OK;
 }

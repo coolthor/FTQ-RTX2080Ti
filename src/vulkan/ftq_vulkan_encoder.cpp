@@ -58,6 +58,18 @@ ftq_status encoder_checkout_scratch(ftq_vulkan_encoder *enc, VkDeviceSize bytes,
     if (enc->user_scratch.buffer != VK_NULL_HANDLE) {
         VkDeviceSize base = (enc->user_scratch_cursor + eff_align - 1u) & ~(eff_align - 1u);
         if (base <= enc->user_scratch.size && bytes <= enc->user_scratch.size - base) {
+            if (enc->user_scratch_needs_barrier) {
+                VkMemoryBarrier mb{};
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                ctx->vk.vkCmdPipelineBarrier(
+                    enc->cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+                enc->user_scratch_needs_barrier = false;
+            }
             out_buf->buffer = enc->user_scratch.buffer;
             out_buf->offset = enc->user_scratch.offset + base;
             out_buf->size = bytes;
@@ -119,8 +131,18 @@ ftq_status encoder_bind_and_dispatch(ftq_vulkan_encoder *enc,
                                      const void *push_data, uint32_t push_bytes,
                                      uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!enc || !enc->recording || enc->cmd == VK_NULL_HANDLE) return FTQ_ERROR_INVALID_ARG;
-    if (gx == 0u || gy == 0u || gz == 0u) return FTQ_OK;
+    if (gx == 0u || gy == 0u || gz == 0u) return FTQ_ERROR_INVALID_ARG;
+    const uint32_t max_binds = (layout_kind == LayoutKind::Core8) ? 8u : 12u;
+    if (n_bindings > max_binds || (n_bindings > 0u && !bindings)) return FTQ_ERROR_INVALID_ARG;
+    if (push_bytes > 128u || (push_bytes & 3u) != 0u || (push_bytes > 0u && !push_data)) {
+        return FTQ_ERROR_INVALID_ARG;
+    }
     ftq_vulkan_ctx *ctx = enc->owner;
+    if (gx > ctx->max_workgroup_count[0] ||
+        gy > ctx->max_workgroup_count[1] ||
+        gz > ctx->max_workgroup_count[2]) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
     PipelineBundle pb;
     FTQ_VK_RETURN_IF_ERR(get_pipeline(ctx, shader, layout_kind, spec_vals, n_spec, &pb));
 
@@ -192,6 +214,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_begin(ftq_vulkan_encoder *enc, VkCo
     enc->recording = true;
     enc->user_scratch = ftq_vulkan_buffer_null();
     enc->user_scratch_cursor = 0u;
+    enc->user_scratch_needs_barrier = false;
     return FTQ_OK;
 }
 
@@ -201,10 +224,16 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_set_scratch(ftq_vulkan_encoder *enc
         if (scratch.offset != 0u || scratch.size != 0u) return FTQ_ERROR_INVALID_ARG;
         enc->user_scratch = scratch;
         enc->user_scratch_cursor = 0u;
+        enc->user_scratch_needs_barrier = false;
         return FTQ_OK;
+    }
+    VkDeviceSize req_align = std::max<VkDeviceSize>(enc->owner->info.min_storage_buffer_offset_alignment, 16u);
+    if ((scratch.offset % req_align) != 0u) {
+        return FTQ_ERROR_BAD_ALIGNMENT;
     }
     enc->user_scratch = scratch;
     enc->user_scratch_cursor = 0u;
+    enc->user_scratch_needs_barrier = true;
     return FTQ_OK;
 }
 
@@ -238,6 +267,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_encoder_retire(ftq_vulkan_encoder *enc) {
     enc->active_pool_sets = 0u;
     enc->user_scratch = ftq_vulkan_buffer_null();
     enc->user_scratch_cursor = 0u;
+    enc->user_scratch_needs_barrier = false;
     return FTQ_OK;
 }
 
@@ -252,7 +282,9 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_workspace_size(const ftq_vulkan_ctx *ctx, u
         return FTQ_OK;
     case FTQ_VULKAN_OP_DECODE:
         if (!w || w->owner != ctx) return FTQ_ERROR_INVALID_ARG;
-        if (!(flags & FTQ_DECODE_KEEP_ROTATED) && w->has_rot_out) {
+        if (w->is_row_tile) {
+            *out_bytes = size_t(w->fmt.rows) * w->fmt.cols * sizeof(float);
+        } else if (!(flags & FTQ_DECODE_KEEP_ROTATED) && w->has_rot_out) {
             *out_bytes = size_t(w->pr) * w->pc * sizeof(float);
         }
         return FTQ_OK;
@@ -272,7 +304,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_workspace_size(const ftq_vulkan_ctx *ctx, u
                       size_t(w->pr) * w->pc) * sizeof(float) + 1024u;
         return FTQ_OK;
     case FTQ_VULKAN_OP_MOE_GEMM:
-        return ftq_vulkan_moe_workspace_size(ctx, nullptr, nullptr, out_bytes, out_align);
+        return FTQ_ERROR_UNSUPPORTED;
     default:
         return FTQ_ERROR_UNSUPPORTED;
     }

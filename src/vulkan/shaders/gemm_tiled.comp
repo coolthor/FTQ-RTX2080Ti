@@ -51,7 +51,7 @@ layout(push_constant) uniform Push {
     uint scale_kind;
     uint lut_kind;
     uint batch_m;
-    uint pad0;
+    uint blob_words;
 } pc;
 
 shared uint  sm_lut_h2[1024];
@@ -91,17 +91,18 @@ void main() {
     uint fb = pc.static_fb;
     float fine_delta = pc.static_fine_delta;
     uint row_word_off = 0u;
+    uint valid_tiles = (pc.cols + 15u) >> 4u;
+    bool row_meta_valid = true;
     if (SPEC_IS_ROW_TILE == 0u) {
         if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
-            ftq_read_row_meta(pc.row_meta_byte_off, tr_safe, row_word_off, fine_delta, nc, fb);
-            row_word_off += (pc.payload_byte_off >> 2u);
+            ftq_read_row_meta_checked(pc.blob_words, pc.row_meta_byte_off, pc.payload_byte_off >> 2u,
+                                      tr_safe, valid_tiles, row_word_off, fine_delta, nc, fb, row_meta_valid);
         } else {
             uint stride_w = (nc >> 1u) + 8u * fb;
             row_word_off = (pc.payload_byte_off >> 2u) + tr_safe * pc.padded_tiles_per_row * stride_w;
         }
     }
     uint stride_words = (nc >> 1u) + 8u * fb;
-    uint valid_tiles = (pc.cols + 15u) >> 4u;
 
     // ROW_TILE constants (64 N-rows x 2 K-groups of 16)
     uint n_local = tid & 63u;
@@ -120,7 +121,7 @@ void main() {
             uint kt = lane >> 4u;
             uint r = lane & 15u;
             uint tc = (kb >> 4u) + kt;
-            bool tile_valid = tr_valid && (tc < valid_tiles);
+            bool tile_valid = tr_valid && row_meta_valid && (tc < valid_tiles);
             uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
 
             vec2 pairs[8];

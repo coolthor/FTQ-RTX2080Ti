@@ -3,6 +3,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 
+#define FTQ_NO_SUBGROUP 1
 #include "common/ftq_common.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -49,8 +50,8 @@ layout(push_constant) uniform Push {
 shared uint tg_count[256];
 shared uint tg_off[256];
 shared uint tg_cursor[256];
-shared uint sg_pos[8];
-shared uint sg_til[8];
+shared uint sg_scan_c[256];
+shared uint sg_scan_nt[256];
 
 int resolve_slot(int raw_id) {
     int slot = raw_id;
@@ -65,8 +66,6 @@ int resolve_slot(int raw_id) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint sg = tid >> 5u;
-    uint lane = tid & 31u;
     uint tm = (pc.tile_m > 0u) ? pc.tile_m : 32u;
 
     uint run_pos = 0u;
@@ -91,26 +90,27 @@ void main() {
         uint g_slot = s0 + tid;
         uint c = (g_slot < pc.n_slots) ? tg_count[tid] : 0u;
         uint nt = (c > 0u) ? ((c + tm - 1u) / tm) : 0u;
-        uint ep = subgroupExclusiveAdd(c);
-        uint et = subgroupExclusiveAdd(nt);
-        if (lane == 31u) {
-            sg_pos[sg] = ep + c;
-            sg_til[sg] = et + nt;
-        }
+        sg_scan_c[tid] = c;
+        sg_scan_nt[tid] = nt;
         barrier();
 
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint val_c = (tid >= offset) ? sg_scan_c[tid - offset] : 0u;
+            uint val_nt = (tid >= offset) ? sg_scan_nt[tid - offset] : 0u;
+            barrier();
+            if (tid >= offset) {
+                sg_scan_c[tid] += val_c;
+                sg_scan_nt[tid] += val_nt;
+            }
+            barrier();
+        }
+
+        uint ep = (tid > 0u) ? sg_scan_c[tid - 1u] : 0u;
+        uint et = (tid > 0u) ? sg_scan_nt[tid - 1u] : 0u;
+        uint chunk_pos = sg_scan_c[255u];
+        uint chunk_til = sg_scan_nt[255u];
         uint pos0 = run_pos + ep;
         uint til0 = run_til + et;
-        uint chunk_pos = 0u;
-        uint chunk_til = 0u;
-        for (uint i = 0u; i < 8u; ++i) {
-            if (i < sg) {
-                pos0 += sg_pos[i];
-                til0 += sg_til[i];
-            }
-            chunk_pos += sg_pos[i];
-            chunk_til += sg_til[i];
-        }
         tg_off[tid] = pos0;
         for (uint k = 0u; k < nt; ++k) {
             m_tiles[pc.tiles_off_uvec4 + til0 + k] = uvec4(g_slot, pos0 + tm * k, min(tm, c - tm * k), 0u);

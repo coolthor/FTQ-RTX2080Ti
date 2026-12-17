@@ -75,61 +75,80 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint grp = tid >> 5u;
     uint lane = tid & 31u;
-    uint pos = gl_WorkGroupID.y * 4u + grp;
     uint bx = gl_WorkGroupID.x;
 
     uint n_valid = totals[pc.totals_off_elems + 1u];
-    bool active_grp = (pos < n_valid);
-    uint sl_pc = 0u;
-    uint sl_flags = 0u;
-    uint sl_signs_in = 0u;
-    uint t = 0u, sx = 0u;
-    if (active_grp) {
-        uint p = sorted_pair[pc.sorted_off_elems + pos];
-        t = p / pc.top_k;
-        uint s = p - t * pc.top_k;
-        sx = s % pc.n_x_slots;
-        int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
-        int slot = raw_id;
-        if (pc.n_logical > 0u) slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
-        uint sb = uint(slot) * 16u;
-        sl_signs_in = slot_meta[sb + 3u];
-        sl_pc = slot_meta[sb + 9u];
-        sl_flags = slot_meta[sb + 10u];
-        if (bx * 128u >= sl_pc) active_grp = false;
-    }
-
-    vec4 v = vec4(0.0);
-    if (active_grp) {
-        uint blk_off = bx * 128u;
-        uint xbase = pc.x_off_elems + t * pc.x_tok_s + sx * pc.x_slot_s;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint i = blk_off + lane + 32u * j;
-            v[j] = (i < pc.valid_cols) ? x_data[xbase + i] : 0.0;
+    uint n_valid_ceil4 = (n_valid + 3u) & ~3u;
+    for (uint pos_base = gl_WorkGroupID.y * 4u; pos_base < n_valid_ceil4; pos_base += gl_NumWorkGroups.y * 4u) {
+        uint pos = pos_base + grp;
+        bool active_grp = (pos < n_valid);
+        uint sl_pc = 0u;
+        uint sl_flags = 0u;
+        uint sl_signs_in = 0u;
+        uint t = 0u, sx = 0u;
+        if (active_grp) {
+            uint p = sorted_pair[pc.sorted_off_elems + pos];
+            t = p / pc.top_k;
+            uint s = p - t * pc.top_k;
+            sx = s % pc.n_x_slots;
+            int raw_id = ids_data[pc.ids_off_elems + t * pc.ids_tok_s + s * pc.ids_slot_s];
+            int slot = raw_id;
+            if (pc.n_logical > 0u) {
+                if (raw_id < 0 || uint(raw_id) >= pc.n_logical) {
+                    active_grp = false;
+                } else {
+                    slot = e2s_data[pc.e2s_off_elems + uint(raw_id)];
+                }
+            }
+            if (active_grp && (slot < 0 || uint(slot) >= pc.n_slots)) {
+                active_grp = false;
+            }
+            if (active_grp) {
+                uint sb = uint(slot) * 16u;
+                sl_signs_in = slot_meta[sb + 3u];
+                sl_pc = slot_meta[sb + 9u];
+                sl_flags = slot_meta[sb + 10u];
+                if ((sl_flags & 0x80000000u) == 0u || bx * 128u >= sl_pc) active_grp = false;
+            }
         }
-        if ((sl_flags & FTQ_FLAG_ROT_IN_128) != 0u) {
-            vec4 sg_v;
+
+        vec4 v = vec4(0.0);
+        if (active_grp) {
+            uint blk_off = bx * 128u;
+            uint xbase = pc.x_off_elems + t * pc.x_tok_s + sx * pc.x_slot_s;
             for (uint j = 0u; j < 4u; ++j) {
-                sg_v[j] = load_sign_bit(sl_signs_in, blk_off + lane + 32u * j);
+                uint i = blk_off + lane + 32u * j;
+                v[j] = (i < pc.valid_cols) ? x_data[xbase + i] : 0.0;
             }
-            v = v * sg_v;
-            if (SPEC_SUBGROUP32 != 0u) {
-                v = fwht128_step_subgroup32(v, lane);
+            if ((sl_flags & FTQ_FLAG_ROT_IN_128) != 0u) {
+                vec4 sg_v;
+                for (uint j = 0u; j < 4u; ++j) {
+                    sg_v[j] = load_sign_bit(sl_signs_in, blk_off + lane + 32u * j);
+                }
+                v = v * sg_v;
+#ifndef FTQ_NO_SUBGROUP
+                if (SPEC_SUBGROUP32 != 0u) {
+                    v = fwht128_step_subgroup32(v, lane);
+                }
+#endif
             }
         }
-    }
 
-    if (SPEC_SUBGROUP32 == 0u) {
-        vec4 tv = fwht128_step_smem(v, grp, lane);
-        if (active_grp && (sl_flags & FTQ_FLAG_ROT_IN_128) != 0u) {
-            v = tv;
+#ifndef FTQ_NO_SUBGROUP
+        if (SPEC_SUBGROUP32 == 0u)
+#endif
+        {
+            vec4 tv = fwht128_step_smem(v, grp, lane);
+            if (active_grp && (sl_flags & FTQ_FLAG_ROT_IN_128) != 0u) {
+                v = tv;
+            }
         }
-    }
 
-    if (active_grp) {
-        uint dbase = pc.x_rot_off_elems + pos * pc.pc_max + bx * 128u;
-        for (uint j = 0u; j < 4u; ++j) {
-            x_rot[dbase + lane + 32u * j] = v[j];
+        if (active_grp) {
+            uint dbase = pc.x_rot_off_elems + pos * pc.pc_max + bx * 128u;
+            for (uint j = 0u; j < 4u; ++j) {
+                x_rot[dbase + lane + 32u * j] = v[j];
+            }
         }
     }
 }

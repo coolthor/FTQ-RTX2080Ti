@@ -39,6 +39,7 @@ layout(push_constant) uniform Push {
     uint scale_kind;
     uint lut_kind;
     uint verify_overflow;    // 1 when FTQ_VERIFY_I8_OVERFLOW=ON, else 0
+    uint blob_words;
 } pc;
 
 shared uint sm_lut_h2[1024];
@@ -69,142 +70,164 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
-    uint tr = gl_WorkGroupID.x;
     uint r = lane & 15u;
-    uint out_row = tr * 16u + r;
-
-    uint nc = pc.static_nc;
-    uint fb = pc.static_fb;
-    float fine_delta = pc.static_fine_delta;
-    uint row_word_off = 0u;
-    if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
-        ftq_read_row_meta(pc.row_meta_byte_off, tr, row_word_off, fine_delta, nc, fb);
-        row_word_off += (pc.payload_byte_off >> 2u);
-    } else {
-        uint stride_w = (nc >> 1u) + 8u * fb;
-        row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.padded_tiles_per_row * stride_w;
-    }
-
-    bool eligible = is_tile_row_i8_grid_eligible(pc.lut_kind, fb, fine_delta);
-    bool need_ovf_scan = (pc.verify_overflow != 0u) && (fb != 0u);
-    if (eligible && !need_ovf_scan) {
-        if (sg == 0u && lane < 16u && out_row < pc.out_rows) {
-            float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, out_row);
-            write_param(out_row, rs * 0.015625, rs, 64.0, 1u);
-        }
-        return;
-    }
-
-    ftq_load_lut_h2_to_smem(tid, 256u, pc.flags, pc.lut_kind,
-                            pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
-
+    uint total_tr = (pc.out_rows + 15u) >> 4u;
     uint tiles_per_row = (pc.out_cols + 15u) >> 4u;
-    uint stride_words = (nc >> 1u) + 8u * fb;
     uint half_sg = 2u * sg + (lane >> 4u);
-    uint mx_bits = 0u;
-    uint ovf = 0u;
-
     uint n_iters = (tiles_per_row + 15u) >> 4u;
-    for (uint it = 0u; it < n_iters; ++it) {
-        uint tc = it * 16u + half_sg;
-        bool tile_valid = (tc < tiles_per_row);
-        uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
-        vec2 pairs[8];
-        ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
-                                       pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
-        if (tile_valid && out_row < pc.out_rows) {
-            uint col_base = tc * 16u;
-            for (uint p = 0u; p < 8u; ++p) {
-                uint col0 = col_base + 2u * p;
-                if (col0 < pc.out_cols) {
-                    if (eligible) {
-                        float qx = roundEven(pairs[p].x * 64.0);
-                        if (qx < -127.0 || qx > 127.0) ovf = 1u;
+    bool lut_loaded = false;
+
+    for (uint tr = gl_WorkGroupID.x; tr < total_tr; tr += gl_NumWorkGroups.x) {
+        uint out_row = tr * 16u + r;
+
+        uint nc = pc.static_nc;
+        uint fb = pc.static_fb;
+        float fine_delta = pc.static_fine_delta;
+        uint row_word_off = 0u;
+        bool row_meta_valid = true;
+        if ((pc.flags & FTQ_FLAG_VAR_RATE) != 0u) {
+            ftq_read_row_meta_checked(pc.blob_words, pc.row_meta_byte_off, pc.payload_byte_off >> 2u,
+                                      tr, tiles_per_row, row_word_off, fine_delta, nc, fb, row_meta_valid);
+        } else {
+            uint stride_w = (nc >> 1u) + 8u * fb;
+            row_word_off = (pc.payload_byte_off >> 2u) + tr * pc.padded_tiles_per_row * stride_w;
+        }
+
+        if (!row_meta_valid) {
+            if (sg == 0u && lane < 16u && out_row < pc.out_rows) {
+                float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, out_row);
+                write_param(out_row, 0.0, rs, 0.0, 0u);
+            }
+            continue;
+        }
+
+        bool eligible = is_tile_row_i8_grid_eligible(pc.lut_kind, fb, fine_delta);
+        bool need_ovf_scan = (pc.verify_overflow != 0u) && (fb != 0u);
+        if (eligible && !need_ovf_scan) {
+            if (sg == 0u && lane < 16u && out_row < pc.out_rows) {
+                float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, out_row);
+                write_param(out_row, rs * 0.015625, rs, 64.0, 1u);
+            }
+            continue;
+        }
+
+        if (!lut_loaded) {
+            ftq_load_lut_h2_to_smem(tid, 256u, pc.flags, pc.lut_kind,
+                                    pc.lut_byte_off, pc.lut_byte_off, pc.lut_mask + 1u);
+            lut_loaded = true;
+        }
+
+        uint stride_words = (nc >> 1u) + 8u * fb;
+        uint mx_bits = 0u;
+        uint ovf = 0u;
+
+        for (uint it = 0u; it < n_iters; ++it) {
+            uint tc = it * 16u + half_sg;
+            bool tile_valid = (tc < tiles_per_row);
+            uint tile_w = row_word_off + (tile_valid ? tc : 0u) * stride_words;
+            vec2 pairs[8];
+            ftq_decode_pairs_uniform_guard(tile_w, tile_valid, r, nc, fb, fine_delta,
+                                           pc.lut_shift, pc.lut_mask, SPEC_SUBGROUP32 != 0u, pairs);
+            if (tile_valid && out_row < pc.out_rows) {
+                uint col_base = tc * 16u;
+                for (uint p = 0u; p < 8u; ++p) {
+                    uint col0 = col_base + 2u * p;
+                    if (col0 < pc.out_cols) {
+                        if (eligible) {
+                            float qx = roundEven(pairs[p].x * 64.0);
+                            if (qx < -127.0 || qx > 127.0) ovf = 1u;
+                        }
+                        mx_bits = max(mx_bits, floatBitsToUint(pairs[p].x) & 0x7FFFFFFFu);
                     }
-                    mx_bits = max(mx_bits, floatBitsToUint(pairs[p].x) & 0x7FFFFFFFu);
-                }
-                if (col0 + 1u < pc.out_cols) {
-                    if (eligible) {
-                        float qy = roundEven(pairs[p].y * 64.0);
-                        if (qy < -127.0 || qy > 127.0) ovf = 1u;
+                    if (col0 + 1u < pc.out_cols) {
+                        if (eligible) {
+                            float qy = roundEven(pairs[p].y * 64.0);
+                            if (qy < -127.0 || qy > 127.0) ovf = 1u;
+                        }
+                        mx_bits = max(mx_bits, floatBitsToUint(pairs[p].y) & 0x7FFFFFFFu);
                     }
-                    mx_bits = max(mx_bits, floatBitsToUint(pairs[p].y) & 0x7FFFFFFFu);
                 }
             }
         }
-    }
 
-    sm_mx[half_sg][r] = mx_bits;
-    sm_ovf[half_sg][r] = ovf;
-    barrier();
+        sm_mx[half_sg][r] = mx_bits;
+        sm_ovf[half_sg][r] = ovf;
+        barrier();
 
-    if (sg == 0u && lane < 16u && out_row < pc.out_rows) {
-        uint m_raw_u = 0u;
-        uint o = 0u;
-        for (uint i = 0u; i < 16u; ++i) {
-            m_raw_u = max(m_raw_u, sm_mx[i][r]);
-            o |= sm_ovf[i][r];
-        }
-        float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, out_row);
-        uint rs_u = floatBitsToUint(rs) & 0x7FFFFFFFu;
-        if (eligible && o == 0u) {
-            write_param(out_row, rs * 0.015625, rs, 64.0, 1u);
-        } else if (m_raw_u == 0u || rs_u == 0u) {
-            write_param(out_row, 0.0, rs, 0.0, 0u);
-        } else {
-            float m_raw = uintBitsToFloat(m_raw_u);
-            int exp_sum = int((rs_u >> 23u) & 0xFFu) + int((m_raw_u >> 23u) & 0xFFu) - 254;
-            bool tiny_candidate = (rs_u < 0x05800000u) || (m_raw_u < 0x05800000u) || (exp_sum < -115);
-            if (tiny_candidate) {
-                float rs_b = rs, m_raw_b = m_raw;
-                int shift = 0;
-                uint mode = 0u;
-                if (rs_u < 0x21800000u) {
-                    rs_b = ldexp_pow2_f32(rs, 64);
-                    shift += 64;
-                    mode = 2u;
-                }
-                if (m_raw_u < 0x21800000u) {
-                    m_raw_b = ldexp_pow2_f32(m_raw, 64);
-                    shift += 64;
-                    mode = 3u;
-                }
-                if (shift == 0) {
-                    rs_b = ldexp_pow2_f32(rs, 64);
-                    shift = 64;
-                    mode = 2u;
-                }
-                if (exp_sum < -115) {
-                    float m_b = m_raw_b * rs_b;
-                    if (m_b <= 0.0) {
-                        write_param(out_row, 0.0, rs, 0.0, 0u);
+        if (sg == 0u && lane < 16u && out_row < pc.out_rows) {
+            uint m_raw_u = 0u;
+            uint o = 0u;
+            for (uint i = 0u; i < 16u; ++i) {
+                m_raw_u = max(m_raw_u, sm_mx[i][r]);
+                o |= sm_ovf[i][r];
+            }
+            float rs = ftq_read_scale(pc.scales_byte_off, pc.scale_kind, out_row);
+            uint rs_u = floatBitsToUint(rs) & 0x7FFFFFFFu;
+            if (eligible && o == 0u) {
+                write_param(out_row, rs * 0.015625, rs, 64.0, 1u);
+            } else if (m_raw_u == 0u || rs_u == 0u) {
+                write_param(out_row, 0.0, rs, 0.0, 0u);
+            } else {
+                float m_raw = uintBitsToFloat(m_raw_u);
+                int exp_sum = int((rs_u >> 23u) & 0xFFu) + int((m_raw_u >> 23u) & 0xFFu) - 254;
+                bool tiny_candidate = (rs_u < 0x05800000u) || (m_raw_u < 0x05800000u) || (exp_sum < -115);
+                if (tiny_candidate) {
+                    float rs_b = rs, m_raw_b = m_raw;
+                    int shift = 0;
+                    uint mode = 0u;
+                    if (rs_u < 0x21800000u) {
+                        rs_b = ldexp_pow2_f32(rs, 64);
+                        shift += 64;
+                        mode = 2u;
+                    }
+                    if (m_raw_u < 0x21800000u) {
+                        m_raw_b = ldexp_pow2_f32(m_raw, 64);
+                        shift += 64;
+                        mode = 3u;
+                    }
+                    if (shift == 0) {
+                        rs_b = ldexp_pow2_f32(rs, 64);
+                        shift = 64;
+                        mode = 2u;
+                    }
+                    if (exp_sum < -115) {
+                        float m_b = m_raw_b * abs(rs_b);
+                        if (m_b <= 0.0) {
+                            write_param(out_row, 0.0, rs, 0.0, 0u);
+                        } else {
+                            float sc = ldexp_pow2_f32(ftq_div_rn_f32(m_b, 127.0), -shift);
+                            write_param(out_row, sc, rs_b, m_b, mode);
+                        }
                     } else {
-                        float sc = ldexp_pow2_f32(ftq_div_rn_f32(m_b, 127.0), -shift);
-                        write_param(out_row, sc, rs_b, m_b, mode);
+                        float rs_s = rs_b, m_s = m_raw_b;
+                        int net_shift = shift;
+                        if (m_raw_u >= 0x5D800000u) {
+                            m_s = ldexp_pow2_f32(m_raw_b, -64);
+                            net_shift -= 64;
+                        }
+                        if (rs_u >= 0x5D800000u) {
+                            rs_s = ldexp_pow2_f32(rs_b, -64);
+                            net_shift -= 64;
+                        }
+                        precise float ms_prod = m_s * rs_s;
+                        float m = ldexp_pow2_f32(ms_prod, -net_shift);
+                        float sc = ftq_div_rn_f32(m, 127.0);
+                        if (rs_u < 0x00800000u) {
+                            float m_b = ldexp_pow2_f32(abs(m), 64);
+                            write_param(out_row, sc, rs_b, m_b, 2u);
+                        } else {
+                            float inv = ftq_div_rn_f32(127.0, m);
+                            write_param(out_row, sc, rs, inv, 0u);
+                        }
                     }
                 } else {
-                    float rs_s = rs_b, m_s = m_raw_b;
-                    int net_shift = shift;
-                    if (m_raw_u >= 0x5D800000u) {
-                        m_s = ldexp_pow2_f32(m_raw_b, -64);
-                        net_shift -= 64;
-                    }
-                    if (rs_u >= 0x5D800000u) {
-                        rs_s = ldexp_pow2_f32(rs_b, -64);
-                        net_shift -= 64;
-                    }
-                    precise float ms_prod = m_s * rs_s;
-                    float m = ldexp_pow2_f32(ms_prod, -net_shift);
+                    precise float m = m_raw * rs;
                     float sc = ftq_div_rn_f32(m, 127.0);
                     float inv = ftq_div_rn_f32(127.0, m);
                     write_param(out_row, sc, rs, inv, 0u);
                 }
-            } else {
-                precise float m = m_raw * rs;
-                float sc = ftq_div_rn_f32(m, 127.0);
-                float inv = ftq_div_rn_f32(127.0, m);
-                write_param(out_row, sc, rs, inv, 0u);
             }
         }
+        barrier();
     }
 }

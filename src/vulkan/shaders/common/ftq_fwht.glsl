@@ -25,7 +25,7 @@ vec4 fwht128_step_smem(vec4 v, uint grp, uint lane) {
     barrier();
 
     bool extreme = (umax > 0x78000000u && umax < 0x7F800000u);
-    bool tiny = (umax > 0u && umax < 0x05800000u);
+    bool tiny = (umax > 0u && umax < 0x10000000u);
     if (extreme) {
         v *= 0.00390625;
     } else if (tiny) {

@@ -4,12 +4,14 @@
 #ifndef FTQ_COMMON_GLSL
 #define FTQ_COMMON_GLSL
 
+#ifndef FTQ_NO_SUBGROUP
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
+#endif
 
 // Format flags (mirror include/ftq/ftq.h)
 const uint FTQ_FLAG_ROT_IN_128  = 1u;
@@ -43,9 +45,26 @@ uint read_u16_u32buf(uint word_lo, uint word_hi, uint byte_off) {
     return ((word_lo >> 24u) | ((word_hi & 0xFFu) << 8u)) & 0xFFFFu;
 }
 
-// IEEE-754 binary16 -> float32 (exact bit-for-bit, avoids GLSL half quirks on subnormals/NaN)
+// IEEE-754 binary16 -> float32 (pure integer, preserves FP16 subnormals under GPU FTZ).
 float fp16_bits_to_f32(uint h) {
-    return unpackHalf2x16(h & 0xFFFFu).x;
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp  = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x03FFu;
+    uint bits;
+    if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else if (exp != 0u) {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    } else if (mant == 0u) {
+        bits = sign;
+    } else {
+        int msb = findMSB(mant);
+        uint shift = uint(10 - msb);
+        uint norm_mant = (mant << shift) & 0x03FFu;
+        uint norm_exp = 113u - shift;
+        bits = sign | (norm_exp << 23u) | (norm_mant << 13u);
+    }
+    return uintBitsToFloat(bits);
 }
 
 // Exact ldexp(x, delta_exp) in FP32 without overflow/underflow loss on intermediate products.
@@ -109,12 +128,13 @@ float rint_f32(float x) {
     return roundEven(x);
 }
 
-// IEEE-754 correctly rounded FP32 division (eliminates Vulkan's 2.5-ULP OpFDiv allowance on NVIDIA).
+// Two-step FMA residual refinement for FP32 division (reduces Vulkan's 2.5-ULP OpFDiv error without float64).
 float ftq_div_rn_f32(float a, float b) {
     precise float q = a / b;
-    precise float r = fma(-q, b, a);
-    precise float corr = r / b;
-    precise float res = q + corr;
+    precise float r1 = fma(-q, b, a);
+    precise float q1 = q + (r1 / b);
+    precise float r2 = fma(-q1, b, a);
+    precise float res = q1 + (r2 / b);
     return res;
 }
 
@@ -194,13 +214,14 @@ uint window_extract16(uint hi, uint lo, uint s) {
     return ((hi << (s - 16u)) | (lo >> (48u - s))) & 0xFFFFu;
 }
 
+#ifndef FTQ_NO_SUBGROUP
 // Warp-level 128-point orthonormal FWHT (32 lanes x 4 floats per lane).
 // Caller MUST guarantee subgroupSize == 32 and all 32 lanes active (uniform control flow).
 vec4 fwht128_step_subgroup32(vec4 v, uint lane) {
     uvec4 au = floatBitsToUint(v) & 0x7FFFFFFFu;
     uint umax = subgroupMax(max(max(au.x, au.y), max(au.z, au.w)));
     bool extreme = (umax > 0x78000000u && umax < 0x7F800000u);
-    bool tiny = (umax > 0u && umax < 0x05800000u);
+    bool tiny = (umax > 0u && umax < 0x10000000u);
     if (extreme) {
         v *= 0.00390625;
     } else if (tiny) {
@@ -220,5 +241,6 @@ vec4 fwht128_step_subgroup32(vec4 v, uint lane) {
     }
     return v;
 }
+#endif
 
 #endif // FTQ_COMMON_GLSL
