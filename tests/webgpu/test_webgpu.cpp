@@ -3,12 +3,19 @@
 
 #include "ftq/ftq.hpp"
 #include "ftq/ftq_webgpu.h"
+#include "../../src/core/ftq_internal.hpp"
 #include "test_common.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -176,6 +183,9 @@ WGPUBuffer make_wgpu_buf(WGPUDevice dev, WGPUBufferUsage usage, uint64_t bytes, 
 float max_abs_diff(const float *a, const float *b, size_t n) {
     float mx = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         mx = std::max(mx, std::fabs(a[i] - b[i]));
     }
     return mx;
@@ -184,6 +194,9 @@ float max_abs_diff(const float *a, const float *b, size_t n) {
 float max_rel_diff(const float *a, const float *b, size_t n, float floor_eps = 1e-5f) {
     float mx = 0.0f;
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         const float denom = std::max(std::fabs(b[i]), floor_eps);
         mx = std::max(mx, std::fabs(a[i] - b[i]) / denom);
     }
@@ -194,10 +207,111 @@ float max_norm_rel_diff(const float *a, const float *b, size_t n, float floor_ep
     float num = 0.0f;
     float den = floor_eps;
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
         num = std::max(num, std::fabs(a[i] - b[i]));
         den = std::max(den, std::fabs(b[i]));
     }
     return num / den;
+}
+
+WGPUAdapter request_test_adapter(WGPUInstance inst) {
+    struct AD {
+        std::mutex mu;
+        bool done = false;
+        bool abandoned = false;
+        WGPUAdapter ad = nullptr;
+    };
+    auto st = std::make_shared<AD>();
+    auto *holder = new std::shared_ptr<AD>(st);
+    WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+    aopts.powerPreference = WGPUPowerPreference_HighPerformance;
+    WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    acb.mode = WGPUCallbackMode_AllowSpontaneous;
+    acb.callback = [](WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView, void *u1, void *) {
+        auto *h = static_cast<std::shared_ptr<AD> *>(u1);
+        std::shared_ptr<AD> p = *h;
+        delete h;
+        std::lock_guard<std::mutex> lk(p->mu);
+        if (p->abandoned) {
+            if (a) wgpuAdapterRelease(a);
+            return;
+        }
+        if (s == WGPURequestAdapterStatus_Success) p->ad = a;
+        p->done = true;
+    };
+    acb.userdata1 = holder;
+    (void)wgpuInstanceRequestAdapter(inst, &aopts, acb);
+    for (int it = 0; it < 100000; ++it) {
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            if (st->done) {
+                WGPUAdapter out = st->ad;
+                st->ad = nullptr;
+                return out;
+            }
+        }
+        wgpuInstanceProcessEvents(inst);
+        std::this_thread::yield();
+    }
+    std::lock_guard<std::mutex> lk(st->mu);
+    if (st->done) {
+        WGPUAdapter out = st->ad;
+        st->ad = nullptr;
+        return out;
+    }
+    st->abandoned = true;
+    return nullptr;
+}
+
+WGPUDevice request_test_device(WGPUInstance inst, WGPUAdapter ad, const WGPULimits *req_lim) {
+    struct DD {
+        std::mutex mu;
+        bool done = false;
+        bool abandoned = false;
+        WGPUDevice dev = nullptr;
+    };
+    auto st = std::make_shared<DD>();
+    auto *holder = new std::shared_ptr<DD>(st);
+    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.requiredLimits = req_lim;
+    WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    dcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    dcb.callback = [](WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView, void *u1, void *) {
+        auto *h = static_cast<std::shared_ptr<DD> *>(u1);
+        std::shared_ptr<DD> p = *h;
+        delete h;
+        std::lock_guard<std::mutex> lk(p->mu);
+        if (p->abandoned) {
+            if (d) wgpuDeviceRelease(d);
+            return;
+        }
+        if (s == WGPURequestDeviceStatus_Success) p->dev = d;
+        p->done = true;
+    };
+    dcb.userdata1 = holder;
+    (void)wgpuAdapterRequestDevice(ad, &ddesc, dcb);
+    for (int it = 0; it < 100000; ++it) {
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            if (st->done) {
+                WGPUDevice out = st->dev;
+                st->dev = nullptr;
+                return out;
+            }
+        }
+        wgpuInstanceProcessEvents(inst);
+        std::this_thread::yield();
+    }
+    std::lock_guard<std::mutex> lk(st->mu);
+    if (st->done) {
+        WGPUDevice out = st->dev;
+        st->dev = nullptr;
+        return out;
+    }
+    st->abandoned = true;
+    return nullptr;
 }
 
 int test_runtime_and_abi(ftq_webgpu_ctx *ctx) {
@@ -277,52 +391,11 @@ int test_runtime_and_abi(ftq_webgpu_ctx *ctx) {
     wgpuCommandBufferRelease(cmdB);
     wgpuCommandBufferRelease(cmdA);
 
-    // Trigger a sync op to flush queue, then verify via get_rows/sync? Wait: read back by1/by2 cleanly:
-    // Use ftq_webgpu_fwht128_batch_f32 as barrier? No, let's verify via encode_gemm + sync? Better: copy by1/by2 via another sync?
-    // Wait: we don't have public readback helper yet; let's verify by running fwht or copying via a small helper or testing error paths:
-    // Actually we can verify by running a 0-rotation identity? No, let's NOT guess: just add a clean WGPU map helper using wgpuDevicePoll? No, test_webgpu shouldn't include wgpu.h if testing standard webgpu.h!
-    // Wait: standard webgpu.h wait: `ftq_webgpu_gemv_f32` waits on `ctx->queue`! Let's submit an extra sync wait via `ftq_webgpu_gemv_f32`? Even simpler: verify `read_wgpu_buf` OR check if `test_webgpu` can include `<webgpu/webgpu.h>` only and wait via a tiny sync `ftq_webgpu_fwht128_batch_f32`? Still can't map without `wgpuDevicePoll` in `wgpu-native`!
-    // Look at why: in `wgpu-native v29`, `wgpuQueueOnSubmittedWorkDone` and `wgpuBufferMapAsync` callbacks ONLY fire inside `wgpuDevicePoll`!
-    // So in `test_webgpu.cpp`, we can verify multi-encoder out-of-order via a subsequent `encode_fwht128`? No, to read `by1` and `by2` back to host in a `wgpu-native` test, either link `wgpuDevicePoll` or add `ftq_webgpu_wait_idle(ctx)`? Wait: we shouldn't change the header needlessly unless useful, OR test_webgpu can just call `ftq_webgpu_gemv_f32` (wait) and declare `extern "C" int wgpuDevicePoll(WGPUDevice, uint32_t, const void *);` ONLY inside `test_webgpu.cpp`? Yes! Wait: `test_webgpu` links `ftq_webgpu`, which links `wgpu_native` privately, so `wgpuDevicePoll` isn't exported on Linux unless linked directly. What if we just check `ftq_webgpu_encode_*` rejection paths AND test multi-encoder by passing `by1`/`by2` into a subsequent `encode_gemm_f32_with_epilogue` (`EXT_UP` or `BIAS_FULL`)? Wait: we STILL need to read the final result back! Let's check: does `ftq_webgpu_gemv_f32` return `y`? No, `gemv_f32` takes host `const float *x`.
-    // Wait: in CMakeLists.txt, `test_ftq_webgpu` CAN link `"${FTQ_WEBGPU_LIBRARY}"` or we can check if `wgpuBufferMapAsync` fires during `ftq_webgpu_gemv_f32` (which calls `wgpuDevicePoll` inside `ftq_webgpu`!).
-    // WAIT A SECOND! If we call `wgpuBufferMapAsync(stg, ...)` and THEN call a trivial `ftq_webgpu_gemv_f32` (which loops `wgpuDevicePoll(device, true)` inside `libftq_webgpu`), `wgpuDevicePoll` services ALL pending callbacks on `device`, including `stg`'s `mapAsync`!!
-    // Let's verify that! `wgpuDevicePoll(device, true, NULL)` drains ALL pending callbacks on `device`. Still, linking `${FTQ_WEBGPU_LIBRARY}` or calling `ftq_webgpu_gemv_f32` as a poll pump — wait: `test_ftq_webgpu` shouldn't rely on side-effects of `gemv` to pump callbacks; let's check if we even need `wgpuDevicePoll` in `test_webgpu.cpp` or if `ftq_webgpu_wait_idle` / polling via a trivial sync call works. Actually let's add `ftq_webgpu_sync(ftq_webgpu_ctx *ctx)`? Let's keep `ftq_webgpu.h` exact to the plan and pump `mapAsync` via a tiny `ftq_webgpu_fwht128_batch_f32` dummy call in `test_webgpu.cpp` while `!ms.done`! That uses ONLY standard `webgpu.h` + `ftq_webgpu.h`!
-
-    auto read_back = [&](WGPUBuffer src, size_t off, size_t bytes, void *dst) -> bool {
-        const uint64_t csz = (uint64_t(bytes) + 3ull) & ~3ull;
-        WGPUBuffer stg = make_wgpu_buf(dev, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, csz, nullptr);
-        if (!stg) return false;
-        WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, nullptr);
-        wgpuCommandEncoderCopyBufferToBuffer(e, src, off, stg, 0u, csz);
-        WGPUCommandBuffer c = wgpuCommandEncoderFinish(e, nullptr);
-        wgpuCommandEncoderRelease(e);
-        wgpuQueueSubmit(queue, 1u, &c);
-        wgpuCommandBufferRelease(c);
-        struct MS { bool done = false; WGPUMapAsyncStatus st = WGPUMapAsyncStatus_Error; } ms;
-        WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-        mcb.mode = WGPUCallbackMode_AllowSpontaneous;
-        mcb.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void *u1, void *) {
-            auto *p = static_cast<MS *>(u1); p->st = s; p->done = true;
-        };
-        mcb.userdata1 = &ms;
-        wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0u, size_t(csz), mcb);
-        float dummy[128]{};
-        for (int tries = 0; !ms.done && tries < 20; ++tries) {
-            ftq_webgpu_fwht128_batch_f32(ctx, dummy, 1u, 128u, nullptr, 1);
-        }
-        bool ok = ms.done && ms.st == WGPUMapAsyncStatus_Success;
-        if (ok) {
-            const void *p = wgpuBufferGetConstMappedRange(stg, 0u, size_t(csz));
-            std::memcpy(dst, p, bytes);
-            wgpuBufferUnmap(stg);
-        }
-        wgpuBufferRelease(stg);
-        return ok;
-    };
+    bool read_back_with_ctx(ftq_webgpu_ctx *ctx, WGPUBuffer src, size_t off, size_t bytes, void *dst);
 
     std::vector<float> out1(32), out2(32);
-    CHECK(read_back(by1, 0u, 32 * 4, out1.data()), "read back cmdA");
-    CHECK(read_back(by2, 16u, 32 * 4, out2.data()), "read back cmdB");
+    CHECK(read_back_with_ctx(ctx, by1, 0u, 32 * 4, out1.data()), "read back cmdA");
+    CHECK(read_back_with_ctx(ctx, by2, 16u, 32 * 4, out2.data()), "read back cmdB");
     CHECK(max_abs_diff(out1.data(), ref1.data(), 32) < 1e-4f, "out-of-order cmdA exact");
     CHECK(max_abs_diff(out2.data(), ref2.data(), 32) < 1e-4f, "out-of-order cmdB exact");
     wgpuBufferRelease(bx);
@@ -744,6 +817,959 @@ int test_epilogue(ftq_webgpu_ctx *ctx) {
     return 0;
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    ScopedEnvVar(const char *k, const char *v) : name(k) {
+        if (const char *prev = std::getenv(k)) {
+            had_old = true;
+            old_val = prev;
+        }
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    }
+    ~ScopedEnvVar() {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), had_old ? old_val.c_str() : "");
+#else
+        if (had_old) setenv(name.c_str(), old_val.c_str(), 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+};
+
+bool read_back_with_ctx(ftq_webgpu_ctx *ctx, WGPUBuffer src, size_t off, size_t bytes, void *dst) {
+    WGPUDevice dev = ftq_webgpu_device(ctx);
+    WGPUQueue queue = ftq_webgpu_queue(ctx);
+    const uint64_t csz = (uint64_t(bytes) + 3ull) & ~3ull;
+    WGPUBuffer stg = make_wgpu_buf(dev, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst, csz, nullptr);
+    if (!stg) return false;
+    WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(e, src, off, stg, 0u, csz);
+    WGPUCommandBuffer c = wgpuCommandEncoderFinish(e, nullptr);
+    wgpuCommandEncoderRelease(e);
+    wgpuQueueSubmit(queue, 1u, &c);
+    wgpuCommandBufferRelease(c);
+    struct MS {
+        std::atomic<bool> done{false};
+        WGPUMapAsyncStatus st = WGPUMapAsyncStatus_Error;
+    };
+    auto ms = std::make_shared<MS>();
+    auto *mholder = new std::shared_ptr<MS>(ms);
+    WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void *u1, void *) {
+        auto *h = static_cast<std::shared_ptr<MS> *>(u1);
+        std::shared_ptr<MS> p = *h;
+        delete h;
+        p->st = s;
+        p->done.store(true, std::memory_order_release);
+    };
+    mcb.userdata1 = mholder;
+    wgpuBufferMapAsync(stg, WGPUMapMode_Read, 0u, size_t(csz), mcb);
+    float dummy[128]{};
+    for (int tries = 0; !ms->done.load(std::memory_order_acquire) && tries < 40; ++tries) {
+        ftq_webgpu_fwht128_batch_f32(ctx, dummy, 1u, 128u, nullptr, 1);
+    }
+    const bool ok = ms->done.load(std::memory_order_acquire) && ms->st == WGPUMapAsyncStatus_Success;
+    if (ok) {
+        const void *p = wgpuBufferGetConstMappedRange(stg, 0u, size_t(csz));
+        std::memcpy(dst, p, bytes);
+        wgpuBufferUnmap(stg);
+    }
+    wgpuBufferRelease(stg);
+    return ok;
+}
+
+WGPUErrorType pop_validation_scope_sync(ftq_webgpu_ctx *ctx) {
+    struct ES {
+        std::atomic<bool> done{false};
+        WGPUErrorType type = WGPUErrorType_Unknown;
+    };
+    auto es = std::make_shared<ES>();
+    auto *eholder = new std::shared_ptr<ES>(es);
+    WGPUPopErrorScopeCallbackInfo pcb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    pcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    pcb.callback = [](WGPUPopErrorScopeStatus, WGPUErrorType t, WGPUStringView, void *u1, void *) {
+        auto *h = static_cast<std::shared_ptr<ES> *>(u1);
+        std::shared_ptr<ES> p = *h;
+        delete h;
+        p->type = t;
+        p->done.store(true, std::memory_order_release);
+    };
+    pcb.userdata1 = eholder;
+    wgpuDevicePopErrorScope(ftq_webgpu_device(ctx), pcb);
+    float dummy[128]{};
+    for (int tries = 0; !es->done.load(std::memory_order_acquire) && tries < 40; ++tries) {
+        ftq_webgpu_fwht128_batch_f32(ctx, dummy, 1u, 128u, nullptr, 1);
+    }
+    return es->done.load(std::memory_order_acquire) ? es->type : WGPUErrorType_Unknown;
+}
+
+int test_subgroup_gating_and_long_k(ftq_webgpu_ctx *ctx) {
+    // 1. Verify subgroup gating unit logic + FTQ_WEBGPU_NO_SUBGROUPS=1 vs default parity.
+    auto can_sg32 = [](uint32_t feat, uint32_t mn, uint32_t mx) {
+        return (feat & FTQ_WEBGPU_FEAT_SUBGROUPS) != 0u && mn == 32u && mx == 32u;
+    };
+    CHECK(!can_sg32(0u, 32u, 32u), "no feature -> false");
+    CHECK(!can_sg32(FTQ_WEBGPU_FEAT_SUBGROUPS, 8u, 8u), "wave8 -> false");
+    CHECK(!can_sg32(FTQ_WEBGPU_FEAT_SUBGROUPS, 16u, 64u), "wave16..64 -> false");
+    CHECK(!can_sg32(FTQ_WEBGPU_FEAT_SUBGROUPS, 64u, 64u), "wave64 -> false");
+    CHECK(can_sg32(FTQ_WEBGPU_FEAT_SUBGROUPS, 32u, 32u), "wave32 -> true");
+
+    ftq_webgpu_ctx *ctx_nosg = nullptr;
+    {
+        ScopedEnvVar env_nosg("FTQ_WEBGPU_NO_SUBGROUPS", "1");
+        CHECK(ftq_webgpu_create(&ctx_nosg) == FTQ_OK && ctx_nosg != nullptr, "create nosg ctx");
+    }
+
+    // Long-K (pc >= 1024, nc=32) static + VAR_RATE GEMV under NO_SUBGROUPS (WGPU-02 cw_sm WAR test) and default.
+    ftq_test::Rng rng{0x20261217ull};
+    for (bool var_rate : {false, true}) {
+        std::vector<uint16_t> vr = {16u, 32u, 16u, 32u};
+        EncodedTensorOwned enc;
+        CHECK(enc.build(64, 1024, 16, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16,
+                        var_rate ? 5101u : 5100u, nullptr, var_rate ? &vr : nullptr), "build long-K nc32");
+        ftq_webgpu_tensor *wt_def = nullptr, *wt_nosg = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt_def) == FTQ_OK, "wt_def");
+        CHECK(ftq_webgpu_tensor_create(ctx_nosg, &enc.view, &wt_nosg) == FTQ_OK, "wt_nosg");
+
+        std::vector<float> x(1024), y_cpu(64), y_def(64), y_nosg(64);
+        for (float &v : x) v = rng.grand();
+        CHECK(ftq_gemv_f32(&enc.view, x.data(), y_cpu.data(), nullptr) == FTQ_OK, "cpu long-K");
+        CHECK(ftq_webgpu_gemv_f32(ctx, wt_def, x.data(), y_def.data()) == FTQ_OK, "gpu def long-K");
+        CHECK(ftq_webgpu_gemv_f32(ctx_nosg, wt_nosg, x.data(), y_nosg.data()) == FTQ_OK, "gpu nosg long-K");
+        CHECK(max_norm_rel_diff(y_def.data(), y_cpu.data(), 64, 1e-4f) < 1e-4f, "def long-K match");
+        CHECK(max_norm_rel_diff(y_nosg.data(), y_cpu.data(), 64, 1e-4f) < 1e-4f, "nosg long-K match");
+
+        ftq_webgpu_tensor_destroy(wt_def);
+        ftq_webgpu_tensor_destroy(wt_nosg);
+    }
+
+    // FWHT and ROW_TILE get_rows default vs NO_SUBGROUPS comparison.
+    {
+        const uint32_t batch = 4u, width = 256u;
+        std::vector<float> base(batch * width), ref(batch * width), g_def, g_nosg;
+        for (float &v : base) v = rng.grand();
+        std::vector<uint8_t> signs(width / 8u, 0xA5u);
+        ref = base;
+        for (uint32_t b = 0u; b < batch; ++b) {
+            ftq_fwht128_f32(ref.data() + size_t(b) * width, width / 128u, signs.data(), 1);
+        }
+        g_def = base;
+        g_nosg = base;
+        CHECK(ftq_webgpu_fwht128_batch_f32(ctx, g_def.data(), batch, width, signs.data(), 1) == FTQ_OK, "fwht def");
+        CHECK(ftq_webgpu_fwht128_batch_f32(ctx_nosg, g_nosg.data(), batch, width, signs.data(), 1) == FTQ_OK, "fwht nosg");
+        CHECK(max_abs_diff(g_def.data(), ref.data(), ref.size()) < 1e-4f, "fwht def match");
+        CHECK(max_abs_diff(g_nosg.data(), ref.data(), ref.size()) < 1e-4f, "fwht nosg match");
+
+        EncodedTensorOwned rt;
+        CHECK(rt.build(32, 256, 25, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 5200u),
+              "build rt get_rows");
+        ftq_webgpu_tensor *wrt_def = nullptr, *wrt_nosg = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &rt.view, &wrt_def) == FTQ_OK, "wrt_def");
+        CHECK(ftq_webgpu_tensor_create(ctx_nosg, &rt.view, &wrt_nosg) == FTQ_OK, "wrt_nosg");
+        std::vector<int32_t> ids = {0, 7, 31, 1, 15};
+        std::vector<float> gr_cpu(ids.size() * 256u), gr_def(ids.size() * 256u), gr_nosg(ids.size() * 256u);
+        CHECK(ftq_get_rows_f32(&rt.view, ids.data(), uint32_t(ids.size()), gr_cpu.data(), 256u * 4u, nullptr) == FTQ_OK,
+              "cpu get_rows");
+        CHECK(ftq_webgpu_get_rows_f32(ctx, wrt_def, ids.data(), uint32_t(ids.size()), gr_def.data(), 0) == FTQ_OK,
+              "def get_rows");
+        CHECK(ftq_webgpu_get_rows_f32(ctx_nosg, wrt_nosg, ids.data(), uint32_t(ids.size()), gr_nosg.data(), 0) == FTQ_OK,
+              "nosg get_rows");
+        CHECK(max_abs_diff(gr_def.data(), gr_cpu.data(), gr_cpu.size()) < 1e-4f, "def get_rows match");
+        CHECK(max_abs_diff(gr_nosg.data(), gr_cpu.data(), gr_cpu.size()) < 1e-4f, "nosg get_rows match");
+        // Verify negative row IDs zero out cleanly on WebGPU under both default and non-subgroup paths.
+        std::vector<int32_t> ids_neg = {-1, 7};
+        std::vector<float> gr_neg_def(ids_neg.size() * 256u, 1.0f), gr_neg_nosg(ids_neg.size() * 256u, 1.0f);
+        CHECK(ftq_webgpu_get_rows_f32(ctx, wrt_def, ids_neg.data(), uint32_t(ids_neg.size()), gr_neg_def.data(), 0) == FTQ_OK,
+              "def get_rows neg");
+        CHECK(ftq_webgpu_get_rows_f32(ctx_nosg, wrt_nosg, ids_neg.data(), uint32_t(ids_neg.size()), gr_neg_nosg.data(), 0) == FTQ_OK,
+              "nosg get_rows neg");
+        for (uint32_t c = 0u; c < 256u; ++c) {
+            CHECK(gr_neg_def[c] == 0.0f && gr_neg_nosg[c] == 0.0f, "get_rows negative row zeroed");
+        }
+        ftq_webgpu_tensor_destroy(wrt_def);
+        ftq_webgpu_tensor_destroy(wrt_nosg);
+    }
+
+    // Device requested without Subgroups feature must clear FTQ_WEBGPU_FEAT_SUBGROUPS and still pass.
+    {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        WGPUInstance inst = wgpuCreateInstance(&idesc);
+        CHECK(inst != nullptr, "inst for no-sg device");
+        WGPUAdapter ad = request_test_adapter(inst);
+        CHECK(ad != nullptr, "request_test_adapter no-sg");
+        WGPULimits alim = WGPU_LIMITS_INIT;
+        wgpuAdapterGetLimits(ad, &alim);
+        WGPUDevice dev_no_sg = request_test_device(inst, ad, &alim);
+        CHECK(dev_no_sg != nullptr, "request_test_device no-sg");
+        ftq_webgpu_ctx *plain_ctx = nullptr;
+        CHECK(ftq_webgpu_create_with_device(inst, dev_no_sg, nullptr, &plain_ctx) == FTQ_OK,
+              "create_with_device no-sg");
+        CHECK((ftq_webgpu_features(plain_ctx) & FTQ_WEBGPU_FEAT_SUBGROUPS) == 0u,
+              "no-sg device has no subgroup feature");
+        EncodedTensorOwned enc;
+        CHECK(enc.build(32, 128, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 5300u), "enc no-sg");
+        ftq_webgpu_tensor *wt = nullptr;
+        CHECK(ftq_webgpu_tensor_create(plain_ctx, &enc.view, &wt) == FTQ_OK, "wt no-sg");
+        std::vector<float> x(128, 0.25f), y_cpu(32), y_gpu(32);
+        CHECK(ftq_gemv_f32(&enc.view, x.data(), y_cpu.data(), nullptr) == FTQ_OK, "cpu gemv no-sg");
+        CHECK(ftq_webgpu_gemv_f32(plain_ctx, wt, x.data(), y_gpu.data()) == FTQ_OK, "gpu gemv no-sg");
+        CHECK(max_abs_diff(y_gpu.data(), y_cpu.data(), 32) < 1e-4f, "no-sg gemv match");
+        ftq_webgpu_tensor_destroy(wt);
+        ftq_webgpu_destroy(plain_ctx);
+        wgpuDeviceRelease(dev_no_sg);
+        wgpuAdapterRelease(ad);
+        wgpuInstanceRelease(inst);
+    }
+
+    ftq_webgpu_destroy(ctx_nosg);
+    std::printf("[WebGPU] PASS subgroup gating & long-K WAR checks\n");
+    return 0;
+}
+
+int test_large_dispatch_folding(ftq_webgpu_ctx *ctx) {
+    WGPULimits lim = WGPU_LIMITS_INIT;
+    wgpuDeviceGetLimits(ftq_webgpu_device(ctx), &lim);
+    CHECK(lim.maxComputeWorkgroupsPerDimension >= 256u, "maxComputeWorkgroupsPerDimension sanity");
+
+    // gx > 65535: batch=4096, pw=8192 -> total_blocks=262144 -> gx_unfolded=65536 > 65535!
+    const uint32_t batch = 4096u, width = 8192u;
+    ftq_test::Rng rng{0x65536ull};
+    std::vector<float> ref(size_t(batch) * width), gpu(size_t(batch) * width);
+    for (size_t i = 0; i < ref.size(); ++i) ref[i] = float(int(i % 17u) - 8) * 0.25f;
+    gpu = ref;
+    std::vector<uint8_t> signs(width / 8u);
+    for (uint8_t &s : signs) s = uint8_t(rng.urand() * 255.0);
+
+    for (uint32_t b = 0u; b < batch; ++b) {
+        ftq_fwht128_f32(ref.data() + size_t(b) * width, width / 128u, signs.data(), 1);
+    }
+    CHECK(ftq_webgpu_fwht128_batch_f32(ctx, gpu.data(), batch, width, signs.data(), 1) == FTQ_OK,
+          "fwht128_batch_f32 batch=4096 pw=8192 (>65535 wg)");
+    CHECK(max_abs_diff(gpu.data(), ref.data(), ref.size()) < 1e-4f, "large fwht match");
+
+    // gy > 65535: get_rows with n_rows = 262148 (> 65535 * 4)
+    {
+        EncodedTensorOwned enc;
+        CHECK(enc.build(16, 16, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 6100u), "enc 16x16");
+        ftq_webgpu_tensor *wt = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt) == FTQ_OK, "wt 16x16");
+        const uint32_t n_rows = 262148u;
+        std::vector<int32_t> ids(n_rows);
+        for (uint32_t i = 0u; i < n_rows; ++i) ids[i] = int32_t(i % 16u);
+        std::vector<float> gr_ref(size_t(n_rows) * 16u), gr_gpu(size_t(n_rows) * 16u);
+        CHECK(ftq_get_rows_f32(&enc.view, ids.data(), n_rows, gr_ref.data(), 16u * 4u, nullptr) == FTQ_OK, "cpu large get_rows");
+        CHECK(ftq_webgpu_get_rows_f32(ctx, wt, ids.data(), n_rows, gr_gpu.data(), 0) == FTQ_OK, "gpu large get_rows");
+        CHECK(max_abs_diff(gr_gpu.data(), gr_ref.data(), gr_ref.size()) < 1e-4f, "large get_rows match");
+        ftq_webgpu_tensor_destroy(wt);
+    }
+
+    // Explicit maxComputeWorkgroupsPerDimension = 256 device proving both FWHT and multi-X-tile get_rows 2D grid folding execute.
+    {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        WGPUInstance inst = wgpuCreateInstance(&idesc);
+        CHECK(inst != nullptr, "inst for capped wg");
+        WGPUAdapter ad = request_test_adapter(inst);
+        CHECK(ad != nullptr, "adapter for capped wg");
+        WGPULimits alim = WGPU_LIMITS_INIT;
+        wgpuAdapterGetLimits(ad, &alim);
+        CHECK(alim.maxComputeWorkgroupsPerDimension >= 256u, "adapter supports 256 wg limit");
+        WGPULimits req = alim;
+        req.maxComputeWorkgroupsPerDimension = 256u;
+        WGPUDevice cdev = request_test_device(inst, ad, &req);
+        CHECK(cdev != nullptr, "device with maxComputeWorkgroupsPerDimension=256");
+        WGPULimits got_lim = WGPU_LIMITS_INIT;
+        wgpuDeviceGetLimits(cdev, &got_lim);
+        CHECK(got_lim.maxComputeWorkgroupsPerDimension == 256u, "verified 256 wg limit");
+        ftq_webgpu_ctx *cctx = nullptr;
+        CHECK(ftq_webgpu_create_with_device(inst, cdev, nullptr, &cctx) == FTQ_OK, "ctx capped wg");
+
+        // FWHT: batch=2100, width=128 -> total_wg=263 > 256 (forces 2D fold even on 256-wg device!)
+        std::vector<float> f_ref(2100u * 128u), f_gpu(2100u * 128u);
+        for (size_t i = 0; i < f_ref.size(); ++i) f_ref[i] = float(int(i % 13u) - 6) * 0.25f;
+        f_gpu = f_ref;
+        std::vector<uint8_t> fs(128u / 8u, 0x3Cu);
+        for (uint32_t b = 0u; b < 2100u; ++b) {
+            ftq_fwht128_f32(f_ref.data() + size_t(b) * 128u, 1u, fs.data(), 1);
+        }
+        CHECK(ftq_webgpu_fwht128_batch_f32(cctx, f_gpu.data(), 2100u, 128u, fs.data(), 1) == FTQ_OK, "capped fwht fold");
+        CHECK(max_abs_diff(f_gpu.data(), f_ref.data(), f_ref.size()) < 1e-4f, "capped fwht fold match");
+
+        // get_rows (TILE16 & ROW_TILE): cols=33024 -> gx_tiles=258 (> 256 single axis!) for both TILE16 and ROW_TILE
+        for (uint32_t tc = 0u; tc < 2u; ++tc) {
+            const uint32_t gcols = 33024u;
+            const uint32_t grows = 16u;
+            const uint32_t gn    = 16u;
+            const uint32_t fl    = (tc == 0u) ? 0u : uint32_t(FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128);
+            EncodedTensorOwned genc;
+            CHECK(genc.build_synth(int64_t(grows), int64_t(gcols), 16, fl, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 6200u + tc), "capped gr enc");
+            ftq_webgpu_tensor *gwt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(cctx, &genc.view, &gwt) == FTQ_OK, "capped gr wt");
+            std::vector<int32_t> gids(gn);
+            for (uint32_t i = 0u; i < gn; ++i) gids[i] = int32_t(i % grows);
+            std::vector<float> gr_c(size_t(gn) * gcols), gr_g(size_t(gn) * gcols);
+            CHECK(ftq_get_rows_f32(&genc.view, gids.data(), gn, gr_c.data(), ptrdiff_t(gcols) * 4, nullptr) == FTQ_OK, "capped gr cpu");
+            CHECK(ftq_webgpu_get_rows_f32(cctx, gwt, gids.data(), gn, gr_g.data(), 0) == FTQ_OK, "capped gr gpu fold");
+            CHECK(max_abs_diff(gr_g.data(), gr_c.data(), gr_c.size()) < 1e-4f, "capped gr fold match");
+            ftq_webgpu_tensor_destroy(gwt);
+        }
+
+        ftq_webgpu_destroy(cctx);
+        wgpuDeviceRelease(cdev);
+        wgpuAdapterRelease(ad);
+        wgpuInstanceRelease(inst);
+    }
+
+    std::printf("[WebGPU] PASS >65535 dispatch grid folding checks\n");
+    return 0;
+}
+
+int test_arena_aliasing_and_storage_usage(ftq_webgpu_ctx *ctx) {
+    WGPUDevice dev = ftq_webgpu_device(ctx);
+    WGPUQueue queue = ftq_webgpu_queue(ctx);
+    ftq_test::Rng rng{0xA4E4A001ull};
+
+    EncodedTensorOwned enc_w, enc_g, enc_rt, enc_plain, enc_zero;
+    CHECK(enc_w.build(32, 128, 32, FTQ_FLAG_ROT_BOTH_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 7001u), "enc w");
+    CHECK(enc_g.build(32, 128, 24, FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 7002u), "enc g");
+    CHECK(enc_rt.build(16, 128, 17, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 7003u), "enc rt");
+    CHECK(enc_plain.build(32, 128, 32, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 7004u), "enc plain");
+    CHECK(enc_zero.build_synth(32, 128, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32, 7005u), "enc zero");
+    std::fill(enc_zero.synth_scales.begin(), enc_zero.synth_scales.end(), uint8_t(0u));
+    ftq_webgpu_tensor *ww = nullptr, *wg = nullptr, *wrt = nullptr, *wplain = nullptr, *wzero = nullptr;
+    CHECK(ftq_webgpu_tensor_create(ctx, &enc_w.view, &ww) == FTQ_OK, "ww");
+    CHECK(ftq_webgpu_tensor_create(ctx, &enc_g.view, &wg) == FTQ_OK, "wg");
+    CHECK(ftq_webgpu_tensor_create(ctx, &enc_rt.view, &wrt) == FTQ_OK, "wrt");
+    CHECK(ftq_webgpu_tensor_create(ctx, &enc_plain.view, &wplain) == FTQ_OK, "wplain");
+    CHECK(ftq_webgpu_tensor_create(ctx, &enc_zero.view, &wzero) == FTQ_OK, "wzero");
+
+    const uint32_t batch = 4u;
+    std::vector<float> x(batch * 128u), bias(batch * 32u), gbias(32u), fwht_in(batch * 128u);
+    for (float &v : x) v = rng.grand() * 0.5f;
+    for (float &v : bias) v = rng.grand() * 0.25f;
+    for (float &v : gbias) v = rng.grand() * 0.25f;
+    for (float &v : fwht_in) v = rng.grand();
+    std::vector<uint16_t> x16(128u);
+    std::vector<float> x16_f(128u);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        x16[i] = f32_to_f16(x[i]);
+        x16_f[i] = f16_to_f32(x16[i]);
+    }
+    std::vector<uint8_t> signs(128u / 8u, 0x5Au);
+    std::vector<int32_t> row_ids = {3, 0, 15, 7};
+
+    // Arena layout (non-overlapping 4 KiB slices inside ONE WGPUBuffer):
+    // 0: x_f32 (4096B)
+    // 4096: y_out (4096B)
+    // 8192: x_f16 (4096B)
+    // 12288: bias (4096B)
+    // 16384: gbias (4096B)
+    // 20480: fwht_data (4096B)
+    // 24576: fwht_signs (4096B)
+    // 28672: row_ids (4096B)
+    // 32768: gr_dst (4096B)
+    const size_t off_x = 0u, off_y = 4096u, off_x16 = 8192u, off_bias = 12288u,
+                 off_gbias = 16384u, off_fwht = 20480u, off_signs = 24576u,
+                 off_ids = 28672u, off_gr = 32768u;
+    std::vector<uint8_t> arena_init(40960u, 0u);
+    std::memcpy(arena_init.data() + off_x, x.data(), x.size() * 4u);
+    std::memcpy(arena_init.data() + off_x16, x16.data(), x16.size() * 2u);
+    std::memcpy(arena_init.data() + off_bias, bias.data(), bias.size() * 4u);
+    std::memcpy(arena_init.data() + off_gbias, gbias.data(), gbias.size() * 4u);
+    std::memcpy(arena_init.data() + off_fwht, fwht_in.data(), fwht_in.size() * 4u);
+    std::memcpy(arena_init.data() + off_signs, signs.data(), signs.size());
+    std::memcpy(arena_init.data() + off_ids, row_ids.data(), row_ids.size() * 4u);
+
+    // Test both CopySrc-capable arena AND Storage-only (no CopySrc) arena!
+    WGPUBuffer readback_copy_x = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, 8192u, nullptr);
+    WGPUBuffer readback_copy_y = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, 4096u, nullptr);
+    CHECK(readback_copy_x != nullptr && readback_copy_y != nullptr, "readback proxy buffers");
+
+    for (bool with_copysrc : {true, false}) {
+        const WGPUBufferUsage usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst |
+            (with_copysrc ? WGPUBufferUsage_CopySrc : WGPUBufferUsage_None);
+        WGPUBuffer arena = make_wgpu_buf(dev, usage, arena_init.size(), arena_init.data());
+        CHECK(arena != nullptr, "arena buffer");
+
+        wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+
+        auto run_and_check = [&](auto fn, size_t out_off, const float *ref, size_t n_elems, float tol, const char *label, bool verify_via_proxy = false) -> int {
+            WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+            CHECK(fn(enc) == FTQ_OK, label);
+            WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+            wgpuCommandEncoderRelease(enc);
+            wgpuQueueSubmit(queue, 1u, &cmd);
+            wgpuCommandBufferRelease(cmd);
+            if (with_copysrc) {
+                std::vector<float> got(n_elems);
+                CHECK(read_back_with_ctx(ctx, arena, out_off, n_elems * 4u, got.data()), "read back arena");
+                CHECK(max_norm_rel_diff(got.data(), ref, n_elems, 1e-4f) < tol, label);
+            } else if (verify_via_proxy) {
+                // Copy arena[out_off] via GPU epilogue (W=0 + bias=arena[out_off]) -> readback_copy_y so Storage-only staging is numerically verified!
+                const uint32_t vb = uint32_t(n_elems / 32u);
+                ftq_epilogue_desc ep_cp{};
+                ftq_epilogue_desc_init(&ep_cp);
+                ep_cp.bias_kind = FTQ_BIAS_FULL;
+                WGPUCommandEncoder cenc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+                CHECK(ftq_webgpu_encode_gemm_f32_with_epilogue(
+                          ctx, wzero, nullptr, cenc, vb, readback_copy_x, 0u, 0,
+                          arena, out_off, nullptr, 0u, &ep_cp, readback_copy_y, 0u, 0, 0u) == FTQ_OK,
+                      "proxy readback epilogue");
+                WGPUCommandBuffer ccmd = wgpuCommandEncoderFinish(cenc, nullptr);
+                wgpuCommandEncoderRelease(cenc);
+                wgpuQueueSubmit(queue, 1u, &ccmd);
+                wgpuCommandBufferRelease(ccmd);
+                std::vector<float> got(n_elems);
+                CHECK(read_back_with_ctx(ctx, readback_copy_y, 0u, n_elems * 4u, got.data()), "read back proxy");
+                CHECK(max_norm_rel_diff(got.data(), ref, n_elems, 1e-4f) < tol, label);
+            }
+            return 0;
+        };
+
+        std::vector<float> ref_gemv(32u), ref_plain_gemv(32u), ref_gemv16(32u), ref_gemm(batch * 32u), ref_plain_gemm(batch * 32u), ref_ep(batch * 32u);
+        std::vector<float> ref_fwht = fwht_in;
+        std::vector<float> ref_gr(row_ids.size() * 128u);
+        CHECK(ftq_gemv_f32(&enc_w.view, x.data(), ref_gemv.data(), nullptr) == FTQ_OK, "ref gemv");
+        CHECK(ftq_gemv_f32(&enc_plain.view, x.data(), ref_plain_gemv.data(), nullptr) == FTQ_OK, "ref plain gemv");
+        CHECK(ftq_gemv_f32(&enc_w.view, x16_f.data(), ref_gemv16.data(), nullptr) == FTQ_OK, "ref gemv16");
+        CHECK(ftq_gemm_f32(&enc_w.view, batch, x.data(), 128u * 4u, ref_gemm.data(), 32u * 4u, nullptr) == FTQ_OK, "ref gemm");
+        CHECK(ftq_gemm_f32(&enc_plain.view, batch, x.data(), 128u * 4u, ref_plain_gemm.data(), 32u * 4u, nullptr) == FTQ_OK, "ref plain gemm");
+        ftq_epilogue_desc ep{};
+        ftq_epilogue_desc_init(&ep);
+        ep.glu_op = FTQ_GLU_SWIGLU;
+        ep.bias_kind = FTQ_BIAS_FULL;
+        ep.gate_bias_kind = FTQ_BIAS_BCAST;
+        CHECK(ftq_gemm_f32_with_epilogue(&enc_w.view, &enc_g.view, batch, x.data(), 128u * 4u,
+                                         bias.data(), gbias.data(), &ep, ref_ep.data(), 32u * 4u, nullptr) == FTQ_OK,
+              "ref epilogue");
+        for (uint32_t b = 0u; b < batch; ++b) {
+            ftq_fwht128_f32(ref_fwht.data() + b * 128u, 1u, signs.data(), 1);
+        }
+        CHECK(ftq_get_rows_f32(&enc_rt.view, row_ids.data(), uint32_t(row_ids.size()),
+                               ref_gr.data(), 128u * 4u, nullptr) == FTQ_OK, "ref gr");
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_gemv_f32(ctx, wplain, e, arena, off_x, arena, off_y);
+            }, off_y, ref_plain_gemv.data(), 32u, 1e-4f, "arena plain encode_gemv_f32", true) != 0) return 1;
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_gemv_f32(ctx, ww, e, arena, off_x, arena, off_y);
+            }, off_y, ref_gemv.data(), 32u, 1e-4f, "arena encode_gemv_f32", true) != 0) return 1;
+
+        {
+            WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+            CHECK(ftq_webgpu_encode_gemv_f16(ctx, ww, enc, arena, off_x16, arena, off_y) == FTQ_OK, "arena encode_gemv_f16");
+            WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+            wgpuCommandEncoderRelease(enc);
+            wgpuQueueSubmit(queue, 1u, &cmd);
+            wgpuCommandBufferRelease(cmd);
+            if (with_copysrc) {
+                std::vector<uint16_t> got16(32u);
+                CHECK(read_back_with_ctx(ctx, arena, off_y, 32u * 2u, got16.data()), "read back gemv16");
+                for (size_t i = 0; i < 32u; ++i) {
+                    CHECK(std::fabs(f16_to_f32(got16[i]) - ref_gemv16[i]) <= 5e-2f * std::max(1.0f, std::fabs(ref_gemv16[i])),
+                          "arena gemv_f16 match");
+                }
+            }
+        }
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_gemm_f32(ctx, wplain, e, batch, arena, off_x, 0, arena, off_y, 0, 0u);
+            }, off_y, ref_plain_gemm.data(), batch * 32u, 1e-4f, "arena plain encode_gemm_f32", true) != 0) return 1;
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_gemm_f32(ctx, ww, e, batch, arena, off_x, 0, arena, off_y, 0, 0u);
+            }, off_y, ref_gemm.data(), batch * 32u, 1e-4f, "arena encode_gemm_f32", true) != 0) return 1;
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_gemm_f32_with_epilogue(
+                    ctx, ww, wg, e, batch, arena, off_x, 0, arena, off_bias, arena, off_gbias, &ep, arena, off_y, 0, 0u);
+            }, off_y, ref_ep.data(), batch * 32u, 1e-4f, "arena encode_gemm_f32_with_epilogue", true) != 0) return 1;
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_fwht128_batch_f32(ctx, e, arena, off_fwht, batch, 128u, arena, off_signs, 1);
+            }, off_fwht, ref_fwht.data(), batch * 128u, 1e-4f, "arena encode_fwht128_batch_f32", true) != 0) return 1;
+
+        if (run_and_check([&](WGPUCommandEncoder e) {
+                return ftq_webgpu_encode_get_rows_f32(ctx, wrt, e, arena, off_ids, uint32_t(row_ids.size()), arena, off_gr, 0);
+            }, off_gr, ref_gr.data(), row_ids.size() * 128u, 1e-4f, "arena encode_get_rows_f32", true) != 0) return 1;
+
+        CHECK(pop_validation_scope_sync(ctx) == WGPUErrorType_NoError, "arena validation NoError");
+        wgpuBufferRelease(arena);
+    }
+    wgpuBufferRelease(readback_copy_x);
+    wgpuBufferRelease(readback_copy_y);
+
+    // Missing WGPUBufferUsage_Storage must return FTQ_ERROR_INVALID_ARG across all encode_* APIs.
+    {
+        WGPUBuffer no_storage = make_wgpu_buf(dev, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, 4096u, nullptr);
+        WGPUBuffer ok_storage = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, 4096u, nullptr);
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+        CHECK(ftq_webgpu_encode_decode_f32(ctx, ww, enc, no_storage, 0u, 0, 0u) == FTQ_ERROR_INVALID_ARG, "decode no Storage");
+        CHECK(ftq_webgpu_encode_fwht128_batch_f32(ctx, enc, no_storage, 0u, 1u, 128u, nullptr, 0u, 1) == FTQ_ERROR_INVALID_ARG,
+              "fwht data no Storage");
+        CHECK(ftq_webgpu_encode_fwht128_batch_f32(ctx, enc, ok_storage, 0u, 1u, 128u, no_storage, 0u, 1) == FTQ_ERROR_INVALID_ARG,
+              "fwht signs no Storage");
+        CHECK(ftq_webgpu_encode_get_rows_f32(ctx, wrt, enc, no_storage, 0u, 1u, ok_storage, 0u, 0) == FTQ_ERROR_INVALID_ARG,
+              "get_rows ids no Storage");
+        CHECK(ftq_webgpu_encode_gemv_f32(ctx, ww, enc, no_storage, 0u, ok_storage, 0u) == FTQ_ERROR_INVALID_ARG,
+              "gemv x no Storage");
+        CHECK(ftq_webgpu_encode_gemm_f32(ctx, ww, enc, 2u, ok_storage, 0u, 0, no_storage, 0u, 0, 0u) == FTQ_ERROR_INVALID_ARG,
+              "gemm y no Storage");
+        ftq_epilogue_desc ep{};
+        ftq_epilogue_desc_init(&ep);
+        ep.bias_kind = FTQ_BIAS_BCAST;
+        CHECK(ftq_webgpu_encode_gemm_f32_with_epilogue(ctx, ww, nullptr, enc, 2u, ok_storage, 0u, 0,
+                                                       no_storage, 0u, nullptr, 0u, &ep, ok_storage, 0u, 0, 0u) ==
+              FTQ_ERROR_INVALID_ARG, "epilogue bias no Storage");
+        wgpuCommandEncoderRelease(enc);
+        wgpuBufferRelease(no_storage);
+        wgpuBufferRelease(ok_storage);
+    }
+
+    ftq_webgpu_tensor_destroy(ww);
+    ftq_webgpu_tensor_destroy(wg);
+    ftq_webgpu_tensor_destroy(wrt);
+    ftq_webgpu_tensor_destroy(wplain);
+    ftq_webgpu_tensor_destroy(wzero);
+    std::printf("[WebGPU] PASS single-arena RO+RW & Storage usage checks\n");
+    return 0;
+}
+
+int test_limits_errors_epilogue_and_fp16_safety(ftq_webgpu_ctx *ctx) {
+    WGPUDevice dev = ftq_webgpu_device(ctx);
+    WGPULimits lim = WGPU_LIMITS_INIT;
+    wgpuDeviceGetLimits(dev, &lim);
+
+    // 1. Oversized sync input exceeding maxBufferSize/maxStorageBufferBindingSize must return non-FTQ_OK without crashing.
+    {
+        EncodedTensorOwned enc;
+        CHECK(enc.build(32, 128, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 8001u), "enc small");
+        ftq_webgpu_tensor *wt = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt) == FTQ_OK, "wt small");
+
+        const uint64_t over_bytes = std::min(lim.maxBufferSize, lim.maxStorageBufferBindingSize) + 4096ull;
+        const uint32_t over_batch = uint32_t(std::min<uint64_t>(uint64_t(UINT32_MAX), (over_bytes / (128ull * 4ull)) + 1ull));
+        float dummy_x[128]{}, dummy_y[32]{};
+        const ftq_status ost = ftq_webgpu_gemm_f32(ctx, wt, over_batch, dummy_x, 0, dummy_y, 0, 0u);
+        CHECK(ost != FTQ_OK, "oversized sync gemm must return non-OK");
+        // Sync FWHT byte multiplication overflow guard (F32 & F16)
+        CHECK(ftq_webgpu_fwht128_batch_f32(ctx, dummy_x, 0x80000000u, 0x80000000u, nullptr, 1) == FTQ_ERROR_BAD_SHAPE,
+              "overflowing fwht byte calc must reject");
+        CHECK(ftq_webgpu_fwht128_batch_f32(ctx, dummy_x, over_batch, 128u, nullptr, 1) == FTQ_ERROR_BUFFER_TOO_SMALL,
+              "oversized fwht must reject before alloc");
+        if ((ftq_webgpu_features(ctx) & FTQ_WEBGPU_FEAT_SHADER_F16) != 0u) {
+            uint16_t dummy_h[128]{};
+            CHECK(ftq_webgpu_fwht128_batch_f16(ctx, dummy_h, 0xFFFFFFFFu, 0xFFFFFF80u, nullptr, 1) == FTQ_ERROR_BAD_SHAPE,
+                  "overflowing fwht_f16 byte calc must reject");
+            const uint32_t over_h_batch = uint32_t(std::min<uint64_t>(uint64_t(UINT32_MAX), (over_bytes / (128ull * 2ull)) + 1ull));
+            CHECK(ftq_webgpu_fwht128_batch_f16(ctx, dummy_h, over_h_batch, 128u, nullptr, 1) == FTQ_ERROR_BUFFER_TOO_SMALL,
+                  "oversized fwht_f16 must reject before alloc");
+        }
+        // Deliberate WebGPU validation error caught via pop_validation_scope_sync
+        {
+            WGPUBuffer sb_small = make_wgpu_buf(dev, WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, 256u, nullptr);
+            CHECK(sb_small != nullptr, "sb_small");
+            wgpuDevicePushErrorScope(dev, WGPUErrorFilter_Validation);
+            WGPUCommandEncoder verr_enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+            wgpuCommandEncoderCopyBufferToBuffer(verr_enc, sb_small, 0u, sb_small, 0u, 512u);
+            WGPUCommandBuffer verr_cmd = wgpuCommandEncoderFinish(verr_enc, nullptr);
+            wgpuCommandEncoderRelease(verr_enc);
+            if (verr_cmd) wgpuCommandBufferRelease(verr_cmd);
+            CHECK(pop_validation_scope_sync(ctx) == WGPUErrorType_Validation, "pop_validation_scope_sync captures real validation error");
+            wgpuBufferRelease(sb_small);
+        }
+
+        // Stride overflow (> UINT32_MAX elements) -> FTQ_ERROR_BAD_SHAPE.
+        WGPUBuffer sb = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, 4096u, nullptr);
+        WGPUCommandEncoder enc_cmd = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+        const ptrdiff_t huge_stride = ptrdiff_t((uint64_t(UINT32_MAX) + 1ull) * sizeof(float));
+        CHECK(ftq_webgpu_encode_gemm_f32(ctx, wt, enc_cmd, 1u, sb, 0u, huge_stride, sb, 0u, 0, 0u) == FTQ_ERROR_BAD_SHAPE,
+              "stride overflow rejected");
+        wgpuCommandEncoderRelease(enc_cmd);
+        wgpuBufferRelease(sb);
+        ftq_webgpu_tensor_destroy(wt);
+    }
+
+    // 2. Tiled -> fused fallback when decoded weights exceed maxStorageBufferBindingSize.
+    {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        WGPUInstance inst = wgpuCreateInstance(&idesc);
+        CHECK(inst != nullptr, "inst for capped bind");
+        WGPUAdapter ad = request_test_adapter(inst);
+        CHECK(ad != nullptr, "adapter for capped bind");
+        WGPULimits alim = WGPU_LIMITS_INIT;
+        wgpuAdapterGetLimits(ad, &alim);
+        const uint64_t cap_bind = 1048576ull; // 1 MiB
+        CHECK(alim.maxStorageBufferBindingSize > cap_bind && alim.maxBufferSize > cap_bind, "adapter supports 1MiB cap");
+        WGPULimits req_lim = alim;
+        req_lim.maxStorageBufferBindingSize = cap_bind;
+        WGPUDevice cdev = request_test_device(inst, ad, &req_lim);
+        CHECK(cdev != nullptr, "device for 1MiB cap");
+        ScopedEnvVar env_tiled("FTQ_WEBGPU_GEMM_PATH", "tiled");
+        ftq_webgpu_ctx *cap_ctx = nullptr;
+        CHECK(ftq_webgpu_create_with_device(inst, cdev, nullptr, &cap_ctx) == FTQ_OK, "cap_ctx");
+        // 1024 x 512 at rate_q3=16: payload ~ 512 KiB < 1 MiB, decoded F32 = 2 MiB > 1 MiB!
+        EncodedTensorOwned enc_bigw;
+        CHECK(enc_bigw.build(1024, 512, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 8100u), "enc 1024x512");
+        ftq_webgpu_tensor *w_big = nullptr;
+        CHECK(ftq_webgpu_tensor_create(cap_ctx, &enc_bigw.view, &w_big) == FTQ_OK, "wt 1024x512");
+        const uint32_t batch = 8u;
+        ftq_test::Rng rng{8100u};
+        std::vector<float> x(batch * 512u), y_ref(batch * 1024u), y_gpu(batch * 1024u);
+        for (float &v : x) v = rng.grand();
+        CHECK(ftq_gemm_f32(&enc_bigw.view, batch, x.data(), 512u * 4u, y_ref.data(), 1024u * 4u, nullptr) == FTQ_OK,
+              "cpu fallback gemm");
+        CHECK(ftq_webgpu_gemm_f32(cap_ctx, w_big, batch, x.data(), 0, y_gpu.data(), 0, 0u) == FTQ_OK,
+              "gpu tiled->fused fallback gemm");
+        CHECK(max_norm_rel_diff(y_gpu.data(), y_ref.data(), y_ref.size(), 1e-4f) < 1e-4f,
+              "tiled->fused fallback match");
+        ftq_webgpu_tensor_destroy(w_big);
+        ftq_webgpu_destroy(cap_ctx);
+        wgpuDeviceRelease(cdev);
+        wgpuAdapterRelease(ad);
+        wgpuInstanceRelease(inst);
+    }
+
+    // 3. Extended 128-byte struct_size epilogue sync test (WGPU-07).
+    {
+        EncodedTensorOwned enc_u, enc_g;
+        CHECK(enc_u.build(32, 128, 32, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 8201u), "enc u 128");
+        CHECK(enc_g.build(32, 128, 32, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 8202u), "enc g 128");
+        ftq_webgpu_tensor *wu = nullptr, *wg = nullptr;
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc_u.view, &wu) == FTQ_OK, "wu 128");
+        CHECK(ftq_webgpu_tensor_create(ctx, &enc_g.view, &wg) == FTQ_OK, "wg 128");
+
+        struct ExtEpilogue {
+            ftq_epilogue_desc d;
+            uint8_t tail[64];
+        } ext{};
+        ftq_epilogue_desc_init(&ext.d);
+        ext.d.struct_size = sizeof(ExtEpilogue);
+        ext.d.glu_op = FTQ_GLU_SWIGLU;
+        ext.d.bias_kind = FTQ_BIAS_BCAST;
+
+        ftq_test::Rng rng{8203u};
+        std::vector<float> x(4u * 128u), bias(32u), y_ref(4u * 32u), y_gpu(4u * 32u);
+        for (float &v : x) v = rng.grand() * 0.5f;
+        for (float &v : bias) v = rng.grand() * 0.25f;
+        CHECK(ftq_gemm_f32_with_epilogue(&enc_u.view, &enc_g.view, 4u, x.data(), 128u * 4u,
+                                         bias.data(), nullptr, &ext.d, y_ref.data(), 32u * 4u, nullptr) == FTQ_OK,
+              "cpu ext epilogue");
+        CHECK(ftq_webgpu_gemm_f32_with_epilogue(ctx, wu, wg, 4u, x.data(), 0,
+                                                bias.data(), nullptr, &ext.d, y_gpu.data(), 0, 0u) == FTQ_OK,
+              "gpu ext epilogue");
+        CHECK(max_norm_rel_diff(y_gpu.data(), y_ref.data(), y_ref.size(), 1e-5f) < 1e-4f, "ext epilogue match");
+        ftq_webgpu_tensor_destroy(wu);
+        ftq_webgpu_tensor_destroy(wg);
+    }
+
+    // 4. Extreme row scales (1e5 / 1e-7) fp16_safe == false & FTQ_WEBGPU_GEMM_F16W=1 safety (WGPU-08).
+    {
+        ScopedEnvVar env_f16w("FTQ_WEBGPU_GEMM_F16W", "1");
+        ftq_webgpu_ctx *ctx_f16w = nullptr;
+        CHECK(ftq_webgpu_create(&ctx_f16w) == FTQ_OK && ctx_f16w != nullptr, "ctx_f16w");
+
+        for (float scale_val : {1e5f, 1e-7f}) {
+            EncodedTensorOwned enc;
+            CHECK(enc.build_synth(64, 128, 32, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32, 8300u), "build synth");
+            auto *sp = reinterpret_cast<float *>(enc.synth_scales.data());
+            for (uint32_t r = 0u; r < 64u; ++r) sp[r] = scale_val;
+            ftq_webgpu_tensor *wt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx_f16w, &enc.view, &wt) == FTQ_OK, "wt extreme scale");
+
+            ftq_test::Rng rng{8301u};
+            const uint32_t batch = 96u;
+            std::vector<float> x(batch * 128u), y_ref(batch * 64u), y_gpu(batch * 64u);
+            for (float &v : x) v = rng.grand() * (scale_val > 1.0f ? 1e-3f : 1e3f);
+            CHECK(ftq_gemm_f32(&enc.view, batch, x.data(), 128u * 4u, y_ref.data(), 64u * 4u, nullptr) == FTQ_OK,
+                  "cpu extreme scale");
+            CHECK(ftq_webgpu_gemm_f32(ctx_f16w, wt, batch, x.data(), 0, y_gpu.data(), 0, FTQ_GEMM_ALLOW_FP16) == FTQ_OK,
+                  "gpu extreme scale");
+            CHECK(max_norm_rel_diff(y_gpu.data(), y_ref.data(), y_ref.size(), 1e-5f) < 1e-4f,
+                  "extreme scale fell back to F32 safely");
+            ftq_webgpu_tensor_destroy(wt);
+        }
+
+        // LUT + fine offset cancellation near 0 under small scale must disable fp16_safe.
+        {
+            ftq::OwnedTensor cancel_t;
+            ftq_format_init(&cancel_t.fmt, 64u, 128u, FTQ_BPW_3_500);
+            cancel_t.fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+            cancel_t.fmt.lut_kind = FTQ_LUT_FP16_1024;
+            cancel_t.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+            cancel_t.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+            cancel_t.fmt.scale_kind = FTQ_SCALE_FP32;
+            cancel_t.fmt.fine_delta = 1.9999f; // u=0 -> -0.99995, cancels LUT=1.0 to 5e-5!
+            const uint16_t one_h = f32_to_f16(1.0f);
+            cancel_t.custom_lut.resize(ftq_lut_byte_size(FTQ_LUT_FP16_1024));
+            for (size_t i = 0; i < cancel_t.custom_lut.size(); i += 2u) {
+                cancel_t.custom_lut[i + 0u] = uint8_t(one_h & 0xFFu);
+                cancel_t.custom_lut[i + 1u] = uint8_t(one_h >> 8u);
+            }
+            ftq_buffer_sizes csz{};
+            CHECK(ftq_encode_sizes(&cancel_t.fmt, nullptr, &csz) == FTQ_OK, "cancel sizes");
+            cancel_t.payload.assign(csz.payload_bytes, 0u); // state=0 -> all fine bits 0 -> -0.99995
+            cancel_t.scales.resize(csz.scales_bytes);
+            auto *csp = reinterpret_cast<float *>(cancel_t.scales.data());
+            for (uint32_t r = 0u; r < 64u; ++r) csp[r] = 5e-4f; // |scale * LUT|=5e-4, |scale * fine|=1e-3, |scale * (1.0 - 0.99995)| = 2.5e-8 (< 2^-24 FP16 min subnormal!)
+            auto cview = cancel_t.view();
+            ftq_webgpu_tensor *cwt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx_f16w, &cview, &cwt) == FTQ_OK, "cancel wt");
+            ftq_test::Rng crng{8305u};
+            const uint32_t batch = 96u;
+            std::vector<float> cx(batch * 128u), decoded_w(64u * 128u), cy_ref(batch * 64u, 0.0f), cy_gpu(batch * 64u);
+            for (float &v : cx) v = crng.grand() * 1e5f;
+            CHECK(ftq_decode_f32(&cview, 0, 0, decoded_w.data(), 128u * sizeof(float), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu decode cancel");
+            float ref_peak = 0.0f;
+            for (uint32_t m = 0u; m < batch; ++m) {
+                for (uint32_t r = 0u; r < 64u; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0u; k < 128u; ++k) {
+                        acc += double(decoded_w[size_t(r) * 128u + k]) * double(cx[size_t(m) * 128u + k]);
+                    }
+                    cy_ref[size_t(m) * 64u + r] = float(acc);
+                    ref_peak = std::max(ref_peak, std::fabs(float(acc)));
+                }
+            }
+            CHECK(ref_peak > 1e-3f, "cancel ref has non-zero signal");
+            CHECK(ftq_webgpu_gemm_f32(ctx_f16w, cwt, batch, cx.data(), 0, cy_gpu.data(), 0, FTQ_GEMM_ALLOW_FP16) == FTQ_OK,
+                  "gpu cancel");
+            CHECK(max_norm_rel_diff(cy_gpu.data(), cy_ref.data(), cy_ref.size(), 1e-12f) < 1e-4f,
+                  "cancellation disabled fp16_safe cleanly");
+            ftq_webgpu_tensor_destroy(cwt);
+        }
+
+        // FTQ_WEBGPU_GEMM_F16W=1 without FTQ_GEMM_ALLOW_FP16 must stay F32.
+        {
+            EncodedTensorOwned enc;
+            CHECK(enc.build(64, 128, 32, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 8302u), "enc normal");
+            ftq_webgpu_tensor *wt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx_f16w, &enc.view, &wt) == FTQ_OK, "wt normal");
+            ftq_test::Rng rng{8303u};
+            const uint32_t batch = 96u;
+            std::vector<float> x(batch * 128u), y_ref(batch * 64u), y_gpu(batch * 64u);
+            for (float &v : x) v = rng.grand();
+            CHECK(ftq_gemm_f32(&enc.view, batch, x.data(), 128u * 4u, y_ref.data(), 64u * 4u, nullptr) == FTQ_OK, "cpu f32");
+            CHECK(ftq_webgpu_gemm_f32(ctx_f16w, wt, batch, x.data(), 0, y_gpu.data(), 0, FTQ_GEMM_DEFAULT) == FTQ_OK,
+                  "gpu f16w=1 without ALLOW_FP16");
+            CHECK(max_norm_rel_diff(y_gpu.data(), y_ref.data(), y_ref.size(), 1e-5f) < 1e-4f,
+                  "f16w=1 without ALLOW_FP16 stayed F32");
+            ftq_webgpu_tensor_destroy(wt);
+        }
+
+        ftq_webgpu_destroy(ctx_f16w);
+    }
+
+    std::printf("[WebGPU] PASS limits, error scope, epilogue struct_size & fp16_safe checks\n");
+    return 0;
+}
+
+int test_multithread_ieee_f16_and_static_gemm(ftq_webgpu_ctx *ctx) {
+    // 1. Multi-threaded cold pipeline creation on shared ftq_webgpu_ctx (WGPU-09).
+    {
+        ftq_webgpu_ctx *mt_ctx = nullptr;
+        CHECK(ftq_webgpu_create(&mt_ctx) == FTQ_OK && mt_ctx != nullptr, "mt_ctx");
+        WGPUDevice dev = ftq_webgpu_device(mt_ctx);
+        WGPUQueue queue = ftq_webgpu_queue(mt_ctx);
+        const uint16_t rates[4] = {16u, 24u, 32u, 48u};
+        EncodedTensorOwned encs[4];
+        ftq_webgpu_tensor *wts[4]{};
+        std::vector<float> x(128, 0.5f);
+        std::vector<float> refs[4];
+        WGPUBuffer bxs[4]{}, bys[4]{};
+        for (int i = 0; i < 4; ++i) {
+            CHECK(encs[i].build(32, 128, rates[i], 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP16, 9000u + uint64_t(i)), "mt enc");
+            CHECK(ftq_webgpu_tensor_create(mt_ctx, &encs[i].view, &wts[i]) == FTQ_OK, "mt wt");
+            refs[i].resize(32);
+            CHECK(ftq_gemv_f32(&encs[i].view, x.data(), refs[i].data(), nullptr) == FTQ_OK, "mt ref");
+            bxs[i] = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, 128u * 4u, x.data());
+            bys[i] = make_wgpu_buf(dev, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, 32u * 4u, nullptr);
+        }
+
+        WGPUCommandBuffer cmds[4]{};
+        std::atomic<int> failures{0};
+        std::thread threads[4];
+        for (int i = 0; i < 4; ++i) {
+            threads[i] = std::thread([&, i]() {
+                WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(dev, nullptr);
+                if (!enc || ftq_webgpu_encode_gemv_f32(mt_ctx, wts[i], enc, bxs[i], 0u, bys[i], 0u) != FTQ_OK) {
+                    failures.fetch_add(1);
+                } else {
+                    cmds[i] = wgpuCommandEncoderFinish(enc, nullptr);
+                }
+                if (enc) wgpuCommandEncoderRelease(enc);
+            });
+        }
+        for (auto &t : threads) t.join();
+        CHECK(failures.load() == 0, "mt encode succeeded");
+        wgpuQueueSubmit(queue, 4u, cmds);
+        for (int i = 0; i < 4; ++i) wgpuCommandBufferRelease(cmds[i]);
+        for (int i = 0; i < 4; ++i) {
+            std::vector<float> got(32);
+            CHECK(read_back_with_ctx(mt_ctx, bys[i], 0u, 32u * 4u, got.data()), "mt readback");
+            CHECK(max_abs_diff(got.data(), refs[i].data(), 32) < 1e-4f, "mt gemv match");
+            wgpuBufferRelease(bxs[i]);
+            wgpuBufferRelease(bys[i]);
+            ftq_webgpu_tensor_destroy(wts[i]);
+        }
+        ftq_webgpu_destroy(mt_ctx);
+    }
+
+    // 2. IEEE f16 overflow / Inf / NaN bit-exact check (WGPU-12).
+    {
+        // 2a. pack_f16_ieee via pack_f32_to_f16_strided (real odd cols=17, 2B unaligned off_dst=2, odd stride=38B, scale=1e5 & 65519->0x7BFF).
+        {
+            EncodedTensorOwned enc_odd;
+            CHECK(enc_odd.build_synth(16, 17, 16, 0u, FTQ_LUT_INT8_1024, FTQ_SCALE_FP32, 9101u), "enc odd f16 pack");
+            auto *osp = reinterpret_cast<float *>(enc_odd.synth_scales.data());
+            for (uint32_t r = 0u; r < 16u; ++r) osp[r] = 1e5f;
+            ftq_webgpu_tensor *wodd = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx, &enc_odd.view, &wodd) == FTQ_OK, "wodd f16 pack");
+
+            const size_t odd_stride_elems = 19u;
+            const size_t off_halfs = 1u; // 2-byte unaligned byte offset = 2
+            std::vector<uint16_t> init_h(off_halfs + 16u * odd_stride_elems + 4u, 0x3C00u);
+            WGPUBuffer gpu_odd = make_wgpu_buf(
+                ftq_webgpu_device(ctx), WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
+                init_h.size() * sizeof(uint16_t), init_h.data());
+            CHECK(gpu_odd != nullptr, "gpu_odd buf");
+            WGPUCommandEncoder enc_cmd = wgpuDeviceCreateCommandEncoder(ftq_webgpu_device(ctx), nullptr);
+            CHECK(ftq_webgpu_encode_decode_f16(
+                      ctx, wodd, enc_cmd, gpu_odd, off_halfs * sizeof(uint16_t),
+                      ptrdiff_t(odd_stride_elems * sizeof(uint16_t)), FTQ_DECODE_DEFAULT) == FTQ_OK,
+                  "encode_decode_f16 odd stride & 2B offset");
+            WGPUCommandBuffer cbuf = wgpuCommandEncoderFinish(enc_cmd, nullptr);
+            wgpuCommandEncoderRelease(enc_cmd);
+            wgpuQueueSubmit(ftq_webgpu_queue(ctx), 1u, &cbuf);
+            wgpuCommandBufferRelease(cbuf);
+
+            std::vector<uint16_t> got_odd(init_h.size()), ref_odd(16u * odd_stride_elems, 0u);
+            CHECK(read_back_with_ctx(ctx, gpu_odd, 0u, got_odd.size() * sizeof(uint16_t), got_odd.data()), "read back odd f16");
+            CHECK(ftq_decode_f16(&enc_odd.view, 0, 0, ref_odd.data(),
+                                 ptrdiff_t(odd_stride_elems * sizeof(uint16_t)), FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK,
+                  "cpu odd decode_f16");
+            CHECK(got_odd[0] == 0x3C00u, "unaligned pre-offset half preserved");
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                for (uint32_t c = 0u; c < 17u; ++c) {
+                    const uint16_t r_bits = ref_odd[r * odd_stride_elems + c];
+                    const uint16_t g_bits = got_odd[off_halfs + r * odd_stride_elems + c];
+                    if ((r_bits & 0x7FFFu) > 0x7C00u) CHECK((g_bits & 0x7FFFu) > 0x7C00u, "odd f16 NaN preserved");
+                    else CHECK(g_bits == r_bits, "odd stride unaligned f16 pack bit-exact");
+                }
+                CHECK(got_odd[off_halfs + r * odd_stride_elems + 17u] == 0x3C00u, "odd padding half preserved");
+            }
+            wgpuBufferRelease(gpu_odd);
+            ftq_webgpu_tensor_destroy(wodd);
+        }
+
+        // 2b. Actual GPU test of 65519.0f -> 0x7BFF (max finite f16) on BOTH decode.wgsl and convert.wgsl!
+        {
+            ftq::OwnedTensor boundary_t;
+            ftq_format_init(&boundary_t.fmt, 16u, 16u, FTQ_BPW_1_000);
+            boundary_t.fmt.flags = FTQ_FLAG_CUSTOM_LUT;
+            boundary_t.fmt.lut_kind = FTQ_LUT_FP16_1024;
+            boundary_t.fmt.lut_id = FTQ_LUT_ID_CUSTOM;
+            boundary_t.fmt.lut_version = FTQ_LUT_VER_CUSTOM;
+            boundary_t.fmt.scale_kind = FTQ_SCALE_FP32;
+            const uint16_t one_h = f32_to_f16(1.0f);
+            boundary_t.custom_lut.resize(ftq_lut_byte_size(FTQ_LUT_FP16_1024));
+            for (size_t i = 0; i < boundary_t.custom_lut.size(); i += 2u) {
+                boundary_t.custom_lut[i + 0u] = uint8_t(one_h & 0xFFu);
+                boundary_t.custom_lut[i + 1u] = uint8_t(one_h >> 8u);
+            }
+            ftq_buffer_sizes bsz{};
+            CHECK(ftq_encode_sizes(&boundary_t.fmt, nullptr, &bsz) == FTQ_OK, "boundary sizes");
+            boundary_t.payload.assign(bsz.payload_bytes, 0xA5u);
+            boundary_t.scales.resize(bsz.scales_bytes);
+            auto *bsp = reinterpret_cast<float *>(boundary_t.scales.data());
+            for (uint32_t r = 0u; r < 16u; ++r) bsp[r] = (r & 1u) ? 65520.0f : 65519.0f;
+            auto bview = boundary_t.view();
+            ftq_webgpu_tensor *bwt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx, &bview, &bwt) == FTQ_OK, "boundary wt");
+            std::vector<uint16_t> b_cpu(16u * 16u), b_gpu(16u * 16u);
+            CHECK(ftq_decode_f16(&bview, 0, 0, b_cpu.data(), 16u * 2u, FTQ_DECODE_DEFAULT, nullptr) == FTQ_OK, "cpu boundary f16");
+            CHECK(ftq_webgpu_decode_f16(ctx, bwt, b_gpu.data(), 0, FTQ_DECODE_DEFAULT) == FTQ_OK, "gpu boundary decode_f16");
+            for (size_t i = 0; i < b_cpu.size(); ++i) {
+                CHECK(b_gpu[i] == b_cpu[i], "decode.wgsl 65519/65520 bit-exact vs CPU");
+            }
+            // Exercise convert.wgsl on the same 65519/65520 tensor via odd 17-elem stride (>cols=16? use off=2!)
+            WGPUBuffer c_buf = make_wgpu_buf(
+                ftq_webgpu_device(ctx), WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst,
+                16u * 17u * 2u + 8u, nullptr);
+            WGPUCommandEncoder enc_cmd = wgpuDeviceCreateCommandEncoder(ftq_webgpu_device(ctx), nullptr);
+            CHECK(ftq_webgpu_encode_decode_f16(ctx, bwt, enc_cmd, c_buf, 2u, 17u * 2u, FTQ_DECODE_DEFAULT) == FTQ_OK,
+                  "encode_decode_f16 65519 via convert");
+            WGPUCommandBuffer cbuf = wgpuCommandEncoderFinish(enc_cmd, nullptr);
+            wgpuCommandEncoderRelease(enc_cmd);
+            wgpuQueueSubmit(ftq_webgpu_queue(ctx), 1u, &cbuf);
+            wgpuCommandBufferRelease(cbuf);
+            std::vector<uint16_t> c_got(1u + 16u * 17u);
+            CHECK(read_back_with_ctx(ctx, c_buf, 0u, c_got.size() * 2u, c_got.data()), "read back convert 65519");
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    CHECK(c_got[1u + r * 17u + c] == b_cpu[r * 16u + c], "convert.wgsl 65519/65520 bit-exact vs CPU");
+                }
+            }
+            wgpuBufferRelease(c_buf);
+            ftq_webgpu_tensor_destroy(bwt);
+        }
+
+        // 2c. fwht128_batch_f16 on {60000 -> +Inf, -60000 -> -Inf, +Inf, NaN}
+        const float special_vals[6] = {
+            70000.0f, -1e30f, std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(), 65519.0f, 65520.0f
+        };
+        for (float v : special_vals) {
+            CHECK(ftq_internal::fp32_to_fp16(v) == f32_to_f16(v), "f32_to_f16 matches ftq_internal");
+        }
+        std::vector<uint16_t> fw_in(3u * 128u, 0u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            fw_in[i] = ftq_internal::fp32_to_fp16(60000.0f);         // block 0: sum overflows -> +Inf (0x7C00)
+            fw_in[128u + i] = ftq_internal::fp32_to_fp16(-60000.0f); // block 1: sum overflows -> -Inf (0xFC00)
+        }
+        fw_in[256u] = ftq_internal::fp32_to_fp16(std::numeric_limits<float>::quiet_NaN()); // block 2: NaN -> qNaN
+        std::vector<uint16_t> fw_gpu = fw_in;
+        CHECK(ftq_webgpu_fwht128_batch_f16(ctx, fw_gpu.data(), 3u, 128u, nullptr, 1) == FTQ_OK, "fwht f16 special");
+        CHECK(fw_gpu[0] == 0x7C00u, "fwht f16 +overflow -> +Inf (0x7C00)");
+        CHECK(fw_gpu[128u] == 0xFC00u, "fwht f16 -overflow -> -Inf (0xFC00)");
+        CHECK((fw_gpu[256u] & 0x7FFFu) == 0x7E00u, "fwht f16 NaN -> qNaN (0x7E00)");
+    }
+
+    // 3. Static-rate batch > 1 GEMM test (covering nc==32, nc!=32, fb=0..6 across fused & tiled).
+    {
+        ftq_test::Rng rng{9200u};
+        for (uint16_t q3 : {uint16_t(16), uint16_t(19), uint16_t(24), uint16_t(32), uint16_t(48), uint16_t(64)}) {
+            EncodedTensorOwned enc;
+            CHECK(enc.build(64, 160, q3, FTQ_FLAG_ROT_IN_128, ftq_default_lut_kind(q3), FTQ_SCALE_FP16, 9200u + q3),
+                  "static gemm enc");
+            ftq_webgpu_tensor *wt = nullptr;
+            CHECK(ftq_webgpu_tensor_create(ctx, &enc.view, &wt) == FTQ_OK, "static gemm wt");
+            for (uint32_t batch : {16u, 64u}) {
+                std::vector<float> x(batch * 160u), y_ref(batch * 64u), y_gpu(batch * 64u);
+                for (float &v : x) v = rng.grand();
+                CHECK(ftq_gemm_f32(&enc.view, batch, x.data(), 160u * 4u, y_ref.data(), 64u * 4u, nullptr) == FTQ_OK,
+                      "cpu static gemm");
+                CHECK(ftq_webgpu_gemm_f32(ctx, wt, batch, x.data(), 0, y_gpu.data(), 0, FTQ_GEMM_DEFAULT) == FTQ_OK,
+                      "gpu static gemm");
+                CHECK(max_norm_rel_diff(y_gpu.data(), y_ref.data(), y_ref.size(), 1e-4f) < 1e-4f,
+                      "static batch>1 gemm match");
+            }
+            ftq_webgpu_tensor_destroy(wt);
+        }
+    }
+
+    std::printf("[WebGPU] PASS multi-thread, IEEE f16 pack & static batch>1 GEMM checks\n");
+    return 0;
+}
+
 } // namespace
 
 int ftq_test_webgpu_suite(void) {
@@ -759,6 +1785,11 @@ int ftq_test_webgpu_suite(void) {
     if (rc == 0 && !smoke_only) rc = test_fwht_and_get_rows(ctx);
     if (rc == 0 && !smoke_only) rc = test_gemv_and_gemm(ctx);
     if (rc == 0 && !smoke_only) rc = test_epilogue(ctx);
+    if (rc == 0 && !smoke_only) rc = test_subgroup_gating_and_long_k(ctx);
+    if (rc == 0 && !smoke_only) rc = test_large_dispatch_folding(ctx);
+    if (rc == 0 && !smoke_only) rc = test_arena_aliasing_and_storage_usage(ctx);
+    if (rc == 0 && !smoke_only) rc = test_limits_errors_epilogue_and_fp16_safety(ctx);
+    if (rc == 0 && !smoke_only) rc = test_multithread_ieee_f16_and_static_gemm(ctx);
 
     ftq_webgpu_destroy(ctx);
     return rc;

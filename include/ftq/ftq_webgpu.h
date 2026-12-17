@@ -65,11 +65,17 @@ typedef struct ftq_webgpu_adapter_desc {
 } ftq_webgpu_adapter_desc;
 
 #if defined(__cplusplus)
-static_assert(sizeof(ftq_webgpu_adapter_desc) == 32u + sizeof(const char *),
+static_assert(sizeof(ftq_webgpu_adapter_desc) == 32u + sizeof(const char *) ||
+              sizeof(ftq_webgpu_adapter_desc) == ((32u + sizeof(const char *) + 7u) & ~7u),
               "ftq_webgpu_adapter_desc layout mismatch");
+static_assert(offsetof(ftq_webgpu_adapter_desc, name_substring) == 32u,
+              "ftq_webgpu_adapter_desc field offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(ftq_webgpu_adapter_desc) == 32u + sizeof(const char *),
+_Static_assert(sizeof(ftq_webgpu_adapter_desc) == 32u + sizeof(const char *) ||
+               sizeof(ftq_webgpu_adapter_desc) == ((32u + sizeof(const char *) + 7u) & ~7u),
                "ftq_webgpu_adapter_desc layout mismatch");
+_Static_assert(offsetof(ftq_webgpu_adapter_desc, name_substring) == 32u,
+               "ftq_webgpu_adapter_desc field offset mismatch");
 #endif
 
 static inline void ftq_webgpu_adapter_desc_init(ftq_webgpu_adapter_desc *desc) {

@@ -94,10 +94,11 @@ fn load_bias(is_gate: bool, kind: u32, row_elems: u32, word_shift: u32, m: u32, 
 @compute @workgroup_size(64, 4, 1)
 fn epilogue_apply(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let r = wg.x * 64u + lid.x;
-    let m = wg.y * 4u + lid.y;
+    let m = (wg.z * nwg.y + wg.y) * 4u + lid.y;
     if (r >= cfg.out_rows || m >= cfg.batch) {
         return;
     }
@@ -127,10 +128,11 @@ fn epilogue_apply(
 @compute @workgroup_size(64, 4, 1)
 fn epilogue_apply_inplace(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let r = wg.x * 64u + lid.x;
-    let m = wg.y * 4u + lid.y;
+    let m = (wg.z * nwg.y + wg.y) * 4u + lid.y;
     if (r >= cfg.out_rows || m >= cfg.batch) {
         return;
     }

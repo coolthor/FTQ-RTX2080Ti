@@ -15,12 +15,39 @@ struct ConvertCfg {
 @group(0) @binding(1) var<storage, read_write> dst_buf: array<u32>;
 @group(0) @binding(2) var<uniform> cfg: ConvertCfg;
 
+fn pack_f16_ieee_scalar_special(x: f32) -> vec2<u32> {
+    let u = bitcast<u32>(x);
+    let sign16 = (u >> 16u) & 0x8000u;
+    let ab = u & 0x7FFFFFFFu;
+    if (ab > 0x7F800000u) {
+        return vec2<u32>(0u, sign16 | 0x7E00u);
+    }
+    if (ab >= 0x477FF000u) {
+        return vec2<u32>(0u, sign16 | 0x7C00u);
+    }
+    if (ab > 0x477FE000u) {
+        return vec2<u32>(0u, sign16 | 0x7BFFu);
+    }
+    return vec2<u32>(u, 0u);
+}
+
+fn pack_f16_ieee(v: vec2<f32>) -> u32 {
+    let s0 = pack_f16_ieee_scalar_special(v.x);
+    let s1 = pack_f16_ieee_scalar_special(v.y);
+    let safe_v = vec2<f32>(bitcast<f32>(s0.x), bitcast<f32>(s1.x));
+    return pack2x16float(safe_v) | s0.y | (s1.y << 16u);
+}
+
 // Race-free F32 [rows, cols] -> F16 [rows, cols] with arbitrary 2B-aligned offset/stride.
 // Each thread owns ONE output u32 word in [0, total_u32_words), reading the 2 corresponding F32 elements
 // (or preserving existing halfword outside [0, rows x cols) at the boundary).
 @compute @workgroup_size(256, 1, 1)
-fn pack_f32_to_f16_strided(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let wi = gid.x;
+fn pack_f32_to_f16_strided(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32
+) {
+    let wi = (wg.y * nwg.x + wg.x) * 256u + lid;
     if (wi >= cfg.total_u32_words) {
         return;
     }
@@ -35,7 +62,7 @@ fn pack_f32_to_f16_strided(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c0 = rel0 % cfg.dst_stride_elems;
         if (r0 < cfg.rows && c0 < cfg.cols) {
             let v0 = bitcast<f32>(src_buf[cfg.src_elem_shift + r0 * cfg.src_stride_elems + c0]);
-            h_lo = pack2x16float(vec2<f32>(v0, 0.0)) & 0xFFFFu;
+            h_lo = pack_f16_ieee(vec2<f32>(v0, 0.0)) & 0xFFFFu;
         }
     }
     let u16_1 = base_u16 + 1u;
@@ -45,7 +72,7 @@ fn pack_f32_to_f16_strided(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c1 = rel1 % cfg.dst_stride_elems;
         if (r1 < cfg.rows && c1 < cfg.cols) {
             let v1 = bitcast<f32>(src_buf[cfg.src_elem_shift + r1 * cfg.src_stride_elems + c1]);
-            h_hi = pack2x16float(vec2<f32>(v1, 0.0)) & 0xFFFFu;
+            h_hi = pack_f16_ieee(vec2<f32>(v1, 0.0)) & 0xFFFFu;
         }
     }
     dst_buf[wi] = h_lo | (h_hi << 16u);
@@ -55,10 +82,11 @@ fn pack_f32_to_f16_strided(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(64, 4, 1)
 fn f16_to_f32_pad(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let c = wg.x * 64u + lid.x;
-    let r = wg.y * 4u + lid.y;
+    let r = (wg.z * nwg.y + wg.y) * 4u + lid.y;
     if (r >= cfg.rows || c >= cfg.dst_stride_elems) {
         return;
     }
@@ -77,10 +105,11 @@ fn f16_to_f32_pad(
 @compute @workgroup_size(64, 4, 1)
 fn f32_strided_pad(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let c = wg.x * 64u + lid.x;
-    let r = wg.y * 4u + lid.y;
+    let r = (wg.z * nwg.y + wg.y) * 4u + lid.y;
     if (r >= cfg.rows || c >= cfg.total_u32_words) {
         return;
     }

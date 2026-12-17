@@ -100,3 +100,26 @@ fn fine2_centered_f2(w2: u32) -> vec2<f32> {
 fn fine4_centered_f2(b: u32) -> vec2<f32> {
     return unpack2x16float(0x64006400u | (b & 15u) | ((b & 240u) << 12u)) - vec2<f32>(1031.5);
 }
+
+fn pack_f16_ieee_scalar_special(x: f32) -> vec2<u32> {
+    let u = bitcast<u32>(x);
+    let sign16 = (u >> 16u) & 0x8000u;
+    let ab = u & 0x7FFFFFFFu;
+    if (ab > 0x7F800000u) {
+        return vec2<u32>(0u, sign16 | 0x7E00u);
+    }
+    if (ab >= 0x477FF000u) {
+        return vec2<u32>(0u, sign16 | 0x7C00u);
+    }
+    if (ab > 0x477FE000u) {
+        return vec2<u32>(0u, sign16 | 0x7BFFu);
+    }
+    return vec2<u32>(u, 0u);
+}
+
+fn pack_f16_ieee(v: vec2<f32>) -> u32 {
+    let s0 = pack_f16_ieee_scalar_special(v.x);
+    let s1 = pack_f16_ieee_scalar_special(v.y);
+    let safe_v = vec2<f32>(bitcast<f32>(s0.x), bitcast<f32>(s1.x));
+    return pack2x16float(safe_v) | s0.y | (s1.y << 16u);
+}

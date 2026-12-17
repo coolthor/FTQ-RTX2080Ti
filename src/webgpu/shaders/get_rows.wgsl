@@ -15,8 +15,8 @@ struct GetRowsCfg {
     n_rows_gather: u32,
     ids_word_shift: u32,
     dst_word_shift: u32,
-    pad0: u32,
-    pad1: u32,
+    gx_tiles: u32,
+    total_wg: u32,
 };
 
 @group(0) @binding(0) var<storage, read> payload: array<u32>;
@@ -124,12 +124,17 @@ fn finish_row_128_and_store(
 @compute @workgroup_size(64, 4, 1)
 fn get_rows_row_tile_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
+    let wg_lin = wg.y * nwg.x + wg.x;
+    if (wg_lin >= cfg.total_wg) {
+        return;
+    }
     let j = lid.x;
     let ty = lid.y;
-    let blk = wg.x;
-    let out_idx = 4u * wg.y + ty;
+    let blk = wg_lin % cfg.gx_tiles;
+    let out_idx = 4u * (wg_lin / cfg.gx_tiles) + ty;
     let is_active = out_idx < cfg.n_rows_gather;
 
     var raw_id = -1;
@@ -196,12 +201,17 @@ fn get_rows_row_tile_f32(
 @compute @workgroup_size(64, 4, 1)
 fn get_rows_tile16_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
+    let wg_lin = wg.y * nwg.x + wg.x;
+    if (wg_lin >= cfg.total_wg) {
+        return;
+    }
     let j = lid.x; // 0..63 pairs across 128 cols (tile k_in_blk = j >> 3, pair p = j & 7)
     let ty = lid.y;
-    let blk = wg.x; // 0..(pc+127)/128 - 1
-    let out_idx = 4u * wg.y + ty;
+    let blk = wg_lin % cfg.gx_tiles; // 0..(pc+127)/128 - 1
+    let out_idx = 4u * (wg_lin / cfg.gx_tiles) + ty;
     let is_active = out_idx < cfg.n_rows_gather;
 
     var raw_id = -1;

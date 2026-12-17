@@ -24,11 +24,12 @@ var<workgroup> smem_col_m: array<u32, 16>;
 @compute @workgroup_size(64, 4, 1)
 fn fwht128_batch_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let j = lid.x; // 0..63
     let ty = lid.y; // 0..3
-    let global_blk = wg.x * 4u + ty;
+    let global_blk = (wg.y * nwg.x + wg.x) * 4u + ty;
     let total_blocks = cfg.batch * cfg.blocks_per_line;
     let is_active = global_blk < total_blocks;
 
@@ -117,11 +118,12 @@ fn fwht128_batch_f32(
 @compute @workgroup_size(64, 4, 1)
 fn fwht128_batch_f16(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let j = lid.x;
     let ty = lid.y;
-    let global_blk = wg.x * 4u + ty;
+    let global_blk = (wg.y * nwg.x + wg.x) * 4u + ty;
     let total_blocks = cfg.batch * cfg.blocks_per_line;
     let is_active = global_blk < total_blocks;
 
@@ -198,30 +200,32 @@ fn fwht128_batch_f16(
             o.x = bitcast<f32>(bitcast<u32>(o.x) ^ (s0 << 31u));
             o.y = bitcast<f32>(bitcast<u32>(o.y) ^ (s1 << 31u));
         }
-        data_buf[data_base_u32 + j] = pack2x16float(o);
+        data_buf[data_base_u32 + j] = pack_f16_ieee(o);
     }
 }
 
 // Column-wise inverse FWHT-128 for decoded matrix [pr, pc]:
-// Grid: ( (pc + 15)/16, pr / 128, 1 ), workgroup (16, 16, 1)
+// Grid: ( (pc + 15)/16, gy, gz ), workgroup (16, 16, 1)
 // Note: cfg.batch = pr, cfg.padded_width = pc, cfg.line_stride_elems = pc.
 @compute @workgroup_size(16, 16, 1)
 fn fwht128_cols_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let tx = lid.x; // column within 16-col tile
     let ty = lid.y; // 0..15, handles 8 rows: ty + 16*k
     let col = wg.x * 16u + tx;
-    let row_blk = wg.y;
-    let row_base = row_blk * 128u;
+    let row_blk = wg.z * nwg.y + wg.y;
+    let row_ok = row_blk < (cfg.batch >> 7u);
+    let row_base = select(0u, row_blk * 128u, row_ok);
     let col_ok = col < cfg.padded_width;
 
     var col_max = 0u;
     for (var k = 0u; k < 8u; k++) {
         let r_local = ty + 16u * k;
         var val = 0.0;
-        if (col_ok) {
+        if (col_ok && row_ok) {
             val = bitcast<f32>(data_buf[cfg.data_word_shift + (row_base + r_local) * cfg.line_stride_elems + col]);
         }
         smem_col[r_local][tx] = val;
@@ -280,7 +284,7 @@ fn fwht128_cols_f32(
         workgroupBarrier();
     }
 
-    if (col_ok) {
+    if (col_ok && row_ok) {
         let norm = select(0.08838834764831844, 256.0 * 0.08838834764831844, extreme);
         for (var k = 0u; k < 8u; k++) {
             let r_local = ty + 16u * k;

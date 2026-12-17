@@ -30,13 +30,14 @@ var<workgroup> Bs: array<array<f16, 18>, 64>; // [64 N][16 K + 2 pad] (32-bit al
 @compute @workgroup_size(16, 16, 1)
 fn gemm_f16_tiled_64x64(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let tx = lid.x; // 0..15 -> 4 N cols
     let ty = lid.y; // 0..15 -> 4 M rows
     let tid = ty * 16u + tx;
 
-    let m_tile = wg.y * 64u;
+    let m_tile = (wg.z * nwg.y + wg.y) * 64u;
     let n_tile = wg.x * 64u;
 
     var acc: array<vec4<f32>, 4>;

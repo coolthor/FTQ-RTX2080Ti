@@ -143,16 +143,19 @@ fn decode_row_pairs_tile16(
 @compute @workgroup_size(16, 8, 1)
 fn decode_f32_stored(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let r = lid.x;
     let ty = lid.y;
-    let tr = wg.y;
+    let wg_y = wg.z * nwg.y + wg.y;
+    let tr_ok = wg_y < (cfg.pr >> 4u);
+    let tr = select(0u, wg_y, tr_ok);
     let row = 16u * tr + r;
     let k = 8u * wg.x + ty;
     let rate = tile_row_rates[tr];
     let stride_words = (rate.nc >> 1u) + 8u * rate.fine_bits;
-    let tile_ok = k < cfg.tiles_per_row;
+    let tile_ok = tr_ok && (k < cfg.tiles_per_row);
 
     let tile_base = rate.word_offset + select(0u, k * stride_words, tile_ok);
     let pairs = decode_row_pairs_tile16(tile_base, r, ty, rate.nc, rate.fine_bits, rate.fine_delta, true);
@@ -168,7 +171,7 @@ fn decode_f32_stored(
 
     let tid = ty * 16u + r;
     let out_col = 128u * wg.x + tid;
-    if (out_col < cfg.valid_cols) {
+    if (tr_ok && out_col < cfg.valid_cols) {
         let row0 = 16u * tr;
         let row_lim = min(16u, cfg.valid_rows - min(cfg.valid_rows, row0));
         for (var rr = 0u; rr < row_lim; rr++) {
@@ -181,16 +184,19 @@ fn decode_f32_stored(
 @compute @workgroup_size(16, 8, 1)
 fn decode_f16_stored_aligned(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let r = lid.x;
     let ty = lid.y;
-    let tr = wg.y;
+    let wg_y = wg.z * nwg.y + wg.y;
+    let tr_ok = wg_y < (cfg.pr >> 4u);
+    let tr = select(0u, wg_y, tr_ok);
     let row = 16u * tr + r;
     let k = 8u * wg.x + ty;
     let rate = tile_row_rates[tr];
     let stride_words = (rate.nc >> 1u) + 8u * rate.fine_bits;
-    let tile_ok = k < cfg.tiles_per_row;
+    let tile_ok = tr_ok && (k < cfg.tiles_per_row);
 
     let tile_base = rate.word_offset + select(0u, k * stride_words, tile_ok);
     let pairs = decode_row_pairs_tile16(tile_base, r, ty, rate.nc, rate.fine_bits, rate.fine_delta, true);
@@ -208,7 +214,7 @@ fn decode_f16_stored_aligned(
     let pair_c = tid & 63u;
     let half_sel = tid >> 6u;
     let col0 = 128u * wg.x + 2u * pair_c;
-    if (col0 + 1u < cfg.valid_cols) {
+    if (tr_ok && col0 + 1u < cfg.valid_cols) {
         let row0 = 16u * tr;
         let row_stride = cfg.out_stride_elems >> 1u;
         let col_word = (cfg.out_elem_shift >> 1u) + (col0 >> 1u);
@@ -216,7 +222,7 @@ fn decode_f16_stored_aligned(
             let rr = pass_idx * 2u + half_sel;
             let out_row = row0 + rr;
             if (out_row < cfg.valid_rows) {
-                let pck = pack2x16float(vec2<f32>(smem_fwht[rr][2u * pair_c], smem_fwht[rr][2u * pair_c + 1u]));
+                let pck = pack_f16_ieee(vec2<f32>(smem_fwht[rr][2u * pair_c], smem_fwht[rr][2u * pair_c + 1u]));
                 out_buf[out_row * row_stride + col_word] = pck;
             }
         }
@@ -231,17 +237,20 @@ fn decode_f16_stored_aligned(
 @compute @workgroup_size(16, 8, 1)
 fn decode_f32_rot_in(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let r = lid.x;
     let ty = lid.y;
-    let tr = wg.y;
+    let wg_y = wg.z * nwg.y + wg.y;
+    let tr_ok = wg_y < (cfg.pr >> 4u);
+    let tr = select(0u, wg_y, tr_ok);
     let row = 16u * tr + r;
     let blk128 = wg.x;
     let k = 8u * blk128 + ty;
     let rate = tile_row_rates[tr];
     let stride_words = (rate.nc >> 1u) + 8u * rate.fine_bits;
-    let tile_base = rate.word_offset + k * stride_words;
+    let tile_base = rate.word_offset + select(0u, k * stride_words, tr_ok && (k < cfg.tiles_per_row));
 
     let pairs = decode_row_pairs_tile16(tile_base, r, ty, rate.nc, rate.fine_bits, rate.fine_delta, true);
     let rs = scales[row];
@@ -334,7 +343,7 @@ fn decode_f32_rot_in(
             o0 = bitcast<f32>(bitcast<u32>(o0) ^ (s0 << 31u));
             o1 = bitcast<f32>(bitcast<u32>(o1) ^ (s1 << 31u));
         }
-        if (out_row < cfg.valid_rows) {
+        if (tr_ok && out_row < cfg.valid_rows) {
             let out_base = cfg.out_elem_shift + out_row * cfg.out_stride_elems;
             if (g0 < cfg.valid_cols) {
                 out_buf[out_base + g0] = bitcast<u32>(o0);
@@ -347,18 +356,17 @@ fn decode_f32_rot_in(
     }
 }
 
-// 1x128 Row-Tile decode to F32: grid (pc/128, (valid_rows + 7)/8, 1), workgroup (64, 4, 1)?
-// Let's use (64, 4, 1) = 256 threads: 4 rows per workgroup (or 8 rows with 32 threads?):
-// With (64, 4, 1): ty in 0..3 handles 1 row of 128 elements (64 pairs -> 1 pair per thread!).
+// 1x128 Row-Tile decode to F32: 4 rows per workgroup (64 pairs per row).
 @compute @workgroup_size(64, 4, 1)
 fn decode_row_tile_f32(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let j = lid.x; // 0..63 pairs
     let ty = lid.y; // 0..3
     let blk = wg.x; // 0..pc/128 - 1
-    let row = 4u * wg.y + ty;
+    let row = 4u * (wg.z * nwg.y + wg.y) + ty;
     let in_bounds = row < cfg.valid_rows;
 
     let tiles_per_row = cfg.pc >> 7u;
@@ -421,10 +429,7 @@ fn decode_row_tile_f32(
         let a0 = smem_fwht[ty][j];
         let a1 = smem_fwht[ty][j + 64u];
         let lumax = max(bitcast<u32>(a0) & 0x7FFFFFFFu, bitcast<u32>(a1) & 0x7FFFFFFFu);
-        smem_cw[ty][j & 15u] = 0u;
-        workgroupBarrier();
-        // Reduce max across j=0..63 via smem_cw[ty..ty+4]? We have 8 rows in smem_cw; use smem_cw[ty][0..15] + atomic? No, tree via smem_fwht is NOT needed if we use smem_cw[ty + 4] etc:
-        // Wait: 4 rows -> smem_cw[4 + ty] only holds 16! Put 64 in smem_fwht? No, store into smem_fwht[4 + ty][j] as bitcast<f32>(lumax)!
+        // Reduce max across j=0..63 via smem_fwht[4 + ty][j].
         smem_fwht[4u + ty][j] = bitcast<f32>(lumax);
         workgroupBarrier();
         if (j < 32u) {

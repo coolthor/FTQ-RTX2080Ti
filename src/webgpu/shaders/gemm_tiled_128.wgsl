@@ -27,13 +27,14 @@ var<workgroup> Bs128: array<array<f32, 17>, 128>; // [128 N][16 K + 1 pad]
 @compute @workgroup_size(16, 16, 1)
 fn gemm_f32_tiled_128x128(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let tx = lid.x; // 0..15
     let ty = lid.y; // 0..15
     let tid = ty * 16u + tx;
 
-    let m_tile = wg.y * 128u;
+    let m_tile = (wg.z * nwg.y + wg.y) * 128u;
     let n_tile = wg.x * 128u;
 
     var c00: array<vec4<f32>, 4>;

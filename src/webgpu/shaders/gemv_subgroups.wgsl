@@ -60,14 +60,14 @@ fn load_x_pair(k: u32, half: u32, p: u32, full_tile: bool) -> vec2<f32> {
 }
 
 fn gemv_sg_eval_k(
-    tile_base: u32, r: u32, half: u32,
+    tile_base: u32, r: u32, half: u32, sg_lane: u32,
     nc: u32, fb: u32, fine_delta: f32, k: u32,
     acc_c_in: f32, acc_f_in: f32
 ) -> vec2<f32> {
     var st: array<u32, 4>;
     if (nc == 32u) {
         let curr = payload[tile_base + r];
-        let prev = subgroupShuffle(curr, (r + 15u) & 15u);
+        let prev = subgroupShuffle(curr, (sg_lane & ~15u) | ((sg_lane + 15u) & 15u));
         let p_base = 4u * half;
         for (var p = 0u; p < 4u; p++) {
             st[p] = state32(curr, prev, p_base + p);
@@ -162,7 +162,7 @@ fn gemv_sg_eval_k(
     return vec2<f32>(ac, af);
 }
 
-fn gemv_sg_run(tid: u32, n_sg: u32, tr: u32) {
+fn gemv_sg_run(tid: u32, sg_lane: u32, n_sg: u32, tr_raw: u32) {
     if (USE_SMEM_LUT) {
         let lut_len = cfg.lut_mask + 1u;
         let wg_threads = n_sg * 32u;
@@ -172,6 +172,8 @@ fn gemv_sg_run(tid: u32, n_sg: u32, tr: u32) {
         workgroupBarrier();
     }
 
+    let tr_ok = tr_raw < ((cfg.out_rows_lim + 15u) >> 4u);
+    let tr = select(0u, tr_raw, tr_ok);
     let sg_id = tid >> 5u;
     let lane = tid & 31u;
     let r = lane & 15u;
@@ -186,9 +188,9 @@ fn gemv_sg_run(tid: u32, n_sg: u32, tr: u32) {
     let k_iters = (cfg.tiles_per_row + n_sg - 1u) / n_sg;
     for (var it = 0u; it < k_iters; it++) {
         let k = it * n_sg + sg_id;
-        let is_active = k < cfg.tiles_per_row;
+        let is_active = tr_ok && (k < cfg.tiles_per_row);
         let tb = row.word_offset + select(0u, k * stride_words, is_active);
-        let res = gemv_sg_eval_k(tb, r, half, nc, fb, row.fine_delta, k, acc.x, acc.y);
+        let res = gemv_sg_eval_k(tb, r, half, sg_lane, nc, fb, row.fine_delta, k, acc.x, acc.y);
         if (is_active) {
             acc = res;
         }
@@ -204,20 +206,20 @@ fn gemv_sg_run(tid: u32, n_sg: u32, tr: u32) {
     }
     workgroupBarrier();
 
-    if (sg_id == 0u) {
-        let out_row = 16u * tr + r;
-        var y_val = 0.0;
-        if (half == 0u && out_row < cfg.out_rows_lim) {
-            var sum = 0.0;
-            for (var s = 0u; s < n_sg; s++) {
-                sum += partial[s][r];
-            }
-            y_val = sum * scales[out_row];
+    let out_row = 16u * tr + r;
+    var y_val = 0.0;
+    if (tr_ok && sg_id == 0u && half == 0u && out_row < cfg.out_rows_lim) {
+        var sum = 0.0;
+        for (var s = 0u; s < n_sg; s++) {
+            sum += partial[s][r];
         }
-        let y_next = subgroupShuffleDown(y_val, 1u);
+        y_val = sum * scales[out_row];
+    }
+    let y_next = subgroupShuffleDown(y_val, 1u);
+    if (tr_ok && sg_id == 0u) {
         if (USE_F16_IO) {
             if (half == 0u && (r & 1u) == 0u && (out_row + 1u) < cfg.out_rows_lim) {
-                y_buf[(cfg.y_elem_shift >> 1u) + (out_row >> 1u)] = pack2x16float(vec2<f32>(y_val, y_next));
+                y_buf[(cfg.y_elem_shift >> 1u) + (out_row >> 1u)] = pack_f16_ieee(vec2<f32>(y_val, y_next));
             }
         } else {
             if (half == 0u && out_row < cfg.out_rows_lim) {
@@ -230,15 +232,19 @@ fn gemv_sg_run(tid: u32, n_sg: u32, tr: u32) {
 @compute @workgroup_size(256, 1, 1)
 fn gemv_sg_wg256(
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32
 ) {
-    gemv_sg_run(tid, 8u, wg.x);
+    gemv_sg_run(tid, sg_lane, 8u, wg.y * nwg.x + wg.x);
 }
 
 @compute @workgroup_size(512, 1, 1)
 fn gemv_sg_wg512(
     @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) tid: u32
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32
 ) {
-    gemv_sg_run(tid, 16u, wg.x);
+    gemv_sg_run(tid, sg_lane, 16u, wg.y * nwg.x + wg.x);
 }

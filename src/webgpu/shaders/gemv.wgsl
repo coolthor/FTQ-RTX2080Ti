@@ -24,20 +24,20 @@ struct GemvCfg {
 @group(0) @binding(6) var<uniform> cfg: GemvCfg;
 
 var<workgroup> lut_tg: array<u32, 1024>;
-var<workgroup> cw_sm: array<array<u32, 16>, 16>;
+var<workgroup> cw_sm: array<array<array<u32, 16>, 16>, 2>;
 var<workgroup> partial: array<array<f32, 16>, 16>;
 
 fn gemv_eval_k(
-    tile_base: u32, r: u32, team: u32, nc: u32, fb: u32,
+    tile_base: u32, r: u32, team: u32, buf_idx: u32, nc: u32, fb: u32,
     fine_delta: f32, k: u32,
     acc_c_in: f32, acc_f_in: f32
 ) -> vec2<f32> {
     var st: array<u32, 8>;
     if (nc == 32u) {
         let curr = payload[tile_base + r];
-        cw_sm[team][r] = curr;
+        cw_sm[buf_idx][team][r] = curr;
         workgroupBarrier();
-        let prev = cw_sm[team][(r + 15u) & 15u];
+        let prev = cw_sm[buf_idx][team][(r + 15u) & 15u];
         for (var p = 0u; p < 8u; p++) {
             st[p] = state32(curr, prev, p);
         }
@@ -156,7 +156,7 @@ fn gemv_eval_k(
     return vec2<f32>(ac, af);
 }
 
-fn gemv_run_teams(tid: u32, n_teams: u32, tr: u32) {
+fn gemv_run_teams(tid: u32, n_teams: u32, tr_raw: u32) {
     let lut_len = cfg.lut_mask + 1u;
     let wg_threads = n_teams * 16u;
     for (var i = tid; i < lut_len; i += wg_threads) {
@@ -164,6 +164,8 @@ fn gemv_run_teams(tid: u32, n_teams: u32, tr: u32) {
     }
     workgroupBarrier();
 
+    let tr_ok = tr_raw < ((cfg.out_rows_lim + 15u) >> 4u);
+    let tr = select(0u, tr_raw, tr_ok);
     let r = tid & 15u;
     let team = tid >> 4u;
     let row = tile_row_rates[tr];
@@ -176,9 +178,9 @@ fn gemv_run_teams(tid: u32, n_teams: u32, tr: u32) {
     let k_iters = (cfg.tiles_per_row + n_teams - 1u) / n_teams;
     for (var it = 0u; it < k_iters; it++) {
         let k = it * n_teams + team;
-        let is_active = k < cfg.tiles_per_row;
+        let is_active = tr_ok && (k < cfg.tiles_per_row);
         let tb = row.word_offset + select(0u, k * stride_words, is_active);
-        let res = gemv_eval_k(tb, r, team, nc, fb, row.fine_delta, k, acc.x, acc.y);
+        let res = gemv_eval_k(tb, r, team, it & 1u, nc, fb, row.fine_delta, k, acc.x, acc.y);
         if (is_active) {
             acc = res;
         }
@@ -191,7 +193,7 @@ fn gemv_run_teams(tid: u32, n_teams: u32, tr: u32) {
     partial[team][r] = total;
     workgroupBarrier();
 
-    if (team == 0u) {
+    if (tr_ok && team == 0u) {
         let out_row = 16u * tr + r;
         if (out_row < cfg.out_rows_lim) {
             var sum = 0.0;
@@ -206,15 +208,17 @@ fn gemv_run_teams(tid: u32, n_teams: u32, tr: u32) {
 @compute @workgroup_size(128, 1, 1)
 fn gemv_f32_wg128(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
-    gemv_run_teams(tid, 8u, wg.x);
+    gemv_run_teams(tid, 8u, wg.y * nwg.x + wg.x);
 }
 
 @compute @workgroup_size(256, 1, 1)
 fn gemv_f32_wg256(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
-    gemv_run_teams(tid, 16u, wg.x);
+    gemv_run_teams(tid, 16u, wg.y * nwg.x + wg.x);
 }

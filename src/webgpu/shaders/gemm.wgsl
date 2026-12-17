@@ -29,7 +29,7 @@ struct GemmCfg {
 @group(0) @binding(5) var<storage, read_write> y_buf: array<f32>;
 @group(0) @binding(6) var<uniform> cfg: GemmCfg;
 
-// Shared memory for fused GEMM (4 KB LUT + 1 KB cw + 4 KB x_sm + 512 B partial = 9.5 KB)
+// Shared memory for fused GEMM (4096 B LUT + 512 B cw + 4096 B x_sm + 4096 B partial = 12800 B / 12.5 KiB)
 var<workgroup> lut_tg: array<u32, 1024>;
 var<workgroup> cw_sm: array<array<u32, 16>, 8>;
 var<workgroup> x_sm: array<array<array<f32, 16>, 8>, 8>; // [team][m][col_in_tile]
@@ -38,6 +38,7 @@ var<workgroup> partial: array<array<array<f32, 16>, 8>, 8>; // [team][m][r]
 @compute @workgroup_size(128, 1, 1)
 fn gemm_f32_fused(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
     let lut_len = cfg.lut_mask + 1u;
@@ -54,8 +55,8 @@ fn gemm_f32_fused(
     let fb = select(STATIC_FB, row.fine_bits, VAR_RATE);
     let stride_words = (nc >> 1u) + 8u * fb;
 
-    let m_base = wg.y * 8u;
-    let m_cnt = min(8u, cfg.batch - m_base);
+    let m_base = (wg.z * nwg.y + wg.y) * 8u;
+    let m_cnt = select(0u, min(8u, cfg.batch - m_base), m_base < cfg.batch);
     let bias = select(0.0, f32((1u << fb) - 1u) * 0.5, fb != 0u);
 
     var acc: array<f32, 8>;

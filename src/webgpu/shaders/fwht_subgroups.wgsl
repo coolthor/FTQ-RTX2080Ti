@@ -98,11 +98,12 @@ fn fwht128_step_pair_sg(v_in: vec4<f32>, lane: u32) -> vec4<f32> {
 @compute @workgroup_size(128, 1, 1)
 fn fwht128_batch_f32_sg(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
     let sg_id = tid >> 5u;
     let lane = tid & 31u;
-    let global_blk = wg.x * 4u + sg_id;
+    let global_blk = (wg.y * nwg.x + wg.x) * 4u + sg_id;
     let total_blocks = cfg.batch * cfg.blocks_per_line;
     let is_active = global_blk < total_blocks;
 
@@ -153,11 +154,12 @@ fn fwht128_batch_f32_sg(
 @compute @workgroup_size(128, 1, 1)
 fn fwht128_batch_f16_sg(
     @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
     let sg_id = tid >> 5u;
     let lane = tid & 31u;
-    let global_blk = wg.x * 4u + sg_id;
+    let global_blk = (wg.y * nwg.x + wg.x) * 4u + sg_id;
     let total_blocks = cfg.batch * cfg.blocks_per_line;
     let is_active = global_blk < total_blocks;
 
@@ -190,7 +192,7 @@ fn fwht128_batch_f16_sg(
             let sb = vec4<u32>(sw0 & 1u, (sw0 >> 1u) & 1u, sw1 & 1u, (sw1 >> 1u) & 1u) << vec4<u32>(31u);
             v = bitcast<vec4<f32>>(bitcast<vec4<u32>>(v) ^ sb);
         }
-        data_buf[data_base_u32 + lane] = pack2x16float(v.xy);
-        data_buf[data_base_u32 + lane + 32u] = pack2x16float(v.zw);
+        data_buf[data_base_u32 + lane] = pack_f16_ieee(v.xy);
+        data_buf[data_base_u32 + lane + 32u] = pack_f16_ieee(v.zw);
     }
 }

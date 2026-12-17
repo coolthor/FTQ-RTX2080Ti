@@ -5,10 +5,18 @@
 #define FTQ_WEBGPU_INTERNAL_HPP
 
 #include "ftq/ftq_webgpu.h"
-#include "ftq_internal.hpp"
+#if __has_include("ftq_internal.hpp")
+#  include "ftq_internal.hpp"
+#else
+#  include "../core/ftq_internal.hpp"
+#endif
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -73,8 +81,8 @@ struct UniformGetRowsCfg {
     uint32_t n_rows_gather;
     uint32_t ids_word_shift;
     uint32_t dst_word_shift;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t gx_tiles;
+    uint32_t total_wg;
 };
 static_assert(sizeof(UniformGetRowsCfg) == 64u, "UniformGetRowsCfg must be 64 bytes");
 
@@ -177,27 +185,21 @@ enum PipelineKind : uint32_t {
     kPipeDecodeF32Stored = 1u,
     kPipeDecodeF32RotIn = 2u,
     kPipeDecodeF16Stored = 3u,
-    kPipeDecodeF16RotIn = 4u,
     kPipeDecodeRowTileF32 = 5u,
-    kPipeDecodeRowTileF16 = 6u,
     kPipeFwhtColsF32 = 7u,
     kPipeFwhtBatchF32 = 8u,
     kPipeFwhtBatchF16 = 9u,
     kPipeGetRowsRowTileF32 = 10u,
     kPipeGetRowsTile16F32 = 11u,
-    kPipeGemvF32 = 12u,
     kPipeGemvF32Wg128 = 13u,
     kPipeGemvF32Wg256 = 14u,
-    kPipeGemvF32Subgroup = 15u,
     kPipeGemmF32Fused = 16u,
     kPipeGemmF32Tiled = 17u,
     kPipeGemmF16Tiled = 18u,
-    kPipeF32ToF16Pad = 19u,
     kPipeF16ToF32Pad = 20u,
     kPipeEpilogueApply = 21u,
     kPipeEpilogueInplace = 22u,
     kPipePackF32ToF16Pairs = 23u,
-    kPipeGemmF32FusedVec = 24u,
     kPipeF32StridedPad = 25u,
     kPipeFwhtBatchF32Sg = 26u,
     kPipeFwhtBatchF16Sg = 27u,
@@ -224,22 +226,139 @@ ftq_status provider_select_and_create_device(
     WGPUQueue *out_queue,
     std::string *out_name,
     uint32_t *out_features,
-    WGPULimits *out_limits);
+    WGPULimits *out_limits,
+    uint32_t *out_backend_type,
+    uint32_t *out_sg_min,
+    uint32_t *out_sg_max);
 ftq_status provider_inspect_external_device(
     WGPUDevice device,
     uint32_t *out_features,
     WGPULimits *out_limits,
-    std::string *out_name);
+    std::string *out_name,
+    uint32_t *out_backend_type,
+    uint32_t *out_sg_min,
+    uint32_t *out_sg_max);
 bool provider_needs_enable_subgroups();
 void provider_poll_device(WGPUDevice device, bool wait);
 ftq_status provider_create_shader_module(WGPUDevice device, const char *wgsl, const char *label,
-                                         WGPUShaderModule *out_mod);
+                                         bool trusted_shaders, WGPUShaderModule *out_mod);
 ftq_status provider_create_compute_pipeline(WGPUDevice device, const WGPUComputePipelineDescriptor *desc,
                                             WGPUComputePipeline *out_cp);
 ftq_status provider_submit_and_wait(WGPUDevice device, WGPUQueue queue, WGPUCommandBuffer cmd);
 ftq_status provider_map_read_sync(WGPUDevice device, WGPUBuffer staging, size_t offset, size_t size, void *dst);
+void provider_push_error_scopes(WGPUDevice device);
+ftq_status provider_pop_error_scopes(WGPUDevice device);
+
+struct ScopedErrorGuard {
+    WGPUDevice dev = nullptr;
+    bool active = false;
+    explicit ScopedErrorGuard(WGPUDevice d) : dev(d), active(d != nullptr) {
+        if (active) provider_push_error_scopes(dev);
+    }
+    ~ScopedErrorGuard() {
+        if (active) (void)provider_pop_error_scopes(dev);
+    }
+    ftq_status finish() {
+        if (!active) return FTQ_OK;
+        active = false;
+        return provider_pop_error_scopes(dev);
+    }
+    ScopedErrorGuard(const ScopedErrorGuard &) = delete;
+    ScopedErrorGuard &operator=(const ScopedErrorGuard &) = delete;
+};
 
 /* ---------- Buffer / Binding / Alignment Helpers ---------- */
+inline bool can_use_subgroups_32(uint32_t features, uint32_t subgroup_min_size, uint32_t subgroup_max_size) {
+    return (features & FTQ_WEBGPU_FEAT_SUBGROUPS) != 0u &&
+           subgroup_min_size == 32u && subgroup_max_size == 32u;
+}
+
+inline bool has_storage_usage(WGPUBuffer buf) {
+    return buf != nullptr && (wgpuBufferGetUsage(buf) & WGPUBufferUsage_Storage) != 0u;
+}
+
+inline ftq_status stride_bytes_to_u32_elems(ptrdiff_t stride_bytes, size_t elem_size, uint32_t *out_elems) {
+    if (stride_bytes < 0 || (size_t(stride_bytes) % elem_size) != 0u) return FTQ_ERROR_BAD_ALIGNMENT;
+    const uint64_t elems = uint64_t(stride_bytes) / uint64_t(elem_size);
+    if (elems > uint64_t(UINT32_MAX)) return FTQ_ERROR_BAD_SHAPE;
+    *out_elems = uint32_t(elems);
+    return FTQ_OK;
+}
+
+inline bool check_fp16_safe(const ftq_internal::PairLutF32 &lut, const WgpuTileRowRate *rates, uint32_t nr,
+                            const float *scales_f32, uint32_t pr) {
+    if (!rates || nr == 0u || !scales_f32 || pr == 0u) return false;
+    float max_lut = 0.0f;
+    float min_nz_lut = std::numeric_limits<float>::infinity();
+    for (uint32_t i = 0u; i < lut.entries; ++i) {
+        if (!std::isfinite(lut.a[i]) || !std::isfinite(lut.b[i])) return false;
+        const float aa = std::fabs(lut.a[i]);
+        const float ab = std::fabs(lut.b[i]);
+        max_lut = std::max(max_lut, std::max(aa, ab));
+        if (aa > 0.0f) min_nz_lut = std::min(min_nz_lut, aa);
+        if (ab > 0.0f) min_nz_lut = std::min(min_nz_lut, ab);
+    }
+    if (!std::isfinite(max_lut) || max_lut > 65504.0f) return false;
+    uint32_t cached_fb = UINT32_MAX;
+    float cached_delta = -1.0f;
+    float cached_min_nz_w = min_nz_lut;
+    for (uint32_t r = 0u; r < pr; ++r) {
+        const float rs = scales_f32[r];
+        if (!std::isfinite(rs)) return false;
+        const float abs_rs = std::fabs(rs);
+        const uint32_t tr = r / 16u;
+        if (tr >= nr) return false;
+        const uint32_t fb = rates[tr].fine_bits;
+        const float eff_delta = rates[tr].fine_delta;
+        if (fb > 0u && (!std::isfinite(eff_delta) || eff_delta < 0.0f)) return false;
+        const float half_range = (fb > 0u && eff_delta > 0.0f) ? 0.5f * float((1u << fb) - 1u) : 0.0f;
+        const float max_w = max_lut + half_range * eff_delta;
+        if (!std::isfinite(max_w) || max_w > 65504.0f) return false;
+        const float max_scaled = abs_rs * max_w;
+        if (!std::isfinite(max_scaled) || max_scaled > 65504.0f * 0.99f) return false;
+        if (abs_rs > 0.0f) {
+            if (fb != cached_fb || eff_delta != cached_delta) {
+                cached_fb = fb;
+                cached_delta = eff_delta;
+                cached_min_nz_w = min_nz_lut;
+                if (fb > 0u && eff_delta > 0.0f) {
+                    const uint32_t fine_levels = 1u << fb;
+                    for (uint32_t i = 0u; i < lut.entries; ++i) {
+                        const float cand_base[4] = {lut.a[i], -lut.a[i], lut.b[i], -lut.b[i]};
+                        for (float bv : cand_base) {
+                            for (uint32_t u = 0u; u < fine_levels; ++u) {
+                                const float wv = std::fabs(bv + (float(u) - half_range) * eff_delta);
+                                if (wv > 0.0f) cached_min_nz_w = std::min(cached_min_nz_w, wv);
+                            }
+                        }
+                    }
+                }
+            }
+            if (std::isfinite(cached_min_nz_w) && (abs_rs * cached_min_nz_w) < 6.103515625e-5f) return false;
+        }
+    }
+    return true;
+}
+
+inline bool plan_grid_1d(uint64_t total_wg, uint32_t max_dim, uint32_t *out_a, uint32_t *out_b) {
+    if (total_wg == 0ull) {
+        *out_a = 0u;
+        *out_b = 1u;
+        return true;
+    }
+    if (max_dim == 0u) return false;
+    if (total_wg <= uint64_t(max_dim)) {
+        *out_a = uint32_t(total_wg);
+        *out_b = 1u;
+        return true;
+    }
+    const uint64_t b = (total_wg + uint64_t(max_dim) - 1ull) / uint64_t(max_dim);
+    if (b > uint64_t(max_dim)) return false;
+    *out_a = max_dim;
+    *out_b = uint32_t(b);
+    return true;
+}
+
 struct AlignedBinding {
     uint64_t offset;
     uint64_t size;
@@ -247,12 +366,15 @@ struct AlignedBinding {
 };
 
 inline bool make_aligned_binding(uint64_t byte_off, uint64_t byte_len, uint64_t buf_size,
-                                 uint32_t min_align, uint32_t elem_bytes, AlignedBinding *out) {
+                                 uint32_t min_align, uint32_t elem_bytes,
+                                 uint64_t max_binding_size, AlignedBinding *out) {
     if (byte_len == 0u || byte_off > buf_size || byte_len > buf_size - byte_off) return false;
+    if (min_align == 0u || (min_align & (min_align - 1u)) != 0u) return false;
     const uint64_t mask = uint64_t(min_align) - 1ull;
     const uint64_t bind_off = byte_off & ~mask;
     const uint64_t delta = byte_off - bind_off;
     if ((delta % elem_bytes) != 0u) return false;
+    if (delta + byte_len > UINT64_MAX - 3ull) return false;
     uint64_t bind_sz = (delta + byte_len + 3ull) & ~3ull;
     if (bind_off + bind_sz > buf_size) {
         // Clamp to buffer end if delta + byte_len fits and buffer size is 4B-aligned.
@@ -262,14 +384,18 @@ inline bool make_aligned_binding(uint64_t byte_off, uint64_t byte_len, uint64_t 
             return false;
         }
     }
+    if (max_binding_size > 0u && bind_sz > max_binding_size) return false;
     out->offset = bind_off;
     out->size = bind_sz;
     out->elem_shift = uint32_t(delta / elem_bytes);
     return true;
 }
 
-inline WGPUBuffer create_buffer(WGPUDevice dev, WGPUBufferUsage usage, uint64_t size, const void *init_data) {
+inline WGPUBuffer create_buffer_with_limit(WGPUDevice dev, uint64_t max_buf_sz,
+                                           WGPUBufferUsage usage, uint64_t size, const void *init_data) {
+    if (!dev || size > UINT64_MAX - 3ull) return nullptr;
     const uint64_t aligned_sz = std::max<uint64_t>(4ull, (size + 3ull) & ~3ull);
+    if (max_buf_sz > 0u && aligned_sz > max_buf_sz) return nullptr;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.usage = usage;
     bd.size = aligned_sz;
@@ -287,11 +413,6 @@ inline WGPUBuffer create_buffer(WGPUDevice dev, WGPUBufferUsage usage, uint64_t 
         wgpuBufferUnmap(buf);
     }
     return buf;
-}
-
-template <typename T>
-inline WGPUBuffer create_uniform_buffer(WGPUDevice dev, const T &val) {
-    return create_buffer(dev, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, sizeof(T), &val);
 }
 
 inline WGPUBindGroupLayout create_storage_bgl(WGPUDevice dev, const WGPUBufferBindingType *types, size_t count) {
@@ -324,28 +445,6 @@ inline WGPUBindGroup create_bind_group(WGPUDevice dev, WGPUBindGroupLayout bgl,
     return wgpuDeviceCreateBindGroup(dev, &desc);
 }
 
-inline ftq_status dispatch_compute(
-    WGPUDevice dev, WGPUCommandEncoder enc, const CachedPipeline &cp,
-    const WGPUBuffer *bufs, const uint64_t *offs, const uint64_t *sizes, size_t n_bindings,
-    uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (gx == 0u || gy == 0u || gz == 0u) return FTQ_OK;
-    WGPUBindGroup bg = create_bind_group(dev, cp.bgl, bufs, offs, sizes, n_bindings);
-    if (!bg) return FTQ_ERROR_OUT_OF_MEMORY;
-    WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pass_desc);
-    if (!pass) {
-        wgpuBindGroupRelease(bg);
-        return FTQ_ERROR_BACKEND;
-    }
-    wgpuComputePassEncoderSetPipeline(pass, cp.cp);
-    wgpuComputePassEncoderSetBindGroup(pass, 0u, bg, 0u, nullptr);
-    wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
-    wgpuComputePassEncoderEnd(pass);
-    wgpuComputePassEncoderRelease(pass);
-    wgpuBindGroupRelease(bg);
-    return FTQ_OK;
-}
-
 inline bool compute_2d_span(uint32_t nrows, uint32_t ncols, size_t elem_bytes,
                             ptrdiff_t stride_bytes, size_t *out_span) {
     if (nrows == 0u || ncols == 0u) { *out_span = 0u; return true; }
@@ -366,9 +465,6 @@ ftq_status get_pipeline(ftq_webgpu_ctx *ctx, const PipelineKey &key, CachedPipel
 ftq_status encode_fwht128_cols_f32(ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
                                   WGPUBuffer buf_mat, uint64_t mat_off, uint64_t mat_bytes,
                                   WGPUBuffer buf_signs, uint32_t pr, uint32_t pc);
-ftq_status encode_f32_to_f16_pad(ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
-                                 WGPUBuffer buf_src, uint64_t off_src, uint32_t ld_src_elems,
-                                 WGPUBuffer buf_dst, uint32_t batch, uint32_t valid_cols, uint32_t pc);
 ftq_status encode_f16_to_f32_pad(ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc,
                                  WGPUBuffer buf_src, uint64_t off_src, uint32_t ld_src_elems,
                                  WGPUBuffer buf_dst, uint32_t batch, uint32_t valid_cols, uint32_t pc);
@@ -399,6 +495,17 @@ struct ftq_webgpu_ctx {
     bool         owns_device = false;
     bool         owns_queue = false;
     uint32_t     features = 0u;
+    uint32_t     backend_type = FTQ_WEBGPU_BACKEND_ANY;
+    uint32_t     subgroup_min_size = 0u;
+    uint32_t     subgroup_max_size = 0u;
+    std::atomic<bool> subgroup_32_safe{false};
+    bool         env_no_subgroups = false;
+    bool         env_trusted_shaders = false;
+    int          env_gemv_wg = 0;
+    int          env_lut_smem = -1;
+    int          env_gemm_path = -1;
+    int          env_gemm_tile = -1;
+    int          env_gemm_f16w = -1;
     WGPULimits   limits{};
     std::string  device_name;
     WGPUBuffer   dummy_u32 = nullptr;
@@ -408,6 +515,65 @@ struct ftq_webgpu_ctx {
     std::unordered_map<ftq_webgpu_internal::PipelineKey, ftq_webgpu_internal::CachedPipeline,
                        ftq_webgpu_internal::PipelineKeyHash> pipelines;
 };
+
+namespace ftq_webgpu_internal {
+
+inline bool decode_use_subgroups(const ftq_webgpu_ctx *ctx) {
+    return ctx && !ctx->env_no_subgroups && ctx->subgroup_32_safe.load(std::memory_order_acquire);
+}
+
+inline bool gemv_use_subgroups(const ftq_webgpu_ctx *ctx) {
+    return ctx && !ctx->env_no_subgroups && ctx->env_gemv_wg != 128 &&
+           ctx->subgroup_32_safe.load(std::memory_order_acquire);
+}
+
+inline WGPUBuffer create_buffer(const ftq_webgpu_ctx *ctx, WGPUBufferUsage usage, uint64_t size, const void *init_data) {
+    if (!ctx) return nullptr;
+    return create_buffer_with_limit(ctx->device, ctx->limits.maxBufferSize, usage, size, init_data);
+}
+
+template <typename T>
+inline WGPUBuffer create_uniform_buffer(const ftq_webgpu_ctx *ctx, const T &val) {
+    return create_buffer(ctx, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, sizeof(T), &val);
+}
+
+inline ftq_status dispatch_compute(
+    const ftq_webgpu_ctx *ctx, WGPUCommandEncoder enc, const CachedPipeline &cp,
+    const WGPUBuffer *bufs, const uint64_t *offs, const uint64_t *sizes, size_t n_bindings,
+    uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!ctx || !enc) return FTQ_ERROR_INVALID_ARG;
+    if (gx == 0u || gy == 0u || gz == 0u) return FTQ_OK;
+    const uint32_t max_wg = ctx->limits.maxComputeWorkgroupsPerDimension;
+    if (max_wg == 0u || gx > max_wg || gy > max_wg || gz > max_wg) {
+        return FTQ_ERROR_BAD_SHAPE;
+    }
+    for (size_t i = 0; i + 1u < n_bindings; ++i) {
+        if (sizes[i] == 0u || (sizes[i] & 3ull) != 0ull ||
+            sizes[i] > ctx->limits.maxStorageBufferBindingSize) {
+            return FTQ_ERROR_BUFFER_TOO_SMALL;
+        }
+    }
+    if (n_bindings > 0u && sizes[n_bindings - 1u] > ctx->limits.maxUniformBufferBindingSize) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    WGPUBindGroup bg = create_bind_group(ctx->device, cp.bgl, bufs, offs, sizes, n_bindings);
+    if (!bg) return FTQ_ERROR_OUT_OF_MEMORY;
+    WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pass_desc);
+    if (!pass) {
+        wgpuBindGroupRelease(bg);
+        return FTQ_ERROR_BACKEND;
+    }
+    wgpuComputePassEncoderSetPipeline(pass, cp.cp);
+    wgpuComputePassEncoderSetBindGroup(pass, 0u, bg, 0u, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    wgpuBindGroupRelease(bg);
+    return FTQ_OK;
+}
+
+} // namespace ftq_webgpu_internal
 
 struct ftq_webgpu_tensor {
     ftq_webgpu_ctx *owner = nullptr;
