@@ -935,6 +935,12 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         auto tv = t.view();
         ftq_vulkan_tensor *vt = nullptr;
         CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv, &vt) == FTQ_OK, "vk07 tensor");
+        ftq::OwnedTensor t_drop = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 709u);
+        auto tv_drop = t_drop.view();
+        ftq_vulkan_tensor *vt_drop = nullptr;
+        CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv_drop, &vt_drop) == FTQ_OK && vt_drop != nullptr,
+              "vk07 vt_drop tensor");
+        const VkBuffer drop_buf = vt_drop->owned_blob.buffer;
         hooks.wait_fences_calls = 0u;
         hooks.queue_wait_idle_calls = 0u;
         hooks.device_wait_idle_calls = 0u;
@@ -964,12 +970,6 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         hooks.destroy_fence_calls = 0u;
         hooks.fail_device_wait_idle = true;
         hooks.wait_fences_err = VK_TIMEOUT;
-        ftq::OwnedTensor t_drop = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 709u);
-        auto tv_drop = t_drop.view();
-        ftq_vulkan_tensor *vt_drop = nullptr;
-        CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv_drop, &vt_drop) == FTQ_OK && vt_drop != nullptr,
-              "vk07 vt_drop tensor");
-        const VkBuffer drop_buf = vt_drop->owned_blob.buffer;
         CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt_drop, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_BACKEND,
               "vk07 failed both waits returns BACKEND cleanly");
         CHECK(hooks.queue_wait_idle_calls == 1u && hooks.device_wait_idle_calls == 1u &&
