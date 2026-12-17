@@ -553,6 +553,8 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_moe_table_from_blob_buffer(
     std::unique_ptr<ftq_vulkan_moe_table> tbl(new (std::nothrow) ftq_vulkan_moe_table());
     if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
     tbl->owner = ctx;
+    tbl->deferred_meta_node = new (std::nothrow) DeferredBufferNode();
+    if (!tbl->deferred_meta_node) return FTQ_ERROR_OUT_OF_MEMORY;
     tbl->n_slots = n_slots;
     tbl->slot_valid.reset(new (std::nothrow) uint8_t[n_slots]);
     tbl->slot_blob_offsets.reset(new (std::nothrow) uint64_t[n_slots]());
@@ -745,7 +747,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_moe_table_from_blob_buffer(
 
 FTQ_VULKAN_API void ftq_vulkan_moe_table_destroy(ftq_vulkan_moe_table *tbl) {
     if (!tbl) return;
-    tbl->slot_meta_buf.release();
+    release_or_defer_buffer(tbl->owner, tbl->slot_meta_buf, tbl->deferred_meta_node);
     delete tbl;
 }
 

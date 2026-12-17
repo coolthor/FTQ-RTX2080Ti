@@ -193,6 +193,13 @@ struct PendingSyncSubmission {
     PendingSyncSubmission *next           = nullptr;
 };
 
+struct DeferredBufferNode {
+    VulkanBuffer        buf;
+    DeferredBufferNode *next = nullptr;
+};
+
+void release_or_defer_buffer(ftq_vulkan_ctx *ctx, VulkanBuffer &buf, DeferredBufferNode *&prealloc_node);
+
 struct PipelineKey {
     uint32_t shader_id   = 0;
     uint32_t layout_kind = 0;
@@ -351,9 +358,10 @@ struct ftq_vulkan_ctx {
 
     // Standalone queue/submit synchronization
     std::mutex                                queue_mu;
-    VkCommandPool                             sync_cmd_pool     = VK_NULL_HANDLE;
-    ftq_vulkan_internal::PendingSyncSubmission *pending_sync_head = nullptr;
-    ftq_vulkan_internal::PendingSyncSubmission *spare_sync_node   = nullptr;
+    VkCommandPool                             sync_cmd_pool        = VK_NULL_HANDLE;
+    ftq_vulkan_internal::PendingSyncSubmission *pending_sync_head  = nullptr;
+    ftq_vulkan_internal::PendingSyncSubmission *spare_sync_node    = nullptr;
+    ftq_vulkan_internal::DeferredBufferNode   *deferred_buffers_head = nullptr;
 
     // Built-in LUT GPU buffer (all 4 half2 LUTs packed, 12288 B, host-visible so external never submits)
     ftq_vulkan_internal::VulkanBuffer builtin_lut_buf;
@@ -386,7 +394,13 @@ struct ftq_vulkan_tensor {
     bool            is_custom_lut = false;
 
     // Owned storage when created via ftq_vulkan_tensor_create()
-    ftq_vulkan_internal::VulkanBuffer owned_blob;
+    ftq_vulkan_internal::VulkanBuffer       owned_blob;
+    ftq_vulkan_internal::DeferredBufferNode *deferred_blob_node = nullptr;
+
+    ~ftq_vulkan_tensor() {
+        delete deferred_blob_node;
+        deferred_blob_node = nullptr;
+    }
 
     // Active blob span (either owned_blob or caller-borrowed buffer)
     ftq_vulkan_buffer blob_buf{};
@@ -425,7 +439,13 @@ struct ftq_vulkan_moe_table {
     uint32_t          pc_max     = 0;
     ftq_vulkan_buffer blob_buf{};
     // Host-visible-coherent array of GPU slot descriptors + W8A8/rot flags
-    ftq_vulkan_internal::VulkanBuffer slot_meta_buf;
+    ftq_vulkan_internal::VulkanBuffer        slot_meta_buf;
+    ftq_vulkan_internal::DeferredBufferNode *deferred_meta_node = nullptr;
+
+    ~ftq_vulkan_moe_table() {
+        delete deferred_meta_node;
+        deferred_meta_node = nullptr;
+    }
     std::unique_ptr<uint8_t[]>        slot_valid;
     std::unique_ptr<uint64_t[]>       slot_blob_offsets;
     std::unique_ptr<uint64_t[]>       slot_blob_bytes;

@@ -287,6 +287,11 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_create(ftq_vulkan_ctx *ctx, const ft
 
     ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
     if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
+    t->deferred_blob_node = new (std::nothrow) DeferredBufferNode();
+    if (!t->deferred_blob_node) {
+        delete t;
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
 
     ftq_status st = upload_to_device_buffer(
         ctx, blob.get(), written, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t->owned_blob);
@@ -324,6 +329,11 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_from_blob_buffer(ftq_vulkan_ctx *ctx
 
     ftq_vulkan_tensor *t = new (std::nothrow) ftq_vulkan_tensor();
     if (!t) return FTQ_ERROR_OUT_OF_MEMORY;
+    t->deferred_blob_node = new (std::nothrow) DeferredBufferNode();
+    if (!t->deferred_blob_node) {
+        delete t;
+        return FTQ_ERROR_OUT_OF_MEMORY;
+    }
 
     ftq_vulkan_buffer exact_buf = ftq_vulkan_buffer_make(blob_buf.buffer, blob_buf.offset, layout.blob_bytes);
     ftq_status st = populate_tensor_metadata(ctx, t, layout, exact_buf, nullptr, nullptr);
@@ -337,7 +347,7 @@ FTQ_VULKAN_API ftq_status ftq_vulkan_tensor_from_blob_buffer(ftq_vulkan_ctx *ctx
 
 FTQ_VULKAN_API void ftq_vulkan_tensor_destroy(ftq_vulkan_tensor *tensor) {
     if (!tensor) return;
-    tensor->owned_blob.release();
+    release_or_defer_buffer(tensor->owner, tensor->owned_blob, tensor->deferred_blob_node);
     delete tensor;
 }
 

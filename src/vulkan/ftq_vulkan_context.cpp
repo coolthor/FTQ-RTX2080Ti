@@ -996,7 +996,43 @@ static bool reclaim_pending_sync(ftq_vulkan_ctx *ctx, bool destroying) {
             link = &it->next;
         }
     }
+    if (ctx->pending_sync_head == nullptr) {
+        while (ctx->deferred_buffers_head != nullptr) {
+            DeferredBufferNode *dn = ctx->deferred_buffers_head;
+            ctx->deferred_buffers_head = dn->next;
+            dn->buf.release();
+            delete dn;
+        }
+    } else if (destroying) {
+        all_reclaimed = false;
+        while (ctx->deferred_buffers_head != nullptr) {
+            DeferredBufferNode *dn = ctx->deferred_buffers_head;
+            ctx->deferred_buffers_head = dn->next;
+            dn->buf.detach();
+            delete dn;
+        }
+    }
     return all_reclaimed;
+}
+
+void release_or_defer_buffer(ftq_vulkan_ctx *ctx, VulkanBuffer &buf, DeferredBufferNode *&prealloc_node) {
+    DeferredBufferNode *node = prealloc_node;
+    prealloc_node = nullptr;
+    if (!ctx || buf.buffer == VK_NULL_HANDLE) {
+        buf.release();
+        delete node;
+        return;
+    }
+    std::lock_guard<std::mutex> qlock(ctx->queue_mu);
+    reclaim_pending_sync(ctx, false);
+    if (ctx->pending_sync_head != nullptr && node != nullptr) {
+        node->buf = std::move(buf);
+        node->next = ctx->deferred_buffers_head;
+        ctx->deferred_buffers_head = node;
+        return;
+    }
+    buf.release();
+    delete node;
 }
 
 static ftq_status submit_sync_and_wait(ftq_vulkan_ctx *ctx, VkCommandBuffer cmd,

@@ -179,6 +179,7 @@ struct CoreMockHooks {
     bool     fail_create_fence     = false;
     bool     wrap_wait_fences      = false;
     bool     fail_wait_fences      = false;
+    VkResult wait_fences_err       = VK_ERROR_DEVICE_LOST;
     bool     wrap_queue_wait_idle  = false;
     bool     fail_queue_wait_idle  = false;
     bool     wrap_device_wait_idle = false;
@@ -291,7 +292,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mock_wait_fences(
     VkDevice dev, uint32_t fenceCount, const VkFence *pFences, VkBool32 waitAll, uint64_t timeout) {
     if (g_core_mock) ++g_core_mock->wait_fences_calls;
     if (g_core_mock && g_core_mock->fail_wait_fences) {
-        return VK_ERROR_DEVICE_LOST;
+        return g_core_mock->wait_fences_err;
     }
     if (g_core_mock && g_core_mock->real_wait_fences) {
         return g_core_mock->real_wait_fences(dev, fenceCount, pFences, waitAll, timeout);
@@ -962,7 +963,14 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
         hooks.device_wait_idle_calls = 0u;
         hooks.destroy_fence_calls = 0u;
         hooks.fail_device_wait_idle = true;
-        CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_BACKEND,
+        hooks.wait_fences_err = VK_TIMEOUT;
+        ftq::OwnedTensor t_drop = make_synthetic_tensor(16u, 128u, 16u, 0u, FTQ_LUT_DEFAULT, FTQ_SCALE_FP32, 709u);
+        auto tv_drop = t_drop.view();
+        ftq_vulkan_tensor *vt_drop = nullptr;
+        CHECK(ftq_vulkan_tensor_create(err_env.ctx, &tv_drop, &vt_drop) == FTQ_OK && vt_drop != nullptr,
+              "vk07 vt_drop tensor");
+        const VkBuffer drop_buf = vt_drop->owned_blob.buffer;
+        CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt_drop, out.data(), FTQ_DECODE_DEFAULT) == FTQ_ERROR_BACKEND,
               "vk07 failed both waits returns BACKEND cleanly");
         CHECK(hooks.queue_wait_idle_calls == 1u && hooks.device_wait_idle_calls == 1u &&
               hooks.destroy_fence_calls == 0u,
@@ -975,19 +983,26 @@ int test_vk04_vk07_vk08_validation_and_limits(const ftq_vulkan_device_info &dinf
               err_env.ctx->pending_sync_head->n_held_buffers == 1u &&
               err_env.ctx->pending_sync_head->held_buffers[0].buffer != VK_NULL_HANDLE,
               "vk07 retains fence, cmd, encoder, and out_buf when both waits fail");
+        ftq_vulkan_tensor_destroy(vt_drop);
+        CHECK(err_env.ctx->deferred_buffers_head != nullptr &&
+              err_env.ctx->deferred_buffers_head->buf.buffer == drop_buf,
+              "vk07 defers destroyed tensor owned_blob while sync is pending");
 
         const VkFence retained_fence = err_env.ctx->pending_sync_head->fence;
         hooks.fail_device_wait_idle = false;
         hooks.fail_queue_wait_idle = false;
         hooks.fail_wait_fences = false;
+        hooks.wait_fences_err = VK_ERROR_DEVICE_LOST;
         hooks.destroy_fence_calls = 0u;
         hooks.destroyed_fences.clear();
         CHECK(ftq_vulkan_decode_f32(err_env.ctx, vt, out.data(), FTQ_DECODE_DEFAULT) == FTQ_OK,
               "vk07 recovery decode succeeds and reclaims pending submission");
-        CHECK(err_env.ctx->pending_sync_head == nullptr && hooks.destroy_fence_calls >= 2u &&
+        CHECK(err_env.ctx->pending_sync_head == nullptr &&
+              err_env.ctx->deferred_buffers_head == nullptr &&
+              hooks.destroy_fence_calls >= 2u &&
               std::find(hooks.destroyed_fences.begin(), hooks.destroyed_fences.end(), retained_fence) !=
                   hooks.destroyed_fences.end(),
-              "vk07 deferred reclamation destroys retained fence and resources");
+              "vk07 deferred reclamation destroys retained fence, out_buf, and deferred tensor blob");
         ftq_vulkan_tensor_destroy(vt);
     }
     {
