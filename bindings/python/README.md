@@ -1,6 +1,6 @@
 # FTQ Python Bindings
 
-Zero-copy Python bindings and optional PyTorch / Triton / MPS GPU encoder for **Flexible Trellis Quantization (FTQ v1.0)**.
+Zero-copy Python bindings and optional PyTorch / Triton / MPS GPU encoder for **Flexible Trellis Quantization (FTQ C11 ABI, `"FTQ1"` wire format)**.
 
 ## Installation
 
