@@ -139,6 +139,8 @@ FTQ defaults to **32 refinement passes** during offline encoding. Use `refine_it
 # 1. Build (presets: macos-arm64 | linux-x64 | linux-x64-cuda | windows-msvc-cuda)
 # CUDA requires compute capability >= 5.3 (__hfma2) and defaults to -DFTQ_CUDA_LINEINFO=OFF
 # for smaller binaries; pass -DFTQ_CUDA_LINEINFO=ON when profiling with Nsight Compute.
+# On CUDA >= 12.8, pass -DFTQ_CUDA_COMPRESSION_MODE=size (default: speed) for ZSTD-compressed
+# fatbinaries (smaller libs; requires an NVIDIA driver supporting CUDA 12.4+).
 cmake --preset macos-arm64
 cmake --build --preset macos-arm64 -j 4
 ./build/macos-arm64/ftq-cli info

@@ -17,6 +17,12 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
         set(CMAKE_CUDA_ARCHITECTURES "80;86;89;120")
     endif()
     enable_language(CUDA)
+    set(_ftq_cuda_compression_modes "none" "speed" "balance" "size" "default")
+    if(NOT FTQ_CUDA_COMPRESSION_MODE IN_LIST _ftq_cuda_compression_modes)
+        message(FATAL_ERROR
+            "FTQ_CUDA_COMPRESSION_MODE='${FTQ_CUDA_COMPRESSION_MODE}' is invalid; "
+            "expected one of: none, speed, balance, size, default")
+    endif()
     add_library(ftq_cuda SHARED ${FTQ_CUDA_SOURCES})
     set_target_properties(ftq_cuda PROPERTIES
         VERSION ${PROJECT_VERSION}
@@ -50,5 +56,14 @@ if(FTQ_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/ftq_cuda_con
         $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${FTQ_CUDA_LINEINFO}>>:-lineinfo>
     )
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        target_compile_options(ftq_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-compress-mode=${FTQ_CUDA_COMPRESSION_MODE}>
+        )
+    elseif(NOT FTQ_CUDA_COMPRESSION_MODE STREQUAL "speed")
+        message(WARNING
+            "FTQ_CUDA_COMPRESSION_MODE='${FTQ_CUDA_COMPRESSION_MODE}' requires NVIDIA nvcc >= 12.8 "
+            "(found ${CMAKE_CUDA_COMPILER_ID} ${CMAKE_CUDA_COMPILER_VERSION}); ignoring")
+    endif()
     target_link_libraries(ftq_cuda PRIVATE ${FTQ_GPU_LINK_TARGET})
 endif()

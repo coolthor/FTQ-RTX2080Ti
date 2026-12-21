@@ -26,6 +26,8 @@ set(FTQ_WEBGPU_ROOT "" CACHE PATH "Root directory of the WebGPU SDK (include/web
 option(FTQ_ENABLE_VULKAN "Build Vulkan backend (cross-platform GPU)" OFF)
 option(FTQ_VERIFY_I8_OVERFLOW "Scan tensor payloads on load to verify reconstructed INT8 values fit in [-127, 127] when fine_bits >= 1 permits theoretical overflow" OFF)
 option(FTQ_CUDA_LINEINFO "Generate CUDA device line info (-lineinfo)" OFF)
+set(FTQ_CUDA_COMPRESSION_MODE "speed" CACHE STRING "CUDA fatbinary compression mode for NVCC >= 12.8 (none, speed, balance, size, default)")
+set_property(CACHE FTQ_CUDA_COMPRESSION_MODE PROPERTY STRINGS "none;speed;balance;size;default")
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
