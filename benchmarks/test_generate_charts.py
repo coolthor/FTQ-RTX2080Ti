@@ -52,32 +52,44 @@ class NativeComparisonTests(unittest.TestCase):
                 charts.parse_bench_file(p)
 
     def test_independent_series(self):
-        qwen, ink = [charts.parse_bench_file(self.results / f"quality32_4090_{m}.txt")
-                     for m in ("qwen4", "inkling2")]
+        real_qwen = charts.parse_real_quality_file(self.results / "quality32_real_qwen4.txt")
+        ink = charts.parse_bench_file(self.results / "quality32_4090_inkling2.txt")
         for theme in charts.THEMES.values():
-            quality = charts.build_quality_svg(qwen, theme)
+            quality = charts.build_quality_svg(real_quality=real_qwen, theme=theme)
             speed = charts.build_latency_svg("Inkling-2-Mini", [("CUDA", ink)], theme)
             root = ET.fromstring(quality)
             labels = [el.text for el in root.findall(".//{*}text")]
             self.assertIn("Normalized mean squared error (NMSE)", labels)
             self.assertIn("Effective bits per weight (bpw)", labels)
-            self.assertNotIn("Inkling", quality)
-            self.assertNotIn("dB", quality)
-            for row in qwen["gguf"]:
-                self.assertEqual(labels.count(row["name"]), 1)
-            points = root.findall(".//{*}circle")[1:]  # Skip the legend.
-            self.assertEqual(len(points), 13)
-            for point, row in zip(points, qwen["ftq"]):
-                self.assertEqual(point.get("fill"), "#00E7B0")
-                self.assertAlmostEqual((float(point.get("cx")) - 100) / 120 + 1, row["bpw"])
-                nmse = 10 ** ((110 - float(point.get("cy"))) / 80)
-                self.assertAlmostEqual(nmse, 10 ** (-row["sqnr"] / 10))
+            self.assertIn("Full model (schedule-weighted · 95.8% MoE experts)", labels)
+            self.assertIn("Dense projections (Attention + DeltaNet + Shared)", labels)
+            for forbidden in ("Synthetic", "Gaussian", "4090", "PRO 6000", "Inkling", "dB", "N/A"):
+                self.assertNotIn(forbidden, quality)
+            for row in real_qwen["full"]["gguf"]:
+                self.assertEqual(labels.count(row["name"]), 2)
+            for scope, x0 in [("full", 84), ("dense", 656)]:
+                for series_key, *_ in charts.FTQ_ROT_SERIES:
+                    points = [
+                        el for el in root.findall(".//{*}circle")
+                        if el.get("data-scope") == scope and el.get("data-series") == series_key
+                    ]
+                    self.assertEqual(len(points), 13)
+                    for point, row in zip(points, real_qwen[scope][series_key]):
+                        if series_key == "ftq_rot_both":
+                            self.assertEqual(point.get("fill"), "#00E7B0")
+                        self.assertAlmostEqual((float(point.get("cx")) - x0) / 68 + 1, row["bpw"], places=2)
+                        nmse = 10 ** ((132 - float(point.get("cy"))) / 80)
+                        self.assertAlmostEqual(nmse, 10 ** (-row["sqnr"] / 10), places=4)
             for name in charts.INKLING_FALLBACKS:
                 self.assertNotIn(f">{name}</text>", speed)
             for chart in (quality, speed):
-                root = ET.fromstring(chart)
-                for label in root.findall(".//{*}text"):
-                    self.assertLess(float(label.attrib["y"]) + 5, float(root.attrib["height"]))
+                croot = ET.fromstring(chart)
+                width = float(croot.attrib["width"])
+                height = float(croot.attrib["height"])
+                for label in croot.findall(".//{*}text"):
+                    self.assertLess(float(label.attrib["y"]) + 5, height)
+                    self.assertGreaterEqual(float(label.attrib["x"]), 0)
+                    self.assertLessEqual(float(label.attrib["x"]), width)
                 self.assertNotIn("N/A", chart)
                 self.assertNotIn("×", chart)
 

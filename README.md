@@ -39,14 +39,14 @@ FTQ originated as a quantization format developed for [**ccv**](https://github.c
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
-  <img alt="Qwen4-35B-A3B weight NMSE versus effective bits per weight for FTQ and 17 native GGUF types" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
+  <img alt="Qwen4-35B-A3B real-weight NMSE versus effective bits per weight across 4 FTQ FWHT-128 rotation modes and 17 native GGUF types (full model and dense projections)" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
 </picture>
 
 <!-- quality-summary -->
-The [Qwen4-35B-A3B benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) measures **13 FTQ rates and 17 native GGUF types** on synthetic Gaussian weights using an RTX 4090, 32 refinement passes and no Hadamard rotation.
+The [Qwen4-35B-A3B real-weight benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) measures **13 FTQ rates across 4 FWHT-128 rotation modes** (`no rot`, `rot_out`, `rot_in`, `rot_in+out`) and **17 native GGUF types** on real BF16 checkpoint weights (L19/L20 dense projections and L0/L20/L39 MoE experts) using 32 refinement passes.
 <!-- /quality-summary -->
 
-The horizontal axis includes scales and block metadata. The vertical axis shows **normalized mean squared error (NMSE)** on a logarithmic scale. Lower values mean less weight reconstruction error. The green line connects measured FTQ points. Each GGUF marker shows a native type at its own storage cost.
+The horizontal axis includes scales, rotation metadata, and block overhead. The vertical axis shows **normalized mean squared error (NMSE)** on a logarithmic scale (lower is better). The left panel weights all projections by the full `Qwen4-35B-A3B` core schedule (`95.8%` routed MoE experts); the right panel isolates the dense projections (Attention, DeltaNet, and Shared Expert) where channel outliers dominate. Each GGUF marker shows a native type at its own storage cost.
 
 ---
 

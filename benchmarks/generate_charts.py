@@ -34,6 +34,9 @@ THEMES = {
         "badge_border": "#bfdbfe",
         "badge_text": "#1d4ed8",
         "tick_ftq": "#2563eb",
+        "ftq_rot_in": "#0284c7",
+        "ftq_rot_out": "#7c3aed",
+        "ftq_none": "#be185d",
     },
     "dark": {
         "bg": "#0d1117",
@@ -58,6 +61,9 @@ THEMES = {
         "badge_border": "#1f4b82",
         "badge_text": "#79c0ff",
         "tick_ftq": "#58a6ff",
+        "ftq_rot_in": "#38bdf8",
+        "ftq_rot_out": "#c084fc",
+        "ftq_none": "#f472b6",
     },
 }
 
@@ -232,10 +238,67 @@ def irregular_table() -> str:
     return "\n".join(lines)
 
 
-def update_readme(path: Path, qwen: Dict) -> None:
-    summary = (f"The [Qwen4-35B-A3B benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) "
-               f"measures **{len(qwen['ftq'])} FTQ rates and {len(qwen['gguf'])} native GGUF types** on synthetic Gaussian "
-               "weights using an RTX 4090, 32 refinement passes and no Hadamard rotation.")
+FTQ_ROT_SERIES = [
+    ("ftq_none", "FTQ (no rot)", "ftq_none", "2.5 3", 2.0, 3.0),
+    ("ftq_rot_out", "FTQ (rot_out)", "ftq_rot_out", "5 2 1.5 2", 2.0, 3.0),
+    ("ftq_rot_in", "FTQ (rot_in)", "ftq_rot_in", "7 3", 2.2, 3.2),
+    ("ftq_rot_both", "FTQ (rot_in+out)", "ftq", "", 2.8, 4.2),
+]
+
+EXPECTED_REAL_SERIES = {name for name, *_ in FTQ_ROT_SERIES} | {"gguf"}
+
+
+def parse_real_quality_file(path: Path) -> Dict[str, Dict[str, List[Dict]]]:
+    """Parse real-weight Qwen4 quality snapshot with full and dense scopes."""
+    scopes: Dict[str, Dict[str, Dict[str, Dict]]] = {}
+    current_scope: str | None = None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[scope:") and line.endswith("]"):
+            current_scope = line[len("[scope:"):-1].strip()
+            scopes.setdefault(current_scope, {s: {} for s in EXPECTED_REAL_SERIES})
+            continue
+        if not line.startswith("|") or current_scope is None:
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if cols[0] == "Series":
+            continue
+        if len(cols) != 5:
+            raise ValueError(f"Unknown row layout in {path}: {line}")
+        series_name, fmt_name, bpw, sqnr, nmse = cols
+        if series_name not in EXPECTED_REAL_SERIES:
+            raise ValueError(f"Unexpected series {series_name!r} in {path}")
+        row = dict(name=fmt_name, bpw=float(bpw), sqnr=float(sqnr), nmse=float(nmse))
+        if scopes[current_scope][series_name].setdefault(fmt_name, row) != row:
+            raise ValueError(f"Conflicting measurements for {current_scope}/{series_name}/{fmt_name}")
+
+    if set(scopes.keys()) != {"full", "dense"}:
+        raise ValueError(f"Expected full and dense scopes in {path}, got {sorted(scopes.keys())}")
+    out: Dict[str, Dict[str, List[Dict]]] = {}
+    for scope_name, series_map in scopes.items():
+        if set(series_map["gguf"].keys()) != set(NATIVE_BYTES_256.keys()):
+            raise ValueError(f"Unexpected GGUF format list in {path} [{scope_name}]")
+        for name, row in series_map["gguf"].items():
+            if not abs(row["bpw"] - NATIVE_BYTES_256[name] / 32) <= 0.00050001:
+                raise ValueError(f"{path} [{scope_name}]: {name} storage cost does not match the native type")
+        for ftq_key, *_ in FTQ_ROT_SERIES:
+            if len(series_map[ftq_key]) != 13:
+                raise ValueError(f"{path} [{scope_name}]: expected 13 rates for {ftq_key}, got {len(series_map[ftq_key])}")
+        out[scope_name] = {k: sorted(v.values(), key=lambda r: r["bpw"]) for k, v in series_map.items()}
+    return out
+
+
+def update_readme(path: Path, real_quality: Dict[str, Dict[str, List[Dict]]]) -> None:
+    full = real_quality["full"]
+    summary = (
+        f"The [Qwen4-35B-A3B real-weight benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) "
+        f"measures **{len(full['ftq_rot_both'])} FTQ rates across 4 FWHT-128 rotation modes** "
+        f"(`no rot`, `rot_out`, `rot_in`, `rot_in+out`) and **{len(full['gguf'])} native GGUF types** "
+        "on real BF16 checkpoint weights (L19/L20 dense projections and L0/L20/L39 MoE experts) "
+        "using 32 refinement passes."
+    )
     doc = path.read_text(encoding="utf-8")
     for key, content in [("quality-summary", summary), ("irregular-table", irregular_table())]:
         start, end = f"<!-- {key} -->", f"<!-- /{key} -->"
@@ -247,67 +310,158 @@ def update_readme(path: Path, qwen: Dict) -> None:
     path.write_text(doc, encoding="utf-8")
 
 
-def build_quality_svg(qwen: Dict, theme: Dict[str, str]) -> str:
-    out = svg_header(1080, 590, theme, "Qwen4-35B-A3B · Weight quantization error")
+# Explicit panel-relative label offsets (dx, dy, anchor) tuned for zero overlap.
+QUALITY_LABEL_OFFSETS = {
+    "full": {
+        "IQ1_S": (2, -16, "end"),
+        "IQ1_M": (15, -1, "start"),
+        "IQ2_XXS": (2, -17, "start"),
+        "IQ2_XS": (38, -26, "start"),
+        "Q2_K": (42, -13, "start"),
+        "IQ2_S": (52, -5, "start"),
+        "IQ3_XXS": (22, -3, "start"),
+        "IQ3_S": (24, -7, "start"),
+        "Q3_K": (24, 7, "start"),
+        "IQ4_XS": (-22, 32, "end"),
+        "Q4_0": (12, -9, "start"),
+        "IQ4_NL": (26, 4, "start"),
+        "Q4_K": (24, 15, "start"),
+        "Q5_0": (14, -6, "start"),
+        "Q5_K": (18, 6, "start"),
+        "Q6_K": (14, 0, "start"),
+        "Q8_0": (-13, 3, "end"),
+    },
+    "dense": {
+        "IQ1_S": (2, -16, "end"),
+        "IQ1_M": (15, -2, "start"),
+        "IQ2_XXS": (2, -17, "start"),
+        "IQ2_XS": (38, -26, "start"),
+        "Q2_K": (42, -13, "start"),
+        "IQ2_S": (52, -4, "start"),
+        "IQ3_XXS": (22, -3, "start"),
+        "IQ3_S": (24, -7, "start"),
+        "Q3_K": (24, 7, "start"),
+        "IQ4_XS": (-22, 34, "end"),
+        "Q4_0": (12, -10, "start"),
+        "IQ4_NL": (26, 2, "start"),
+        "Q4_K": (36, 12, "start"),
+        "Q5_0": (14, -8, "start"),
+        "Q5_K": (18, -2, "start"),
+        "Q6_K": (16, 10, "start"),
+        "Q8_0": (-2, -14, "end"),
+    },
+}
+
+
+def build_quality_svg(real_quality: Dict[str, Dict[str, List[Dict]]], theme: Dict[str, str]) -> str:
+    out = svg_header(1200, 620, theme, "Qwen4-35B-A3B · Real-weight quantization error")
     text, rect = drawing_tools(out, theme)
 
-    def line(x, y, a, b, color, width=1):
-        out.append(f'<path d="M{x} {y} L{a} {b}" stroke="{theme[color]}" stroke-width="{width}" fill="none"/>')
-
-    def sx(bpw):
-        return 100 + 120 * (bpw - 1)
+    def line(x, y, a, b, color, width=1, dash=""):
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        out.append(
+            f'<path d="M{x:.1f} {y:.1f} L{a:.1f} {b:.1f}" '
+            f'stroke="{theme[color]}" stroke-width="{width}" fill="none"{dash_attr}/>'
+        )
 
     def sy(sqnr):
         # log10(NMSE) = -SQNR / 10. Each decade spans 80 pixels.
         if not 2 <= sqnr <= 50:
             raise ValueError(f"Weight NMSE outside the plot range (SQNR {sqnr})")
-        return 126 + (sqnr - 2) * 8
+        return 148 + (sqnr - 2) * 8
 
-    text(32, 38, "Qwen4-35B-A3B   /   Weight quantization error", 24, 750)
-    text(32, 66, f"{len(qwen['ftq'])} FTQ rates and {len(qwen['gguf'])} GGUF types at their measured storage costs. "
-                 "NMSE uses a log scale. Lower is better.", 15, 500, color="muted")
-    for x, label, family in [(108, "FTQ", "ftq"), (273, "GGUF IQ", "iq"),
-                             (475, "GGUF K", "k"), (670, "GGUF legacy", "legacy")]:
-        if family == "ftq":
-            line(x-16, 101, x+16, 101, family, 3)
-        draw_marker(out, theme, x, 101, family)
-        text(x+23, 106, label, 15, 650)
-    out.append('<g transform="translate(25 318) rotate(-90)">')
-    text(0, 0, "Normalized mean squared error (NMSE)", 15, 650, "middle")
+    text(30, 36, "Qwen4-35B-A3B   /   Real-weight quantization error", 23, 750)
+    text(
+        30, 61,
+        "13 FTQ rates (4 FWHT-128 rotation modes) vs. 17 native GGUF types at measured effective bpw. "
+        "NMSE uses a log scale. Lower is better.",
+        13.5, 500, color="muted",
+    )
+
+    # Unified legend (4 FTQ modes in legend order from flagship to baseline, plus 3 GGUF families).
+    legend_ftq = [
+        (48, "ftq_rot_both"),
+        (232, "ftq_rot_in"),
+        (386, "ftq_rot_out"),
+        (548, "ftq_none"),
+    ]
+    series_meta = {k: (lbl, col, dash, lw, mr) for k, lbl, col, dash, lw, mr in FTQ_ROT_SERIES}
+    for lx, key in legend_ftq:
+        lbl, col, dash, lw, mr = series_meta[key]
+        line(lx - 15, 96, lx + 15, 96, col, lw, dash)
+        out.append(f'<circle cx="{lx}" cy="96" r="{mr}" fill="{theme[col]}"/>')
+        text(lx + 21, 100.5, lbl, 12.5, 650)
+
+    for lx, lbl, family in [(738, "GGUF IQ", "iq"), (856, "GGUF K", "k"), (970, "GGUF legacy", "legacy")]:
+        draw_marker(out, theme, lx, 96, family)
+        text(lx + 12, 100.5, lbl, 12.5, 650)
+
+    out.append('<g transform="translate(22 340) rotate(-90)">')
+    text(0, 0, "Normalized mean squared error (NMSE)", 13.5, 650, "middle")
     out.append("</g>")
-    rect(100, 126, 940, 384, "panel_bg", radius=6)
-    for exponent in range(1, 6):
-        y = sy(10 * exponent)
-        rect(100, y, 940, 1, "border")
-        text(93, y+5, f"{10**(-exponent):.{exponent}f}", 12, 500, "end", "muted", True)
-    for tick in [1, 2, 3, 4, 5, 6, 7, 8, 8.5]:
-        x = sx(tick)
-        rect(x, 126, 1, 384, "border")
-        text(x, 531, str(tick), 14, 500, "middle", "muted", True)
-    text(570, 554, "Effective bits per weight (bpw)", 15, 650, "middle")
-    text(32, 579, "RTX 4090   ·   Synthetic Gaussian weights   ·   32 refinement passes   ·   Hadamard off   ·   NMSE = Σ(w − ŵ)² / Σw²", 13, 500, color="muted")
 
-    # Label anchors are tuned for the Qwen4 snapshot. Marker positions come from the log.
-    labels = {
-        "IQ1_S": (155, 147), "IQ1_M": (207, 140), "IQ2_XXS": (240, 173), "IQ2_XS": (274, 145),
-        "IQ2_S": (321, 165), "Q2_K": (322, 188), "IQ3_XXS": (371, 192), "Q3_K": (430, 249),
-        "IQ3_S": (433, 215), "IQ4_XS": (478, 275), "Q4_0": (552, 250), "IQ4_NL": (584, 275),
-        "Q4_K": (584, 298), "Q5_0": (676, 319), "Q5_K": (676, 345), "Q6_K": (786, 386),
-        "Q8_0": (987, 457),
-    }
-    for row in qwen["gguf"]:
-        name = row["name"]
-        x, y = sx(row["bpw"]), sy(row["sqnr"])
-        a, b = labels[name]
-        family = "iq" if name in IQ_TYPES else "k" if name.endswith("_K") else "legacy"
-        line(x, y, a-5 if a > x else a+5, b-4, "axis")
-        draw_marker(out, theme, x, y, family)
-        text(a, b, name, 13, 650, "start" if a > x else "end", family, True)
-    points = [(sx(r["bpw"]), sy(r["sqnr"])) for r in qwen["ftq"]]
-    for (x, y), (a, b) in zip(points, points[1:]):
-        line(x, y, a, b, "ftq", 3)
-    for x, y in points:
-        draw_marker(out, theme, x, y, "ftq")
+    panels = [
+        ("full", "Full model (schedule-weighted · 95.8% MoE experts)", 84),
+        ("dense", "Dense projections (Attention + DeltaNet + Shared)", 656),
+    ]
+    pw = 510  # 68 px per bpw across [1.0, 8.5]
+    ph = 384  # 80 px per decade across [1e-1, 1e-5]
+
+    for scope_key, panel_title, x0 in panels:
+        def sx(bpw, base=x0):
+            return base + 68 * (bpw - 1)
+
+        data = real_quality[scope_key]
+        text(x0, 134, panel_title, 13.5, 700)
+        rect(x0, 148, pw, ph, "panel_bg", radius=6)
+        for exponent in range(1, 6):
+            y = sy(10 * exponent)
+            rect(x0, y, pw, 1, "border")
+            if scope_key == "full":
+                text(x0 - 8, y + 4.5, f"{10**(-exponent):.{exponent}f}", 11.5, 500, "end", "muted", True)
+        for tick in [1, 2, 3, 4, 5, 6, 7, 8, 8.5]:
+            x = sx(tick)
+            rect(x, 148, 1, ph, "border")
+            tick_lbl = "8.5" if tick == 8.5 else str(int(tick))
+            text(x, 551, tick_lbl, 11.5, 500, "middle", "muted", True)
+        text(x0 + pw / 2, 574, "Effective bits per weight (bpw)", 12.5, 650, "middle")
+
+        # Draw GGUF markers and labels first so FTQ curves remain legible on top.
+        offsets = QUALITY_LABEL_OFFSETS[scope_key]
+        for row in data["gguf"]:
+            name = row["name"]
+            x, y = sx(row["bpw"]), sy(row["sqnr"])
+            dx, dy, anchor = offsets[name]
+            lx, ly = x + dx, y + dy
+            family = "iq" if name in IQ_TYPES else "k" if name.endswith("_K") else "legacy"
+            line(x, y, lx - 3 if anchor == "start" else lx + 3, ly - 3.5, "axis", 0.9)
+            draw_marker(out, theme, x, y, family)
+            text(lx, ly, name, 10.5, 650, anchor, family, True)
+
+        # Draw the 4 FTQ rotation modes from baseline up to flagship rot_in+out.
+        for key, _, col, dash, lw, mr in FTQ_ROT_SERIES:
+            points = [(sx(r["bpw"]), sy(r["sqnr"])) for r in data[key]]
+            d_str = " ".join(
+                f"{'M' if i == 0 else 'L'}{px:.2f} {py:.2f}"
+                for i, (px, py) in enumerate(points)
+            )
+            dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+            out.append(
+                f'<path d="{d_str}" stroke="{theme[col]}" stroke-width="{lw}" '
+                f'fill="none" stroke-linejoin="round" stroke-linecap="round"{dash_attr}/>'
+            )
+            for px, py in points:
+                out.append(
+                    f'<circle cx="{px:.2f}" cy="{py:.2f}" r="{mr}" fill="{theme[col]}" '
+                    f'data-series="{key}" data-scope="{scope_key}"/>'
+                )
+
+    text(
+        30, 602,
+        "Real Qwen4-35B-A3B BF16 weights (L19/L20 dense + L0/L20/L39 MoE experts)   ·   "
+        "32 refinement passes   ·   NMSE = Σ(w − ŵ)² / Σw²",
+        12, 500, color="muted",
+    )
     out.append("</svg>")
     return "\n".join(out)
 
@@ -371,15 +525,15 @@ def main() -> None:
 
     ftq_rates = parse_ftq_cli_info(rdir / "ftq_cli_info.txt")
 
-    quality_qwen = parse_bench_file(rdir / "quality32_4090_qwen4.txt")
+    real_quality = parse_real_quality_file(rdir / "quality32_real_qwen4.txt")
 
     for mode, theme in THEMES.items():
         (odir / f"bitrates-coverage-{mode}.svg").write_text(
-            build_bitrates_svg(ftq_rates, quality_qwen["gguf"], theme), encoding="utf-8"
+            build_bitrates_svg(ftq_rates, real_quality["full"]["gguf"], theme), encoding="utf-8"
         )
 
         (odir / f"quality-mse-bpw-{mode}.svg").write_text(
-            build_quality_svg(quality_qwen, theme), encoding="utf-8"
+            build_quality_svg(real_quality, theme), encoding="utf-8"
         )
 
     devices = [
@@ -396,7 +550,7 @@ def main() -> None:
             )
 
     if args.update_readme:
-        update_readme(args.update_readme, quality_qwen)
+        update_readme(args.update_readme, real_quality)
 
 
 if __name__ == "__main__":
