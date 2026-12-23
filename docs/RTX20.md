@@ -37,11 +37,11 @@ All numbers are from the same RTX 2080 Ti with `Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf
 
 | | Upstream `dc476305` | This fork, int8 off | This fork, int8 on (default) |
 |---|---|---|---|
-| One request, English / Chinese / code | 57.0 / 57.9 / 56.9 | 64.1 / 63.7 / 63.4 | 62.8 / 64.0 / 63.0 |
-| Four requests at once, total | 64 | 114 | 107 |
-| Reading an 8,000-token prompt | 650 | 1,813 | 1,799 |
+| One request, English / Chinese / code | 57.0 / 57.9 / 56.9 | 64.9 / 64.6 / 64.6 | 65.2 / 64.7 / 63.4 |
+| Four requests at once, total | 64 | 119 | 112 |
+| Reading an 8,000-token prompt | 650 | 1,854 | 1,895 |
 
-"int8 off" is `GGML_CUDA_FTQ_W8A8=0`. Each cell is one benchmark run (median of three generations per language), so treat the gap between the two right-hand columns as noise.
+"int8 off" is `GGML_CUDA_FTQ_W8A8=0`. The default column averages two benchmark runs and the others are one run each (median of three generations per language). Treat the gap between the two right-hand columns as noise.
 
 A single request gains little. With one token at a time the engine uses table lookups instead of the matrix cores, and this fork does not change that path.
 
@@ -87,6 +87,6 @@ With thinking off, the default build answers 1.7 fewer questions correctly on av
 
 ## Not tested
 
-- Other RTX 20-series cards, or a stock 11 GB 2080 Ti. At 11.8 GB this setup does not fit in 11 GB as configured.
+- Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The four-slot setup above needs 11.8 GB. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) the same build uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one.
 - Cards from `sm_80` up. They should compile the same instructions as before, but we have not run them.
 - Models other than the one above.
