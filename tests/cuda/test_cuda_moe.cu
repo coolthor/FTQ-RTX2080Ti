@@ -1090,6 +1090,30 @@ int ftq_test_cuda_moe(void) {
                 cudaFree(d_bp);
             }
 
+            /* 7a2. Uniform rates with no static kernel variant (nc=34 and nc=46, fb=0) take the RateTag<0, 0> fallback */
+            for (uint16_t rq3 : {uint16_t(FTQ_BPW_2_125), uint16_t(FTQ_BPW_2_875)}) {
+                const uint32_t out_r = 64u, cols = 256u, n_slots = 4u, top_k = 4u;
+                std::vector<ftq::OwnedTensor> ot_n;
+                std::vector<ftq_tensor> tv_n;
+                uint8_t *d_bn = nullptr;
+                ftq_moe_table *tbl_n = nullptr;
+                if (build_moe_table(n_slots, out_r, cols, {rq3, rq3, rq3, rq3}, 0u, ot_n, tv_n, &d_bn, &tbl_n) != 0) return 1;
+                ftq_epilogue ep_n{};
+                ftq_epilogue_init(&ep_n);
+                for (uint32_t n_tok : {16u, 48u}) { /* 32-row and 64-row tiles */
+                    std::vector<int32_t> ids_n(size_t(n_tok) * top_k);
+                    for (size_t i = 0; i < ids_n.size(); ++i) ids_n[i] = int32_t(i % n_slots);
+                    if (run_moe_with_epilogue(tbl_n, nullptr, tv_n, nullptr, n_tok, top_k, 1u, 0u, nullptr, ids_n,
+                                              out_r, cols, ep_n, FTQ_PREC_ALLOW_FP16, 0u, false, 5e-3,
+                                              "moe ex uniform fallback rate fp16") != 0) return 1;
+                    if (run_moe_with_epilogue(tbl_n, nullptr, tv_n, nullptr, n_tok, top_k, 1u, 0u, nullptr, ids_n,
+                                              out_r, cols, ep_n, FTQ_PREC_ALLOW_W8A8, 0u, false, 3e-2,
+                                              "moe ex uniform fallback rate w8a8") != 0) return 1;
+                }
+                ftq_moe_table_destroy(tbl_n);
+                cudaFree(d_bn);
+            }
+
             /* 7b. Dual gate_proj + up proj (mixed rates) + BIAS_EXPERT + expert_to_slot + negative/missing slots + inplace bias==y */
             {
                 const uint32_t out_r = 64u, cols = 256u, n_slots = 4u, n_log = 6u;

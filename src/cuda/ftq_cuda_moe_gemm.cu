@@ -859,6 +859,12 @@ __global__ void __launch_bounds__(256, (M_TILE <= 32) ? 3 : 2) moe_grouped_f16_m
         if constexpr (NC > 0 || FB >= 0) {
             rate = w.fixed;
             rate.byte_offset = size_t(tr) * w.tile_row_pitch_bytes;
+            if constexpr (NC == 0) {
+                /* RateTag<0, 0>: a uniform rate outside Rate20, so the layout is only known from the table. */
+                nc = rate.nc;
+                n_coarse = nc >> 1;
+                tw = rate.tile_bytes / 4u;
+            }
         } else {
             rate = tile_row_rate(w, tr);
             fb = rate.fine_bits;
