@@ -896,7 +896,7 @@ static ftq_status build_moe_table_part(
         if (!tbl) return FTQ_ERROR_OUT_OF_MEMORY;
         tbl->owner_ctx = ctx;
         tbl->device = ctx->device;
-        tbl->sm_major = ctx->prop.major;
+        tbl->has_mma = device_has_mma(ctx->prop);
         tbl->max_slots = n_slots;
 
         std::vector<Weights> h_experts(n_slots);
@@ -1089,11 +1089,11 @@ static ftq_status build_moe_table_part(
             }
 
             float slot_max_abs_w = 0.0f;
-            const bool f16_ok = (ctx->prop.major >= 8 &&
+            const bool f16_ok = (device_has_mma(ctx->prop) &&
                                  check_fp16_mma_safe(pr_lut, h_var.get(), nr, w.fixed, &slot_max_abs_w));
             h_f16_ok[e] = f16_ok ? 1u : 0u;
             h_max_abs_w[e] = slot_max_abs_w;
-            bool i8_elig = (ctx->prop.major >= 8 && grid_mode == i8_grid_all_eligible && w.lut_i8 != nullptr);
+            bool i8_elig = (device_has_mma(ctx->prop) && grid_mode == i8_grid_all_eligible && w.lut_i8 != nullptr);
             h_w8_ok[e] = i8_elig ? 1u : 0u;
 #if defined(FTQ_VERIFY_I8_OVERFLOW)
             if (i8_elig) {

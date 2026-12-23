@@ -1525,7 +1525,7 @@ ftq_status cuda_gemm_f16_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     }
 
     const bool allow_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) &&
-                           (ctx->prop.major >= 8 && w->fp16_mma_safe);
+                           (device_has_mma(ctx->prop) && w->fp16_mma_safe);
     if (!w->signs_in_ptr && !w->signs_out_ptr && !overlap) {
         return launch_gemm_f16(w->view(), w->pr, batch, d_x, ld_x, w->fmt.cols, d_y, ld_y, w->fmt.rows, allow_mma, stream);
     }
@@ -1667,7 +1667,7 @@ ftq_status cuda_gemm_f32_device(::ftq_cuda_ctx *ctx, const ::ftq_cuda_tensor *w,
     const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) &&
                            tensor_is_w8a8_eligible(w) && (k_pad32 <= 1048576u);
     const bool allow_f16_mma = (!want_w8a8) && ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) &&
-                               (ctx->prop.major >= 8) && w->fp16_mma_safe;
+                               (device_has_mma(ctx->prop)) && w->fp16_mma_safe;
     const bool need_f32_out = (w->signs_out_ptr != nullptr) || overlap;
 
     if (want_w8a8) {

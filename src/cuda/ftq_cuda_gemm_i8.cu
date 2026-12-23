@@ -985,7 +985,7 @@ ftq_status cuda_gemm_i8_device(
     const bool need_f64_rot_out = (w->signs_out_ptr != nullptr);
     const bool need_f32_alias_out = (!need_f64_rot_out) && overlap_y;
     const bool use_path_2a = (!use_native) && allow_w8 && (!domain_matched) && w8_elig;
-    const bool use_path_2b = (!use_native) && (!use_path_2a) && allow_fp16 && (ctx->prop.major >= 8) && w->fp16_mma_safe;
+    const bool use_path_2b = (!use_native) && (!use_path_2a) && allow_fp16 && (device_has_mma(ctx->prop)) && w->fp16_mma_safe;
 
     const unsigned ny_out = need_f64_rot_out ? w->pr : w->fmt.rows;
     const ptrdiff_t out_ld = need_f64_rot_out ? ptrdiff_t(w->pr)

@@ -525,7 +525,7 @@ ftq_status cuda_tensor_create(::ftq_cuda_ctx *ctx, const ftq_tensor *t, ::ftq_cu
     w->owner_ctx = ctx;
     w->fmt = t->fmt;
     w->device = ctx->device;
-    w->sm_major = ctx->prop.major;
+    w->has_mma = device_has_mma(ctx->prop);
     w->pr = ftq_internal::padded_rows_for(t->fmt);
     w->pc = ftq_internal::padded_cols_for(t->fmt);
     if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
@@ -679,7 +679,7 @@ ftq_status cuda_tensor_from_device_ptrs(::ftq_cuda_ctx *ctx, ftq_format fmt_val,
     w->owner_ctx = ctx;
     w->fmt = *fmt;
     w->device = ctx->device;
-    w->sm_major = ctx->prop.major;
+    w->has_mma = device_has_mma(ctx->prop);
     w->pr = ftq_internal::padded_rows_for(*fmt);
     w->pc = ftq_internal::padded_cols_for(*fmt);
     if (!w->pr || !w->pc) return FTQ_ERROR_BAD_SHAPE;
@@ -1032,7 +1032,7 @@ ftq_status cuda_ctx_get_info_cb(const void *impl, ftq_ctx_info *out_info) {
     ftq_ctx_info_init(out_info);
     out_info->backend = FTQ_BACKEND_CUDA;
     uint32_t caps = FTQ_CAP_FP16_MMA | FTQ_CAP_MOE_GROUPED | FTQ_CAP_MOE_WEIGHTED_REDUCE | FTQ_CAP_EPILOGUE;
-    if (c->prop.major >= 8) caps |= FTQ_CAP_W8A8;
+    if (device_has_mma(c->prop)) caps |= FTQ_CAP_W8A8;
     if (c->scratch_pool || c->mempool_supported) caps |= FTQ_CAP_GRAPH_CAPTURE_SAFE;
     out_info->caps = caps;
     out_info->cpu_simd = 0u;

@@ -1360,7 +1360,7 @@ int ftq_test_cuda_moe(void) {
                     cudaDeviceProp prop{};
                     CCHECK(cudaGetDevice(&cur_dev) == cudaSuccess, "packed glu elig dev");
                     CCHECK(cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess, "packed glu elig prop");
-                    const bool expect_ok = (prop.major >= 8);
+                    const bool expect_ok = (prop.major >= 8) || (prop.major == 7 && prop.minor >= 5);
                     ftq_moe_table_info tinfo{};
                     ftq_moe_table_info_init(&tinfo);
                     CCHECK(ftq_moe_table_get_info(nullptr, 0u, &tinfo) != FTQ_OK, "packed glu elig nullptr");

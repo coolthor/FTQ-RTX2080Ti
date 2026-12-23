@@ -1680,7 +1680,7 @@ static ftq_status validate_linear_op(
     const bool want_w8 = allow_w8 && tensor_is_w8a8_eligible(w) && (k_pad32_u64 <= 1048576ull) &&
                          (op->x_dtype == FTQ_DTYPE_I8 || op->batch > 1u);
     const bool want_fp16 = !want_w8 && allow_fp16 && w->fp16_mma_safe &&
-                           ((op->batch == 1u) || (ctx->prop.major >= 8));
+                           ((op->batch == 1u) || (device_has_mma(ctx->prop)));
     if (out->is_packed) out->selected_path = FTQ_PATH_PACKED_GLU;
     else if (want_w8) out->selected_path = FTQ_PATH_W8A8_MMA;
     else if (want_fp16) out->selected_path = FTQ_PATH_FP16_MMA;
@@ -1712,7 +1712,7 @@ static ftq_status validate_linear_op(
             const bool wt_w8 = allow_w8 && tensor_is_w8a8_eligible(wt) &&
                                (wt_k32 <= 1048576ull) && (op->batch > 1u);
             const bool wt_f16 = !wt_w8 && allow_fp16 && wt->fp16_mma_safe &&
-                                ((op->batch == 1u) || (ctx->prop.major >= 8));
+                                ((op->batch == 1u) || (device_has_mma(ctx->prop)));
             if (wt_w8) {
                 ws += align256_up(size_t(op->batch) * size_t(wt_k32)) +
                       align256_up(size_t(op->batch) * sizeof(float));

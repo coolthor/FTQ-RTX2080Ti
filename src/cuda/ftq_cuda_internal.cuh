@@ -33,6 +33,9 @@
 
 namespace ftq_cuda_internal {
 
+/* The mma shapes used by the kernels (or their Turing equivalents) need compute capability 7.5. */
+inline bool device_has_mma(const cudaDeviceProp &p) { return p.major >= 8 || (p.major == 7 && p.minor >= 5); }
+
 struct BuiltinLutCacheEntry;
 struct SplitKPool;
 
@@ -1585,6 +1588,13 @@ static __device__ __forceinline__ void mma_m16n8k16_f16_f32(
         "{%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    /* Turing has no k16 shape: the k16 fragment is two k8 fragments, columns 0-7 in {a0,a1,b0} and 8-15 in {a2,a3,b1}. */
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%8}, {%0, %1, %2, %3};\n"
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%6, %7}, {%9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
     (void)d0; (void)d1; (void)d2; (void)d3;
     (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
@@ -1603,6 +1613,12 @@ static __device__ __forceinline__ void mma_m16n8k16_f16_f16(
         "{%2, %3, %4, %5}, "
         "{%6, %7}, "
         "{%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3}, {%6}, {%0, %1};\n"
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0, %1}, {%4, %5}, {%7}, {%0, %1};\n"
         : "+r"(d0), "+r"(d1)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
@@ -1717,6 +1733,15 @@ static __device__ __forceinline__ void mma_m16n8k32_s8_s32(
         "{%4, %5, %6, %7}, "
         "{%8, %9}, "
         "{%0, %1, %2, %3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    /* Turing int8 is m8n8k16 only: rows 0-7 use {a0,a2} and {d0,d1}, rows 8-15 use {a1,a3} and {d2,d3}. */
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+        "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
@@ -2271,7 +2296,7 @@ struct ftq_cuda_ctx {
 struct ftq_cuda_tensor {
     const ftq_cuda_ctx *owner_ctx = nullptr;
     int device;
-    int sm_major = 0;
+    bool has_mma = false; /* sm_75 and up */
     ftq_format fmt;
     unsigned pr, pc;
     size_t packed_payload_bytes, readable_payload_bytes, payload_storage_bytes;
@@ -2312,7 +2337,7 @@ struct ftq_cuda_tensor {
 struct ftq_cuda_moe_table {
     const ftq_cuda_ctx *owner_ctx = nullptr;
     int device = 0;
-    int sm_major = 0;
+    bool has_mma = false; /* sm_75 and up */
     uint32_t max_slots = 0u;
     unsigned rows = 0u, cols = 0u, pr_max = 0u, pc_max = 0u;
     bool has_rot_in = false;
@@ -2423,7 +2448,7 @@ inline ftq_status resolve_moe_part(const ::ftq_cuda_ctx *ctx, ftq_projection pro
 }
 
 inline bool tensor_is_w8a8_eligible(const ::ftq_cuda_tensor *w) {
-    return (w && w->sm_major >= 8 && w->i8_grid_mode == i8_grid_all_eligible &&
+    return (w && w->has_mma && w->i8_grid_mode == i8_grid_all_eligible &&
             w->lut_i8_u16_ptr != nullptr && !w->has_actual_i8_overflow);
 }
 
@@ -2440,7 +2465,7 @@ inline ftq_status bind_moe(::ftq_cuda_ctx *ctx, const ::ftq_cuda_moe_table *tbl,
 inline bool moe_table_is_packed_glu_prefill_eligible(const ::ftq_cuda_moe_table *tbl) {
     if (!tbl || tbl->max_slots == 0u || tbl->pc_max == 0u) return false;
     const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
-    return tbl->sm_major >= 8 && !tbl->has_rot_out && tbl->all_w8a8_eligible &&
+    return tbl->has_mma && !tbl->has_rot_out && tbl->all_w8a8_eligible &&
            tbl->rows >= 32u && (tbl->rows % 32u) == 0u &&
            k_pad32 >= tbl->pc_max && k_pad32 <= kMaxMoEW8A8KPad32;
 }

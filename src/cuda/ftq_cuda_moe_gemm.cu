@@ -1540,12 +1540,12 @@ ftq_status moe_grouped_prefill(
     /* Prefill Grouped Path (zero host sync): 3-tier W8A8 -> FP16 MMA -> F32 SIMT per slot */
     const unsigned k_pad32 = (tbl->pc_max + 31u) & ~31u;
     if (k_pad32 < tbl->pc_max) return FTQ_ERROR_BAD_SHAPE;
-    const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && (tbl->sm_major >= 8) &&
+    const bool want_w8a8 = ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u) && (tbl->has_mma) &&
                            (k_pad32 <= kMaxMoEW8A8KPad32) && tbl->any_w8a8_eligible && (n_pairs >= 16u);
     const unsigned tr_out_check =
         (write_rot_out || keep_rot_out) ? tbl->pr_max : (tbl->rows / 16u * 16u + ((tbl->rows % 16u) != 0u ? 16u : 0u));
     const unsigned tr_out_divs = tr_out_check / 16u;
-    const bool allow_f16_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && (tbl->sm_major >= 8) &&
+    const bool allow_f16_mma = ((prec_flags & FTQ_PREC_ALLOW_FP16) != 0u) && (tbl->has_mma) &&
                                ((tr_out_divs / 8u + ((tr_out_divs % 8u) != 0u ? 1u : 0u)) <= 65535u) &&
                                tbl->any_fp16_mma_safe && (n_pairs >= 5u);
     const bool all_w8_fast = want_w8a8 && tbl->all_w8a8_eligible;
@@ -2149,9 +2149,9 @@ static ftq_status validate_moe_routed_op(
         out->selected_path = FTQ_PATH_WEIGHTED_REDUCE;
     } else if (out->is_packed && op->n_tokens > 4u && (op->prec_flags & (FTQ_PREC_ALLOW_FP16 | FTQ_PREC_ALLOW_W8A8))) {
         out->selected_path = FTQ_PATH_PACKED_GLU;
-    } else if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) && tbl->sm_major >= 8 && tbl->any_w8a8_eligible && n_pairs >= 16u) {
+    } else if ((op->prec_flags & FTQ_PREC_ALLOW_W8A8) && tbl->has_mma && tbl->any_w8a8_eligible && n_pairs >= 16u) {
         out->selected_path = FTQ_PATH_W8A8_MMA;
-    } else if ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && tbl->all_fp16_mma_safe && (op->n_tokens <= 8u || tbl->sm_major >= 8)) {
+    } else if ((op->prec_flags & FTQ_PREC_ALLOW_FP16) && tbl->all_fp16_mma_safe && (op->n_tokens <= 8u || tbl->has_mma)) {
         out->selected_path = FTQ_PATH_FP16_MMA;
     } else {
         out->selected_path = FTQ_PATH_F32;
