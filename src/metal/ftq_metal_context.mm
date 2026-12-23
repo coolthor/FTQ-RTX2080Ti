@@ -4,6 +4,7 @@
 // Metal backend context: device / library / pipeline initialization, the per-command-buffer scratch pool,
 // dense tensor creation (host copy and zero-copy blob), encoder borrowing, shared dispatch helpers, and the
 // ftq_metal_bridge accessors used by ftq_metal_epilogue.mm.
+#include <cstdio>
 #include "ftq_metal_internal.hpp"
 
 @implementation FTQCmdScratchBatch

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#include <cstdio>
 #include "ftq_cuda_internal.cuh"
 
 using namespace ftq_cuda_internal;

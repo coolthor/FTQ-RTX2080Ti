@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
+#include <cstdio>
 #include "ftq_webgpu_internal.hpp"
 #include "ftq_wgsl_shaders.hpp"
 
