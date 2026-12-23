@@ -4,7 +4,7 @@
 >
 > We only made it run fast on an RTX 2080 Ti and fixed a few things we hit along the way (December 2026, branch `rtx2080ti`, on top of upstream `dc476305`):
 >
-> - **RTX 20-series port.** Upstream's fast path uses matrix-core instructions that start with the RTX 30 series (`sm_80`), so a 2080 Ti falls back to the slower scalar path. We build the same blocks from the smaller instructions the 20 series has.
+> - **RTX 20-series port.** Upstream's fast path uses matrix-core instructions that need `sm_80` or newer (RTX 30 cards are `sm_86`), so a 2080 Ti falls back to the slower scalar path. We build the same blocks from the smaller instructions the 20 series has.
 > - **Accuracy fix.** In the half-precision path, expert layers stored at a rate without a dedicated kernel came out as all zeros. The first layer of the 10 GiB Qwen4 model we tested is one of them, and short prompts trigger it even with default settings. We added a test that covers it.
 > - **Build fixes.** A `linux-x64-cuda-turing` preset, and a missing `#include <cstdio>` in four files.
 >
