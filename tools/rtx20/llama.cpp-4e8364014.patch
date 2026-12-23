@@ -1,0 +1,636 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..41ffea1fd 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -188,6 +188,30 @@ std::string common_params_sampling::print() const {
+     return std::string(result);
+ }
+ 
++// With several outputs per sequence (speculative decoding) the penalties cannot run on the backend, so the CPU would get the whole
++// vocabulary for every verified token. Penalties that only lower logits leave at most penalty_last_n tokens out of place, so the final
++// top_k is always among the first top_k + penalty_last_n tokens of the raw logits. A top-k of that size in front of the penalties
++// runs on the backend and does not change the result. Returns 0 if this does not apply.
++static int32_t penalties_prefilter_top_k(const common_params_sampling & params) {
++    const bool active = params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f;
++    const bool lowers = params.penalty_repeat >= 1.0f && params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f;
++    if (!params.backend_sampling || !active || !lowers || params.top_k <= 0 || params.penalty_last_n <= 0 || params.penalty_last_n > 1024) {
++        return 0;
++    }
++    // every sampler between the penalties and top_k has to be disabled, as it would see fewer candidates
++    auto it = std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_PENALTIES);
++    for (; it != params.samplers.end(); ++it) {
++        switch (*it) {
++            case COMMON_SAMPLER_TYPE_PENALTIES:   break;
++            case COMMON_SAMPLER_TYPE_DRY:         if (params.dry_multiplier != 0.0f) { return 0; } break;
++            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (params.top_n_sigma    >  0.0f) { return 0; } break;
++            case COMMON_SAMPLER_TYPE_TOP_K:       return params.top_k + params.penalty_last_n;
++            default:                              return 0;
++        }
++    }
++    return 0;
++}
++
+ struct common_sampler * common_sampler_init(
+         const struct llama_model * model,
+         struct common_params_sampling & params) {
+@@ -390,6 +414,9 @@ struct common_sampler * common_sampler_init(
+                     samplers.push_back(llama_sampler_init_infill(vocab));
+                     break;
+                 case COMMON_SAMPLER_TYPE_PENALTIES:
++                    if (const int32_t k = penalties_prefilter_top_k(params); k > 0) {
++                        samplers.push_back(llama_sampler_init_top_k(k));
++                    }
+                     samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                     break;
+                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 3e3c06367..23bac23c7 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -500,7 +500,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return false;
+     }
+-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
++    // Turing, very short rows: MMVQ handles a row per CUDA block and does almost no work in each, MMQ is 2-3.5x faster from 2 columns
++    // (RTX 2080 Ti, Q5_K 256 x 8192: 7.3 us for 2-8 columns, MMVQ 14.7-25.7 us)
++    const bool turing_mmq = cc == GGML_CUDA_CC_TURING && ne11 >= 2 && ne00 <= QK_K && ne01 >= 4096 && ggml_cuda_turing_small_batch()
++        && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
++
++    if (!use_mmq_few && !turing_mmq && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
+         return fold;
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 6d67446a3..f5025182e 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -13,7 +13,7 @@
+ 
+ #include <type_traits>
+ 
+-// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
++// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and (on Ampere and newer) cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+ #if !defined(GGML_USE_MUSA)
+ 
+ using namespace ggml_cuda_mma;
+@@ -110,7 +110,7 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
+     return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
+ }
+ 
+-#if defined(CP_ASYNC_AVAILABLE)
++#if defined(TURING_MMA_AVAILABLE)
+ 
+ // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
+ struct mmq_few_y_frag {
+@@ -728,7 +728,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
+     GGML_UNUSED_VARS(ncols_dst, stride_channel_dst, pair, y_scale, scale_x);
+ }
+ 
+-#endif // defined(CP_ASYNC_AVAILABLE)
++#endif // defined(TURING_MMA_AVAILABLE)
+ 
+ // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
+ // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
+@@ -740,7 +740,7 @@ static __global__ void mul_mat_q_few(
+         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
+         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
+         const ggml_type type_dst) {
+-#if defined(CP_ASYNC_AVAILABLE)
++#if defined(TURING_MMA_AVAILABLE)
+     constexpr int nwarps    = MMQ_FEW_NWARPS;
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+     static_assert(warp_size == WARP_SIZE, "unsupported warp size");
+@@ -754,8 +754,14 @@ static __global__ void mul_mat_q_few(
+ 
+     constexpr int  unit_size    = mmq_few_unit_size(type);
+     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
++#ifdef CP_ASYNC_AVAILABLE
+     constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4);
+     constexpr int  nstages      = mmq_few_nstages(type);
++#else
++    // Turing copies one unit synchronously and reuses the same shared memory on every iteration.
++    constexpr int  nunits_stage = 1;
++    constexpr int  nstages      = 1;
++#endif
+     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
+     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
+     constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
+@@ -796,7 +802,14 @@ static __global__ void mul_mat_q_few(
+     // No bounds check for the units, the gate makes nunits a multiple of nunits_stage.
+     // The extra bytes of unaligned data are inside the allocation, which ggml aligns and pads to 128 bytes.
+     auto load_stage = [&](const int stage, const int iu0) {
+-        const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
++        auto copy = [&](const int offset, const char * src) {
++            char * dst = ring + stage*nbytes_stage + offset;
++#ifdef CP_ASYNC_AVAILABLE
++            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(dst), src);
++#else
++            *reinterpret_cast<int4 *>(dst) = *reinterpret_cast<const int4 *>(src);
++#endif
++        };
+ #pragma unroll
+         for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
+             const int c  = c0 + threadIdx.x;
+@@ -808,10 +821,10 @@ static __global__ void mul_mat_q_few(
+                 if constexpr (unaligned) {
+                     const int off = (uintptr_t) src % 16;
+                     if (16*ic < off + nunits_stage*unit_size) {
+-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
++                        copy(i*sram_stride + 16*ic, src - off + 16*ic);
+                     }
+                 } else {
+-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
++                    copy(i*sram_stride + 16*ic, src + 16*ic);
+                 }
+             }
+         }
+@@ -855,7 +868,9 @@ static __global__ void mul_mat_q_few(
+         if (iu0 < nunits) {
+             load_stage(stage, iu0);
+         }
++#ifdef CP_ASYNC_AVAILABLE
+         cp_async_commit_group();
++#endif
+     }
+     if (x_is_constant) {
+         ggml_cuda_pdl_sync();
+@@ -884,11 +899,15 @@ static __global__ void mul_mat_q_few(
+         if (iu_load < nunits) {
+             load_stage((iter + nstages - 1) % nstages, iu_load);
+         }
++#ifdef CP_ASYNC_AVAILABLE
+         cp_async_commit_group();
++#endif
+ 
+         const bool has_next = iu0 + iu_step < nunits;
+ 
++#ifdef CP_ASYNC_AVAILABLE
+         cp_async_wait_group<nstages - 1>();
++#endif
+         ggml_cuda_syncwarp();
+ 
+         const char * xs = ring + (iter % nstages)*nbytes_stage;
+@@ -916,7 +935,9 @@ static __global__ void mul_mat_q_few(
+ 
+         ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
+     }
++#ifdef CP_ASYNC_AVAILABLE
+     cp_async_wait_all();
++#endif
+ 
+     ggml_cuda_pdl_lc();
+ 
+@@ -974,7 +995,7 @@ static __global__ void mul_mat_q_few(
+         channel_ratio, stride_channel_x, stride_channel_dst,
+         sample_ratio, stride_sample_x, stride_sample_dst, x_is_constant, pairs, type_dst);
+     NO_DEVICE_CODE;
+-#endif // defined(CP_ASYNC_AVAILABLE)
++#endif // defined(TURING_MMA_AVAILABLE)
+ }
+ 
+ // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+@@ -1341,7 +1362,9 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+     GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4) == 0);
+ 
+     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+-    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
++    const int nbytes_shared = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_TURING
++        ? MMQ_FEW_NWARPS*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, 1)
++        : mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+ 
+     const bool x_is_constant = mmq_few_is_constant(src0);
+@@ -1634,7 +1657,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+ 
+ // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
+ // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
+-static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {
++static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const int64_t ne01, const bool has_ids, const bool fp4) {
+ #ifdef GGML_CUDA_FORCE_CUBLAS
+     return 0;
+ #endif // GGML_CUDA_FORCE_CUBLAS
+@@ -1643,6 +1666,16 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+         return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
+     }
+ 
++    // Turing: tuned on RTX 2080 Ti with Q4_K, Q5_K and Q8_0. The time is flat from 2 to 8 columns, MMVQ grows with every column.
++    // With fewer rows there are too few CUDA blocks to fill the GPU, so MMVQ stays ahead longer.
++    if (cc == GGML_CUDA_CC_TURING) {
++        if (has_ids || ne00 < 8*QK_K || !ggml_cuda_turing_small_batch() ||
++                !(type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0)) {
++            return 0;
++        }
++        return ne01 >= 1024 ? 2 : ne01 >= 512 ? 4 : 5;
++    }
++
+     // NVIDIA Ampere to Blackwell
+     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+         return 0;
+@@ -1717,12 +1750,15 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+         return false;
+     }
+     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
+-    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
++    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], src0->ne[1], ids != nullptr, fp4);
+     // MXFP4: on Blackwell with 4-bit MMQ src1, native W4A4 MMQ is faster than 3 column groups (17-24 columns) of W4A8 few-row MMQ
+     const int  max_ncols = (!ids && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc) &&
+             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
+             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4)
+         ? 2*MMQ_FEW_NCOLS : MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS;
++    if (cc == GGML_CUDA_CC_TURING && ncols > MMQ_FEW_NCOLS) { // more than one column group was not measured
++        return false;
++    }
+     if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b2b1c9bbb..8091c5702 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -349,6 +349,11 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+     return MMVQ_MAX_BATCH_SIZE;
+ }
+ 
++bool ggml_cuda_turing_small_batch() {
++    static const bool on = [] { const char * v = getenv("GGML_CUDA_TURING_SMALL_BATCH"); return !v || atoi(v) != 0; }();
++    return on;
++}
++
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+     if (!ggml_is_quantized(type)) {
+         return false;
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 0fbe23d3d..56e264c32 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -5,6 +5,9 @@
+ 
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+ 
++// Turing: rules for 2-8 src1 columns (speculative decoding), GGML_CUDA_TURING_SMALL_BATCH=0 turns them off
++bool ggml_cuda_turing_small_batch();
++
+ // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
+ // based on the quantization type and GPU architecture (compute capability).
+ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 89af142e9..96647d148 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -858,6 +858,9 @@ void llama_context::sched_new(const sched_params & params) {
+     // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
+     GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
+ 
++    small_graph_restore();
++    small_graphs.clear();
++
+     ggml_backend_sched_t sched_next = parent != nullptr
+         ? ggml_backend_sched_new_child(parent->sched.get(),
+                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
+@@ -989,6 +992,8 @@ void llama_context::sched_sync_family() {
+ }
+ 
+ void llama_context::sched_reserve() {
++    small_graph_restore();
++
+     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
+     sched_sync_family();
+ 
+@@ -1011,6 +1016,7 @@ void llama_context::sched_reserve() {
+ 
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+ 
++    small_graph_invalidate();
+     gf_res_prev_active = nullptr;
+ 
+     gf_res_reserve->set_max_nodes(max_nodes);
+@@ -1279,6 +1285,8 @@ bool llama_context::memory_update(bool optimize) {
+         return false;
+     }
+ 
++    small_graph_restore();
++
+     {
+         const auto mctx = memory->init_update(this, optimize);
+         switch (mctx->get_status()) {
+@@ -1305,6 +1313,7 @@ bool llama_context::memory_update(bool optimize) {
+             res->reset();
+         }
+         gf_res_prev_active = nullptr;
++        small_graph_invalidate();
+ 
+         // the memory update graphs use the compute buffer without the MoE cache banks
+         if (moe_cache) {
+@@ -2119,6 +2128,76 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++void llama_context::small_graph_restore() {
++    if (small_graph_cur < 0) {
++        return;
++    }
++    small_graph & g = small_graphs[small_graph_cur];
++    g.active = gf_res_prev_active != nullptr && gf_res_prev_active == gf_res_prev[small_graph_slot].get();
++    std::swap(sched, g.sched);
++    std::swap(gf_res_prev[small_graph_slot], g.res);
++    gf_res_prev_active = small_graph_main_active;
++    small_graph_cur    = -1;
++}
++
++void llama_context::small_graph_invalidate() {
++    small_graph_restore();
++    for (small_graph & g : small_graphs) {
++        g.active = false;
++    }
++}
++
++void llama_context::small_graph_select(const llama_ubatch & ubatch, llm_graph_type gtype) {
++    small_graph_restore();
++
++    static const int n_max = [] { const char * v = getenv("LLAMA_SMALL_GRAPHS"); return v ? std::max(0, atoi(v)) : 16; }();
++    if (n_max == 0 || graph_reuse_disable || !sched || ubatch.n_tokens > SMALL_GRAPH_MAX_TOKENS || cparams.cb_eval != nullptr ||
++            model.no_alloc() || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || !sched_shareable()) {
++        return;
++    }
++
++    const std::array<uint32_t, 5> shape = { ubatch.n_tokens, ubatch.n_seqs, ubatch.n_seq_tokens, (uint32_t) n_outputs, (uint32_t) gtype };
++
++    int idx = -1;
++    for (int i = 0; i < (int) small_graphs.size() && idx < 0; i++) {
++        if (small_graphs[i].shape == shape) {
++            idx = i;
++        }
++    }
++    if (idx < 0) {
++        if ((int) small_graphs.size() < n_max) {
++            small_graph g;
++            g.res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
++            g.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
++            ggml_backend_sched_set_copy_callback(g.sched.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(g.sched.get(), sched_graph_realloc, this);
++            idx = (int) small_graphs.size();
++            small_graphs.push_back(std::move(g));
++        } else {
++            // the least recently used one
++            idx = 0;
++            for (int i = 1; i < (int) small_graphs.size(); i++) {
++                if (small_graphs[i].n_use < small_graphs[idx].n_use) {
++                    idx = i;
++                }
++            }
++            small_graphs[idx].active = false;
++        }
++        small_graphs[idx].shape = shape;
++    }
++
++    small_graph & g = small_graphs[idx];
++    g.n_use = ++small_graph_n_use;
++
++    small_graph_cur         = idx;
++    small_graph_slot        = n_outputs > 0;
++    small_graph_main_active = gf_res_prev_active;
++    std::swap(sched, g.sched);
++    std::swap(gf_res_prev[small_graph_slot], g.res);
++    gf_res_prev_active = g.active ? gf_res_prev[small_graph_slot].get() : nullptr;
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -2126,6 +2205,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    small_graph_select(ubatch, gtype);
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -3368,6 +3449,7 @@ ggml_cgraph * llama_context::graph_reserve(
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    small_graph_invalidate();
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+@@ -4767,6 +4849,7 @@ void llama_context::opt_epoch_iter(
+                 break;
+             }
+ 
++            small_graph_restore();
+             auto * res = get_gf_res_prev();
+ 
+             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23ae..51fe701e8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -493,6 +493,30 @@ private:
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    // Speculative decoding verifies a different number of tokens from step to step. With one scheduler every change rebuilds the graph,
++    // and the CUDA backend then also runs without a CUDA graph until two steps in a row have the same shape.
++    // So the graphs of small ubatches are kept, one per shape, each with its own scheduler. These are children of the main scheduler
++    // and allocate in its compute buffers. The selected one is swapped into sched and gf_res_prev until the next decode.
++    struct small_graph {
++        std::array<uint32_t, 5> shape = {}; // n_tokens, n_seqs, n_seq_tokens, n_outputs, graph type
++        uint64_t                n_use = 0;  // use counter at the last use
++        llm_graph_result_ptr    res;
++        ggml_backend_sched_ptr  sched;
++        bool                    active = false; // res is allocated in sched
++    };
++
++    static constexpr uint32_t SMALL_GRAPH_MAX_TOKENS = 40;
++
++    std::vector<small_graph> small_graphs;
++    int                      small_graph_cur   = -1; // index of the graph that is swapped in, -1 if none
++    int                      small_graph_slot  = 0;  // index into gf_res_prev that it replaces
++    uint64_t                 small_graph_n_use = 0;
++    llm_graph_result       * small_graph_main_active = nullptr; // gf_res_prev_active of the main scheduler
++
++    void small_graph_select(const llama_ubatch & ubatch, llm_graph_type gtype);
++    void small_graph_restore();
++    void small_graph_invalidate();
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0605fadff..1e317de2d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1586,12 +1586,26 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+         auto & sampler = samplers[seq_id];
+ 
+         if (sampler->iface->backend_set_input) {
++            // another graph can have been built with this sampler since
++            if (inputs_known) {
++                llama_sampler_backend_inputs_select(sampler, inputs.at(seq_id));
++            }
+             sampler->iface->backend_set_input(sampler);
+         }
+     }
+ }
+ 
++void llm_graph_input_sampling::save_inputs() {
++    for (const auto & [seq_id, sampler] : samplers) {
++        inputs_known = llama_sampler_backend_inputs_save(sampler, inputs[seq_id]) && inputs_known;
++    }
++}
++
+ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
++    if (!inputs_known) {
++        return false;
++    }
++
+     if (samplers.size() != params.samplers.size()) {
+         return false;
+     }
+@@ -4855,6 +4869,7 @@ void llm_graph_context::build_sampling() const {
+     outs[0] = res->t_logits;
+ 
+     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
++    auto * inp_sampling_ptr = inp_sampling.get();
+     res->add_input(std::move(inp_sampling));
+ 
+     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
+@@ -4947,6 +4962,8 @@ void llm_graph_context::build_sampling() const {
+         }
+     }
+ 
++    inp_sampling_ptr->save_inputs();
++
+     // TODO: Call backend_accept after all samplers have been applied.
+     /*
+     for (const auto & [seq_id, sampler] : samplers) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 57222686f..0928994b1 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -869,7 +869,14 @@ public:
+     void set_input(const llama_ubatch * ubatch) override;
+     bool can_reuse(const llm_graph_params & params) override;
+ 
++    // to be called when all samplers are applied to the graph
++    void save_inputs();
++
+     std::map<llama_seq_id, llama_sampler *> samplers;
++
++    // the input tensors of the samplers in this graph
++    std::map<llama_seq_id, std::vector<std::vector<ggml_tensor *>>> inputs;
++    bool inputs_known = true;
+ };
+ 
+ //
+diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
+index d8cd441a5..869f6634e 100644
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <array>
+ #include <algorithm>
++#include <functional>
+ #include <cassert>
+ #include <cfloat>
+ #include <chrono>
+@@ -1495,7 +1496,8 @@ static void llama_sampler_top_k_backend_apply(
+ 
+     if (data->candidates) {
+         struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
+-        data->candidates = ggml_get_rows(ctx, candidates_rows, top_k);
++        // flat like the output of ggml_top_k: top-p sorts the candidates and needs a single row
++        data->candidates = ggml_reshape_1d(ctx, ggml_get_rows(ctx, candidates_rows, top_k), top_k->ne[0]);
+         ggml_set_name(data->candidates, "top_k_candidates");
+     } else {
+         data->candidates = top_k;
+@@ -4036,6 +4038,68 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
+     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
+ };
+ 
++// the known samplers with graph inputs: dist, penalties and logit-bias
++static bool llama_sampler_backend_inputs_visit(
++        const llama_sampler * sampler, const std::function<void(const llama_sampler *)> & fn) {
++    if (sampler->iface == &llama_sampler_chain_i) {
++        const auto * chain = (const llama_sampler_chain *) sampler->ctx;
++        bool res = true;
++        for (const auto & entry : chain->samplers) {
++            if (!entry.is_backend) {
++                break;
++            }
++            res = llama_sampler_backend_inputs_visit(entry.ptr, fn) && res;
++        }
++        return res;
++    }
++
++    fn(sampler);
++
++    return sampler->iface->backend_set_input == nullptr ||
++           sampler->iface->backend_set_input == llama_sampler_empty_backend_set_input ||
++           sampler->iface == &llama_sampler_dist_i ||
++           sampler->iface == &llama_sampler_penalties_i ||
++           sampler->iface == &llama_sampler_logit_bias_i;
++}
++
++bool llama_sampler_backend_inputs_save(const llama_sampler * sampler, std::vector<std::vector<ggml_tensor *>> & inputs) {
++    inputs.clear();
++
++    return llama_sampler_backend_inputs_visit(sampler, [&](const llama_sampler * smpl) {
++        inputs.emplace_back();
++        if (smpl->iface == &llama_sampler_dist_i) {
++            inputs.back() = ((const llama_sampler_dist *) smpl->ctx)->inp_uniforms;
++        } else if (smpl->iface == &llama_sampler_penalties_i) {
++            const auto * sctx = (const llama_sampler_penalties *) smpl->ctx;
++            inputs.back() = { sctx->inp_token_ids, sctx->inp_counts };
++        } else if (smpl->iface == &llama_sampler_logit_bias_i) {
++            const auto * sctx = (const llama_sampler_logit_bias *) smpl->ctx;
++            inputs.back() = { sctx->inp_logit_bias, sctx->inp_logit_idxs };
++        }
++    });
++}
++
++void llama_sampler_backend_inputs_select(llama_sampler * sampler, const std::vector<std::vector<ggml_tensor *>> & inputs) {
++    size_t i = 0;
++
++    llama_sampler_backend_inputs_visit(sampler, [&](const llama_sampler * smpl) {
++        const auto & cur = inputs.at(i++);
++        if (smpl->iface == &llama_sampler_dist_i) {
++            ((llama_sampler_dist *) smpl->ctx)->inp_uniforms = cur;
++        } else if (smpl->iface == &llama_sampler_penalties_i) {
++            auto * sctx = (llama_sampler_penalties *) smpl->ctx;
++            sctx->inp_token_ids = cur.at(0);
++            sctx->inp_counts    = cur.at(1);
++        } else if (smpl->iface == &llama_sampler_logit_bias_i) {
++            auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
++            sctx->inp_logit_bias = cur.at(0);
++            sctx->inp_logit_idxs = cur.at(1);
++        }
++    });
++
++    GGML_ASSERT(i == inputs.size());
++}
++
+ struct llama_sampler * llama_sampler_init_logit_bias(
+                          int32_t   n_vocab,
+                          int32_t   n_logit_bias,
+diff --git a/src/llama-sampler.h b/src/llama-sampler.h
+index e5db2982b..60cbdbd32 100644
+--- a/src/llama-sampler.h
++++ b/src/llama-sampler.h
+@@ -38,6 +38,12 @@ struct llama_sampler_chain {
+ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+ void llama_sampler_backend_begin(llama_sampler * sampler);
+ 
++// A sampler only knows the input tensors of the sampling graph that was built last. A graph that is kept while others are built
++// saves them (one entry per backend sampler of the chain) and selects them again before its inputs are set.
++// returns false if a sampler has inputs that are not known here
++bool llama_sampler_backend_inputs_save  (const llama_sampler * sampler,       std::vector<std::vector<ggml_tensor *>> & inputs);
++void llama_sampler_backend_inputs_select(      llama_sampler * sampler, const std::vector<std::vector<ggml_tensor *>> & inputs);
++
+ struct llama_sampler * llama_sampler_init_dry_testing(
+         float   dry_multiplier,
+         float   dry_base,

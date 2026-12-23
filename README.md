@@ -6,6 +6,7 @@
 >
 > - **RTX 20-series port.** Upstream's fast path uses matrix-core instructions that need `sm_80` or newer (RTX 30 cards are `sm_86`), so a 2080 Ti falls back to the slower scalar path. We build the same blocks from the smaller instructions the 20 series has.
 > - **Accuracy fix.** In the half-precision path, expert layers stored at a rate without a dedicated kernel came out as all zeros. The first layer of the 10 GiB Qwen4 model we tested is one of them, and short prompts trigger it even with default settings. We added a test that covers it.
+> - **Faster llama.cpp setup (optional).** A patch, plus a script that rewrites the dense layers in llama.cpp's own 8-bit type. On our card four requests at once go from about 114 to about 148 tokens per second in total, and one request from 65 to 76. Guessing ahead raises the single request to 95 with the model's built-in MTP layer, or 109 with a separate draft model. It needs more than 11 GB of VRAM.
 > - **Build fixes.** A `linux-x64-cuda-turing` preset, and a missing `#include <cstdio>` in four files.
 >
 > Setup, measurements and known limits: [docs/RTX20.md](docs/RTX20.md). Everything below this box is the original README.
