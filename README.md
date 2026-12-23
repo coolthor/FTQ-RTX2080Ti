@@ -1,14 +1,14 @@
-> **Unofficial fork: FTQ with matrix-core kernels on RTX 20-series cards (`sm_75`).**
+> ### FTQ for RTX 20-series cards (unofficial fork)
 >
-> FTQ - Flexible Trellis Quantization is by Feiteng Li: <https://github.com/lifeiteng/FTQ>. The format, the kernels, the encoder and everything on `main` are upstream's work, under AGPL-3.0-only (see [LICENSE](LICENSE), [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md)). This fork is not affiliated with or endorsed by the author.
+> **All credit for FTQ (Flexible Trellis Quantization) goes to its author, [Feiteng Li](https://github.com/lifeiteng): <https://github.com/lifeiteng/FTQ>.** The format, the encoder, the kernels and everything on `main` are the original author's work, licensed under AGPL-3.0-only (see [LICENSE](LICENSE), [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md)). If FTQ is useful to you, please star and [cite](CITATION.cff) the original project. This fork is not affiliated with or endorsed by the author.
 >
-> What this fork changes (December 2026, branch `rtx2080ti`, on top of upstream `dc476305`):
+> We only made it run fast on an RTX 2080 Ti and fixed a few things we hit along the way (December 2026, branch `rtx2080ti`, on top of upstream `dc476305`):
 >
-> - Upstream's matrix-core path uses instruction shapes that start at `sm_80`, so an RTX 2080 Ti falls back to the ordinary cores. Here the same fragments are built from the two shapes Turing has: `m16n8k8` twice for half precision, `m8n8k16` four times for int8.
-> - The checks that ask for "Ampere or newer" now ask whether the card has these instructions.
-> - A `linux-x64-cuda-turing` build preset, and a missing `#include <cstdio>` in four files.
+> - **RTX 20-series port.** Upstream's fast path uses matrix-core instructions that start with the RTX 30 series (`sm_80`), so a 2080 Ti falls back to the slower scalar path. We build the same blocks from the smaller instructions the 20 series has.
+> - **Accuracy fix.** In the half-precision path, expert layers stored at a rate without a dedicated kernel came out as all zeros. The first layer of the 10 GiB Qwen4 model we tested is one of them, and short prompts trigger it even with default settings. We added a test that covers it.
+> - **Build fixes.** A `linux-x64-cuda-turing` preset, and a missing `#include <cstdio>` in four files.
 >
-> Details, measurements and known limits: [docs/RTX20.md](docs/RTX20.md).
+> Setup, measurements and known limits: [docs/RTX20.md](docs/RTX20.md). Everything below this box is the original README.
 
 # FTQ — Flexible Trellis Quantization
 

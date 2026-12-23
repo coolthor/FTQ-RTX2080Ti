@@ -1,6 +1,6 @@
 # FTQ on RTX 20-series cards
 
-Tested on one RTX 2080 Ti with 22 GB (a memory-modded card; the model below uses about 11.8 GB), CUDA 12.4, `g++-13` as the host compiler.
+Tested on a single 22 GB RTX 2080 Ti (a memory-modded card; the model below uses about 11.8 GB) with CUDA 12.4 and `g++-13` as the host compiler.
 
 ## Build
 
@@ -22,7 +22,7 @@ With GCC 14 or 15 as the default compiler we also needed `-DCMAKE_CUDA_HOST_COMP
 
 The matrix-core kernels multiply 16x8 tiles with a depth of 16 (half precision) or 32 (int8). Turing's matrix cores only accept a depth of 8 for half precision and an 8x8 tile with a depth of 16 for int8. Upstream therefore gates that path on `major >= 8`, and a 2080 Ti takes the scalar path.
 
-| Upstream fragment | On `sm_75` here |
+| Upstream fragment | On `sm_75` (this fork) |
 |---|---|
 | `m16n8k16` f16 | `m16n8k8`, two calls |
 | `m16n8k32` s8 | `m8n8k16`, four calls |
@@ -53,24 +53,37 @@ A single request gains little. With one token at a time the engine uses table lo
 | `test_ftq_cuda_gemm_matrix` | fails | passes |
 | `test_ftq_cuda_gemm_f32` | fails | passes |
 | `test_ftq_cuda_gemm_i8` | fails | passes |
-| `test_ftq_cuda_moe` | fails | passes, after one edit |
+| `test_ftq_cuda_moe` | fails | passes, with one edit and one new case |
 | `test_ftq_cuda_moe_grouped` | passes | passes |
 
-"Upstream" here is `dc476305` plus the missing `#include <cstdio>` lines, with nothing else changed. The failures do not by themselves mean its answers are wrong on this card: `core` and `gemm_matrix` stop at a check that the int8 path is available, which upstream turns off below `sm_80`. We did not trace the other three. The edit is one line in `tests/cuda/test_cuda_moe.cu`, which expected the packed path to be unavailable below `sm_80`.
+"Upstream" here is `dc476305` plus the missing `#include <cstdio>` lines, with nothing else changed. The failures do not by themselves mean its answers are wrong on this card: `core` and `gemm_matrix` stop at a check that the int8 path is available, which upstream turns off below `sm_80`. We did not trace the other three. The edit in `tests/cuda/test_cuda_moe.cu` is one line that expected the packed path to be unavailable below `sm_80`.
 
-### Answer quality
+### Accuracy
 
-144 fixed questions (classification, scoring, translation, extraction, rewriting), machine-scored, int8 off:
+**A bug that zeroed the first expert layer.** Expert layers are grouped by bit rate, and only a few rates have a dedicated kernel. The rest go through a generic one, which in the half-precision path never read the codebook size and block size from the table. It wrote zeros and reported success. With int8 off, every batch large enough for the grouped kernels goes through it. With int8 on, so does any expert that receives fewer than 8 tokens in a batch, which means short prompts hit it with default settings. In this model it hit the first layer, whose experts are stored at 2.125 bits per weight. The code is upstream's and is still on its `main` branch as of `dc476305`; an unmodified build on a 2080 Ti takes the slower path and never reaches it. The fix is six lines in `src/cuda/ftq_cuda_moe_gemm.cu`, and `tests/cuda/test_cuda_moe.cu` now covers it: the new case fails without the fix and passes with it.
 
-| Setting | Upstream | This fork |
-|---|---|---|
-| Thinking high, 1,024-token budget (1 run) | 119 | 116 |
-| Thinking low, 1,024-token budget (1 run) | 114 | 118 |
-| Thinking off (3 runs, different seeds) | 112, 112, 112 | 102, 110, 110 |
+How far each build's next-token probabilities drift from the unmodified build (mean KL divergence on the same text, lower is closer):
 
-With thinking on there is no measurable difference. With thinking off this fork averages 4.7 questions fewer; a paired bootstrap over the questions gives a 95% interval of -10.3 to +1.0, so a small loss is possible and not ruled out. The faster path rounds weights and inputs to half precision before multiplying, where upstream's fallback on this card stays in single precision. We have not shown that this is the cause. If you run without thinking and need exact quotes copied from the input, compare both builds on your own data first.
+| Build | Mean KL divergence |
+|---|---|
+| Unmodified, run twice | 0 |
+| Unmodified, physical batch size changed to 128 | 0.0079 |
+| This fork, int8 off, before the fix | 0.219 |
+| This fork, int8 off | 0.0072 |
+| This fork, int8 on (default) | 0.0113 |
+| Unmodified, batches of 64 | 0.0080 |
+| This fork, int8 on, batches of 64, before the fix | 0.220 |
+| This fork, int8 on, batches of 64 | 0.0140 |
 
-The int8 path has not been through this exam.
+**Task eval.** 144 fixed questions (classification, scoring, translation, extraction, rewriting), scored by script:
+
+| Setting | Upstream | This fork, int8 on (default) | This fork, int8 off |
+|---|---|---|---|
+| Thinking off (3 runs, different seeds) | 112, 112, 112 | 110, 110, 111 | 106, 112, 109 |
+| Thinking low, 1,024-token budget (1 run) | 114 | 117 | not run |
+| Thinking high, 1,024-token budget (1 run) | 119 | 119 | not run |
+
+With thinking off, the default build answers 1.7 fewer questions correctly on average than upstream (95% interval from a paired bootstrap over the questions: -4.0 to +0.7), and int8 off answers 3.0 fewer (-6.3 to 0.0). No single question was right in all three upstream runs and wrong in all three of ours. A small loss is still possible, because the faster paths round weights and inputs to half precision or 8 bits where upstream's fallback on this card stays in single precision. Keep int8 on, and if your work depends on exact quotes, compare both builds on your own data first.
 
 ## Not tested
 
