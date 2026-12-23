@@ -1,3 +1,15 @@
+> **Unofficial fork: FTQ with matrix-core kernels on RTX 20-series cards (`sm_75`).**
+>
+> FTQ - Flexible Trellis Quantization is by Feiteng Li: <https://github.com/lifeiteng/FTQ>. The format, the kernels, the encoder and everything on `main` are upstream's work, under AGPL-3.0-only (see [LICENSE](LICENSE), [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md)). This fork is not affiliated with or endorsed by the author.
+>
+> What this fork changes (December 2026, branch `rtx2080ti`, on top of upstream `dc476305`):
+>
+> - Upstream's matrix-core path uses instruction shapes that start at `sm_80`, so an RTX 2080 Ti falls back to the ordinary cores. Here the same fragments are built from the two shapes Turing has: `m16n8k8` twice for half precision, `m8n8k16` four times for int8.
+> - The checks that ask for "Ampere or newer" now ask whether the card has these instructions.
+> - A `linux-x64-cuda-turing` build preset, and a missing `#include <cstdio>` in four files.
+>
+> Details, measurements and known limits: [docs/RTX20.md](docs/RTX20.md).
+
 # FTQ — Flexible Trellis Quantization
 
 [![C11 ABI](https://img.shields.io/badge/ABI-C11_stable-2563eb)](#platform--integration-matrix)
