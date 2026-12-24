@@ -93,12 +93,12 @@ The results above use upstream's llama.cpp fork as-is. Two additions in [`tools/
 
 ### Speed
 
-All columns were measured in one session on the same card, with the power limit at 200 W. The first column uses the author's model file with our additions turned off. [Strata](https://github.com/Niko1221/Strata) 0.2.37 is a different inference engine, included for comparison. It ran a 19.9 GB 4-bit file of a different fine-tune of the same base model, so that column compares speed only.
+All columns were measured on the same card with the power limit at 200 W. The Strata numbers are from the evening before the others. The first column uses the author's model file with our additions turned off. [Strata](https://github.com/Niko1221/Strata) 0.2.37 is a different inference engine, included for comparison. It ran a 19.9 GB 4-bit file of a different fine-tune of the same base model, so that column compares speed only.
 
 | Tokens per second | This fork, as above | Patch and rewritten file | Strata 0.2.37 |
 |---|---|---|---|
 | Four requests at once, total (2 runs) | 120, 107 | 151, 144 | 118, 120 |
-| One request, thinking off (24 prompts) | 65 | 76; 95 with MTP; 109 with a draft model | 129 |
+| One request, thinking off (24 prompts) | 66 | 76; 95 with MTP; 108 with a draft model | 129 |
 | One request, thinking on (24 prompts) | 65 | 76; 93 with MTP; 105 with a draft model | 129 |
 | Reading an 8,000-token prompt | 1,900 | 1,909 | 2,172 |
 | VRAM, four slots of 16,384 tokens | 11,764 MiB | 12,732 MiB; about 13,800 MiB with MTP or a draft model | not comparable |
@@ -160,10 +160,29 @@ With a draft model, the gain for a single request depends on the text. JSON ran 
 
    | Tokens per second | No guessing | Built-in (MTP) | Draft model |
    |---|---|---|---|
-   | One request, thinking off / on | 76 / 76 | 95 / 93 | 109 / 105 |
+   | One request, thinking off / on | 76 / 76 | 95 / 93 | 108 / 105 |
    | Four requests at once, total | 151, 144 | 146 | 98 |
 
    The draft model file is in [`maternion/Qwen4-35B-A3B-DFlash2-GGUF`](https://huggingface.co/maternion/Qwen4-35B-A3B-DFlash2-GGUF). Our numbers come from a different one, [`quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent`](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent), which we converted to a Q8_0 GGUF ourselves. In an earlier test, both ran at about the same speed.
+
+### Long context
+
+For one person with long documents, give the whole context to a single slot: `-np 1 -c 262144` in step 4, plus the MTP flags from step 5. That uses 18,956 MiB. Averages of two prompts per length, thinking off, replies of six short lines:
+
+| Prompt | Wait before the reply | Reading (tokens per second) | Writing (tokens per second) |
+|---|---|---|---|
+| 7,500 tokens | 4 s | 1,857 | 102 |
+| 31,500 tokens | 17 s | 1,848 | 97 |
+| 63,500 tokens | 36 s | 1,768 | 92 |
+| 127,000 tokens | 77 s | 1,652 | 87 |
+| 200,000 tokens | 130 s | 1,538 | 80 |
+| 255,000 tokens | 174 s | 1,461 | 75 |
+
+We also hid six records and six near-identical decoys in each prompt and asked for the six. Correct records: 12 of 12 at 127,000 and at 200,000 tokens (two runs each), 17 of 18 at 255,000 (three runs), and 27 of 36 at 63,500 (six runs). All but one of the misses were the matching decoy's number. We have not worked out whether the compression or the base model causes this.
+
+With MTP off, 8-bit context storage (`-ctk q8_0 -ctv q8_0`) fits 524,288 tokens in 18,826 MiB. One 499,498-token prompt took 384 seconds to read, the reply came out at 48 tokens per second, and it got 5 of 6 records. Two runs at 255,000 tokens with that setting got 10 of 12. With `-ctk q4_0 -ctv q4_0` the server starts at 1,048,576 tokens and uses 20,384 MiB, but we only sent it a short prompt.
+
+`-nkvo` keeps the context in system RAM. It also moves the attention work to the CPU, and writing drops to single digits, so choose a context that fits on the card.
 
 ### What changed
 
@@ -201,5 +220,5 @@ We also tried smaller types for the dense layers. Q4_K for the lower-rate layers
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
 - Cards from `sm_80` up. They should compile the same instructions as before, but we have not run them.
-- Models other than the one above.
-- With the faster setup: image input, more than 16,384 tokens per request, the accuracy questions with thinking on, and drivers or CUDA versions other than ours.
+- Models other than the one above, apart from a short check that this build also runs an ordinary 4-bit GGUF (`UD-IQ4_XS`) of a different fine-tune of the same base model. That file used 19,442 MiB with one 16K slot and wrote 71 to 87 tokens per second on three prompts, without guessing.
+- With the faster setup: image input, a prompt that fills 1,048,576 tokens, the accuracy questions with thinking on, and drivers or CUDA versions other than ours.
