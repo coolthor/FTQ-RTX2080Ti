@@ -178,11 +178,31 @@ For one person with long documents, give the whole context to a single slot: `-n
 | 200,000 tokens | 130 s | 1,538 | 80 |
 | 255,000 tokens | 174 s | 1,461 | 75 |
 
-We also hid six records and six near-identical decoys in each prompt and asked for the six. Correct records: 12 of 12 at 127,000 and at 200,000 tokens (two runs each), 17 of 18 at 255,000 (three runs), and 27 of 36 at 63,500 (six runs). All but one of the misses were the matching decoy's number. We have not worked out whether the compression or the base model causes this.
+We also hid six records and six near-identical decoys in each prompt and asked for the six. Correct records: 27 of 36 at 63,500 tokens and 33 of 36 at 127,000 (six runs each), 12 of 12 at 200,000 (two runs), and 17 of 18 at 255,000 (three runs). All but one of the misses were the matching decoy's number. We have not worked out whether the compression or the base model causes this.
 
 With MTP off, 8-bit context storage (`-ctk q8_0 -ctv q8_0`) fits 524,288 tokens in 18,826 MiB. One 499,498-token prompt took 384 seconds to read, the reply came out at 48 tokens per second, and it got 5 of 6 records. Two runs at 255,000 tokens with that setting got 10 of 12. With `-ctk q4_0 -ctv q4_0` the server starts at 1,048,576 tokens and uses 20,384 MiB, but we only sent it a short prompt.
 
 `-nkvo` keeps the context in system RAM. It also moves the attention work to the CPU, and writing drops to single digits, so choose a context that fits on the card.
+
+### Behind a load balancer
+
+Balancers written for vLLM send and read a few things that this version of llama-server handles differently. The patch covers them:
+
+- **Thinking level in `chat_template_kwargs.reasoning_effort`.** `off` used to fail with this model, because the server also told the chat template that thinking was on.
+- **`thinking_token_budget`.** This is vLLM's name for `reasoning_budget_tokens`. The server used to silently ignore it.
+- **`max_model_len` in `/v1/models`.** It tells the balancer how much context one slot can take.
+- **Null fields in earlier messages**, such as `"reasoning_content": null`. Many clients send a reply back exactly as they got it, and the next turn of a tool-calling conversation then failed.
+- **Error codes.** A request that the chat template refuses now gets a 400. It used to get a 500, which makes a balancer think the server is broken.
+
+Add `-a <name>` so the server answers to the model name your balancer uses, and `--metrics` if the balancer reads the load from there. With `--reasoning off`, replies skip thinking unless a request asks for it.
+
+This checks a running server, needs only Python, and takes about a minute:
+
+```bash
+python3 tools/rtx20/lb_contract.py http://localhost:8080 <name>
+```
+
+We tested it behind our own balancer with text, images, tool calls, JSON output, and streaming.
 
 ### What changed
 
@@ -221,4 +241,4 @@ We also tried smaller types for the dense layers. Q4_K for the lower-rate layers
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
 - Cards from `sm_80` up. They should compile the same instructions as before, but we have not run them.
 - Models other than the one above, apart from a short check that this build also runs an ordinary 4-bit GGUF (`UD-IQ4_XS`) of a different fine-tune of the same base model. That file used 19,442 MiB with one 16K slot and wrote 71 to 87 tokens per second on three prompts, without guessing.
-- With the faster setup: image input, a prompt that fills 1,048,576 tokens, the accuracy questions with thinking on, and drivers or CUDA versions other than ours.
+- With the faster setup: a prompt that fills 1,048,576 tokens, the accuracy questions with thinking on, and drivers or CUDA versions other than ours.

@@ -1,3 +1,45 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index 6420652ef..9bd682c1f 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -410,9 +410,16 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+             throw std::invalid_argument("Expected 'messages' to be an array, got " + messages.dump());
+         }
+ 
+-        for (const auto & message : messages) {
+-            if (!message.is_object()) {
+-                throw std::invalid_argument("Expected 'message' to be an object, got " + message.dump());
++        for (const auto & item : messages) {
++            if (!item.is_object()) {
++                throw std::invalid_argument("Expected 'message' to be an object, got " + item.dump());
++            }
++            // A null field means the same as a missing one: clients send a reply back with the nulls it came with.
++            json message = json::object();
++            for (const auto & [k, v] : item.items()) {
++                if (!v.is_null() || k == "content") {
++                    message[k] = v;
++                }
+             }
+ 
+             common_chat_msg msg;
+@@ -488,6 +495,8 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+             }
+             if (message.contains("reasoning_content")) {
+                 msg.reasoning_content = message.at("reasoning_content");
++            } else if (message.contains("reasoning") && message.at("reasoning").is_string()) {
++                msg.reasoning_content = message.at("reasoning"); // vLLM's name
+             }
+             if (message.contains("name")) {
+                 msg.tool_name = message.at("name");
+@@ -536,7 +545,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
+     } catch (const std::exception & e) {
+         // @ngxson : disable otherwise it's bloating the API response
+         // printf("%s\n", std::string("; messages = ") + messages.dump(2));
+-        throw std::runtime_error("Failed to parse messages: " + std::string(e.what()));
++        throw std::invalid_argument("Failed to parse messages: " + std::string(e.what()));
+     }
+ 
+     return msgs;
 diff --git a/common/sampling.cpp b/common/sampling.cpp
 index 078bfd984..41ffea1fd 100644
 --- a/common/sampling.cpp
@@ -634,3 +676,66 @@ index e5db2982b..60cbdbd32 100644
  struct llama_sampler * llama_sampler_init_dry_testing(
          float   dry_multiplier,
          float   dry_base,
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 6ccf52007..e50a4477c 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1704,8 +1704,21 @@ json oaicompat_chat_params_parse(
+     }
+ 
+     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+-    if (body.contains("reasoning_effort")) {
+-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
++    // vLLM-style clients and load balancers state it inside chat_template_kwargs, so read it from there as well.
++    const json & effort_source = body.contains("reasoning_effort") ? body : chat_template_kwargs_object;
++    if (effort_source.contains("reasoning_effort")) {
++        auto reasoning_effort = json_value(effort_source, "reasoning_effort", std::string(""));
++        // The template sees enable_thinking next to the effort and rejects a pair that disagrees. The level in the
++        // request decides, unless the same request also states enable_thinking.
++        const bool thinking_off = reasoning_effort == "none" || reasoning_effort == "off";
++        if (!reasoning_effort.empty() && !caps.at("reasoning_effort_levels").empty()) {
++            if (!chat_template_kwargs_object.contains("enable_thinking")) {
++                inputs.enable_thinking = !thinking_off;
++                inputs.chat_template_kwargs["enable_thinking"] = thinking_off ? "false" : "true";
++            } else if (inputs.enable_thinking == thinking_off) {
++                throw std::invalid_argument("enable_thinking and reasoning_effort \"" + reasoning_effort + "\" contradict each other");
++            }
++        }
+         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+         if (reasoning_effort == "none" || reasoning_effort == "off") {
+             inputs.enable_thinking = false;
+@@ -1730,14 +1743,20 @@ json oaicompat_chat_params_parse(
+     common_chat_session_params session_params;
+     session_params.echo = json_value(body, "echo", false);
+     session_params.media_marker = media_marker;
+-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++    try {
++        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++    } catch (const std::exception & e) {
++        // the template refused the messages or their settings: the request is wrong (400), the server is fine
++        throw std::invalid_argument(e.what());
++    }
+ 
+     llama_params["prompt"] = out_session.prompt().str();
+ 
+     // Reasoning budget: pass parameters through to sampling layer
+     {
+         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
+-                               json_value(body, "thinking_budget_tokens", -1));
++                               json_value(body, "thinking_budget_tokens",
++                               json_value(body, "thinking_token_budget", -1))); // vLLM's name
+         if (reasoning_budget == -1) {
+             reasoning_budget = opt.reasoning_budget;
+         }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794b1..49c4b3757 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -6057,6 +6057,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+             meta.model_output_modalities)},
+         {"created",  std::time(0)},
+         {"owned_by", "llamacpp"},
++        {"max_model_len", meta.slot_n_ctx}, // vLLM's name, read by load balancers
+         {"meta",     {
+             {"vocab_type",  meta.model_vocab_type},
+             {"n_vocab",     meta.model_vocab_n_tokens},
