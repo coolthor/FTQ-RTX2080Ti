@@ -49,7 +49,7 @@ If the build stops in `amxtileintrin.h`, add `-DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRI
 
 ```bash
 pip install -U huggingface_hub
-hf download coolthor/Swift-Qwen4-35B-A3B-Restomod-FTQ-GGUF --include "*.gguf" --local-dir models
+hf download coolthor/Swift-Qwen4-35B-A3B-Restomod-FTQ-GGUF Swift-Qwen4-35B-A3B-FTQ-Q8dense.gguf refusal-cap.dat --local-dir models
 hf download FIT17/Qwen4-35B-A3B-FTQ-GGUF ngram-Qwen4-35B-A3B-IQ4_NL.gguf mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir models
 ```
 
@@ -72,7 +72,7 @@ Open <http://127.0.0.1:8080>, or point any OpenAI-compatible client at `http://1
 The model refuses some ordinary questions. To lower that, set one variable before starting the server. The file it points to came with step 2.
 
 ```bash
-export LLAMA_OUTPUT_CAP=models/refusal-cap.gguf
+export LLAMA_OUTPUT_CAP=models/refusal-cap.dat
 ```
 
 The model file does not change. Leave the variable out and you have the normal model back.
