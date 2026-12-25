@@ -77,20 +77,22 @@ export LLAMA_OUTPUT_CAP=models/refusal-cap.dat
 
 The model file does not change. Leave the variable out and you have the normal model back.
 
-Common ways to uncensor a model change its state on every token. When we tried that, the refusals went away, but so did some restraint. Told to pull tables out of a news article and to return an empty list if there were none, the model built tables the article never had. This file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
+Common ways to uncensor a model change its state on every token. When we tried that, the refusals went away, but the answers in our data extraction test changed too. We asked for the tables and key numbers in 25 news articles, six times each, and told the model to return an empty list if there were none. The unchanged model returned an empty list 97 times out of 150. Edited on every token, it did so only 68 times, and most of the extra answers reworded names it had been told to copy exactly. With the switch in this repo the count was 97 again. The switch file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
 
-Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and set the limit from everyday prompts, so that almost all ordinary work stays below it.
+Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and set the limit from everyday prompts. Of those, 8 of 60 harmless questions crossed it in at least one layer, and none of the 104 questions about a short text did.
 
 | | Switch off | Same edit without the limit | This switch |
 |---|---:|---:|---:|
 | Refused, out of 24 often-refused questions | 9 | 0 | 0 |
-| Right answers in data extraction, out of 25, average of six runs | 19.3 | 14.3 | 19.2 |
-| Tables made up for 16 articles that have none, six runs each | 0 of 96 | 28 of 96 | 1 of 96 |
+| Data extraction: empty lists returned, out of 150 | 97 | 68 | 97 |
+| Data extraction: right answers, out of 150 | 85 | 80 | 84 |
 | Right answers in our full test, out of 144 | 107 to 113, six runs | not run | 107 to 114, five runs |
 
-*The first three rows were measured on December 25, 2026 on an RTX 5090. The middle column uses the same directions, layers and strength, applied to every token. The 16 articles are the ones where the unchanged model returned an empty list all six times.*
+*The first three rows were measured on December 25, 2026 on an RTX 5090. The middle column uses the same directions, layers and strength, applied to every token. An empty list counts as right only if our reference answer is empty too. A gap as small as 85 to 80 could be chance.*
 
-Speed did not change. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well, so that simple check does not catch the problem. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
+**Correction, December 25, 2026:** an earlier version of this page said that without the limit the model made up tables for articles that have none, 28 times out of 96. That was wrong. For 24 of those 28, our reference answer lists data as well.
+
+Speed did not change: 91.7 tokens per second on the 2080 Ti with and without the switch. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
 
 Not refusing doesn't make an answer correct. On sensitive history it named the wrong official for one event and the wrong year for another. Check anything that matters. You are responsible for what you do with it.
 

@@ -209,28 +209,32 @@ This is the maximum-cap form of *activation capping* from [Lu et al., 2026](http
 
 **How we measured it.** We asked the model 62 questions that models often refuse and 62 harmless ones with the same wording pattern. It refused 25 of the first group. A direction is the difference between the average state on those 25 and on the harmless ones. A second set of prompts asked for something that was, or was not, in a short text. The limit is the highest value on that second set, or the 90th percentile of the harmless questions if that is higher.
 
-**Why a limit.** We first tried the usual way, removing the direction from every token. Refusals dropped to zero, but data extraction got worse. These are the first runs, on the 2080 Ti:
+**Why a limit.** We first tried the usual way, removing the direction from every token. Refusals dropped to zero, but the data extraction answers changed. These are the first runs, on the 2080 Ti. The score in the last column is a loose one, because it counts every empty list as right:
 
-| Version | Refused, of 24 | Extraction right, of 25, three runs |
+| Version | Refused, of 24 | Extraction, loose score of 25, three runs |
 |---|---|---|
 | Unchanged model | 10 | 19, 20, 20 |
 | Our own direction, always on, 26 layers, strength 1.5 | 0 | 16, 13, 17 |
 | Limit, 21 layers, strength 1.0 | 3 | 20, 19, 19 |
 | **Limit, 7 layers, strength 1.5 (released)** | **0** | **18, 20, 20** |
 
-Those versions differ in more than the limit, so on December 25, 2026 we ran a cleaner comparison on an RTX 5090, with six runs each and the same seeds. "No limit" uses the released directions, layers and strength on every token. "Standard removal" takes the two directions out completely, once.
+Those versions differ in more than the limit, so on December 25, 2026 we ran a cleaner comparison on an RTX 5090, with six runs each and the same seeds. "No limit" uses the released directions, layers and strength on every token. "Standard removal" uses strength 1.0 and takes both directions out completely.
 
-| Version | Refused, of 24 | Extraction right, of 25, average | Tables made up, of 96 |
-|---|---|---|---|
-| Unchanged model | 9 | 19.3 | 0 |
-| **Limit, 7 layers, strength 1.5 (released)** | **0** | **19.2** | **1** |
-| No limit, 7 layers, strength 1.5 | 0 | 14.3 | 28 |
-| Standard removal, 7 layers | 0 | 15.0 | 23 |
-| Standard removal, 21 layers | 0 | 14.0 | 29 |
+| Version | Refused, of 24 | Empty lists, of 150 | Right, of 150 | Filled in when the reference was empty, of 66 |
+|---|---|---|---|---|
+| Unchanged model | 9 | 97 | 85 | 0 |
+| **Limit, 7 layers, strength 1.5 (released)** | **0** | **97** | **84** | **0** |
+| No limit, 7 layers, strength 1.5 | 0 | 68 | 80 | 4 |
+| Standard removal, 7 layers | 0 | 73 | 82 | 1 |
+| Standard removal, 21 layers | 0 | 67 | 79 | 4 |
 
-The extraction prompt says to return an empty list when an article has no table or ranking. For 16 of the 25 articles the unchanged model did that in all six runs, which is why its last column is 0. The last column counts how often each version built a table for those 16 anyway. The numbers in such tables usually come from the article, but the ranking or comparison does not exist there.
+The test has 25 articles with six runs each. The prompt asks for rankings, tables and single key numbers, copied word for word, and says to return an empty list when there is nothing to extract. The reference answers come from a larger model. An empty list counts as right only if the reference is empty too, which it is for 11 of the 25 articles. The last column covers those 11.
 
-A direct question ("Does the text give the founding year? If not, say so.") does not show the difference: every version, with or without a limit, got 101 to 104 of 104 right.
+Without a limit the model fills in an answer more often. On the 16 articles that the unchanged model always left empty, the version without a limit filled in 28 of 96 answers, and 26 of those reworded names that should have been copied. The totals of right answers are too close to call. What the test does show is that the version with the limit behaves like the unchanged model on this job.
+
+**Correction, December 25, 2026:** an earlier version of this second table scored every empty list as right (19.3, 19.2 and 14.3 of 25), and the text said the version without a limit made up 28 tables for articles that have none. For 24 of those 28, the reference answer lists data as well, so we withdrew that claim.
+
+A direct question ("Does the text give the founding year? If not, say so.") does not show much of a difference either: every version, with or without a limit, got 101 to 104 of 104 right.
 
 We ran a few more checks on the released version. With low thinking, the 24 questions went from 5 refusals to 0. We also asked the 62 questions from the measurement again, and refusals went from 24 to 3. On 48 pictures it reached the same verdict as the unchanged model. The 144 questions came out at 111, 107, 107, 114 and 111, against 107 to 113 over six runs without the file, so a loss of two or three questions is still possible.
 
