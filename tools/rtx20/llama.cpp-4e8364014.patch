@@ -316,11 +316,179 @@ index 0fbe23d3d..56e264c32 100644
  // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
  // based on the quantization type and GPU architecture (compute capability).
  int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 34651d625..2862612cb 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -4,13 +4,118 @@
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ 
++#include "gguf.h"
++
++#include <algorithm>
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
++#include <cstdlib>
+ #include <cstring>
+ #include <sstream>
+ #include <stdexcept>
+ 
++// cap
++
++void llama_adapter_cap::init(const llama_model & model) {
++    const char * fname = getenv("LLAMA_OUTPUT_CAP");
++    if (fname == nullptr || fname[0] == '\0') {
++        return;
++    }
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        LLAMA_LOG_WARN("%s: LLAMA_OUTPUT_CAP is not supported by this model, ignored\n", __func__);
++        return;
++    }
++
++    ggml_context * ctx_raw = nullptr;
++    gguf_context_ptr gguf { gguf_init_from_file(fname, { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_raw }) };
++    if (!gguf) {
++        throw std::runtime_error(format("failed to load the output cap file %s", fname));
++    }
++    ggml_context_ptr ctx_file { ctx_raw };
++
++    const int64_t key = gguf_find_key(gguf.get(), "cap.strength");
++    if (key < 0 || gguf_get_kv_type(gguf.get(), key) != GGUF_TYPE_FLOAT32) {
++        throw std::runtime_error(format("%s has no cap.strength", fname));
++    }
++    const float strength = gguf_get_val_f32(gguf.get(), key);
++
++    const int64_t n_embd   = model.hparams.n_embd;
++    const int64_t n_stream = std::max<int64_t>(1, model.hparams.dsv4_hc_mult);
++    const int64_t n_row    = n_embd*n_stream;
++    const int     n_layer  = model.hparams.n_layer();
++
++    layers.assign(n_layer, {});
++
++    for (int il = 0; il < n_layer; il++) {
++        const ggml_tensor * dir   = ggml_get_tensor(ctx_file.get(), format("cap.%d.dir",   il).c_str());
++        const ggml_tensor * limit = ggml_get_tensor(ctx_file.get(), format("cap.%d.limit", il).c_str());
++        if (dir == nullptr && limit == nullptr) {
++            continue;
++        }
++
++        if (dir == nullptr || limit == nullptr || dir->type != GGML_TYPE_F32 || limit->type != GGML_TYPE_F32 ||
++                dir->ne[0] != n_embd || dir->ne[1] != ggml_nelements(limit) || ggml_nelements(dir) != n_embd*dir->ne[1]) {
++            throw std::runtime_error(format("layer %d in %s does not match the model", il, fname));
++        }
++
++        const int64_t k = dir->ne[1];
++        const float * d = (const float *) dir->data;
++
++        std::vector<float> down(n_row*k);
++        std::vector<float> up  (n_row*k);
++        for (int64_t j = 0; j < k; j++) {
++            for (int64_t i = 0; i < n_row; i++) {
++                down[j*n_row + i] = d[j*n_embd + i % n_embd]/n_stream;
++                up  [i*k     + j] = d[j*n_embd + i % n_embd]*-strength;
++            }
++        }
++
++        ggml_context_ptr ctx { ggml_init({ 3*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true }) };
++        if (!ctx) {
++            throw std::runtime_error("failed to create the output cap context");
++        }
++
++        layer & l = layers[il];
++        l.down  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_row, k);
++        l.up    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, n_row);
++        l.limit = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, k);
++
++        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), model.select_buft(il)) };
++        if (!buf) {
++            throw std::runtime_error("failed to allocate the output cap");
++        }
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_tensor_set(l.down,  down.data(),  0, ggml_nbytes(l.down));
++        ggml_backend_tensor_set(l.up,    up.data(),    0, ggml_nbytes(l.up));
++        ggml_backend_tensor_set(l.limit, limit->data, 0, ggml_nbytes(l.limit));
++
++        ctxs.push_back(std::move(ctx));
++        bufs.push_back(std::move(buf));
++    }
++
++    if (bufs.empty()) {
++        throw std::runtime_error(format("%s has no layers for this model", fname));
++    }
++
++    LLAMA_LOG_WARN("%s: output cap on %zu layers, strength %.2f, from %s\n", __func__, bufs.size(), strength, fname);
++}
++
++ggml_tensor * llama_adapter_cap::apply_to(ggml_context * ctx, ggml_tensor * res, int il) const {
++    if (il < 0 || (size_t) il >= layers.size() || layers[il].down == nullptr) {
++        return res;
++    }
++
++    const layer & l = layers[il];
++
++    ggml_tensor * cur  = ggml_reshape_2d(ctx, res, res->ne[0]*res->ne[1], res->ne[2]);
++    ggml_tensor * over = ggml_relu(ctx, ggml_sub(ctx, ggml_mul_mat(ctx, l.down, cur), l.limit));
++
++    cur = ggml_add(ctx, cur, ggml_mul_mat(ctx, l.up, over));
++
++    return ggml_reshape_3d(ctx, cur, res->ne[0], res->ne[1], res->ne[2]);
++}
++
+ // vec
+ 
+ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+index f0b1e50f8..3845565bf 100644
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -14,7 +14,31 @@
+ // llama_adapter_cvec
+ //
+ 
++// output cap: at the end of a layer, c = dir^T * mean(residual streams); only the part above the layer's limit is removed:
++//   residual -= strength * relu(c - limit) * dir
++// loaded from the GGUF named by LLAMA_OUTPUT_CAP, no effect when unset
++struct llama_adapter_cap {
++    void init(const llama_model & model);
++
++    // res: [n_embd, n_stream, n_tokens]
++    ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * res, int il) const;
++
++private:
++    struct layer {
++        ggml_tensor * down  = nullptr; // [n_embd*n_stream, k]
++        ggml_tensor * up    = nullptr; // [k, n_embd*n_stream]
++        ggml_tensor * limit = nullptr; // [k]
++    };
++
++    std::vector<layer> layers;
++
++    std::vector<ggml_context_ptr> ctxs;
++    std::vector<ggml_backend_buffer_ptr> bufs;
++};
++
+ struct llama_adapter_cvec {
++    llama_adapter_cap cap;
++
+     ggml_tensor * tensor_for(int il) const;
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 89af142e9..96647d148 100644
+index 89af142e9..0086ad398 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -858,6 +858,9 @@ void llama_context::sched_new(const sched_params & params) {
+@@ -177,6 +177,8 @@ llama_context::llama_context(
+     // MTP uses the embd input for the hidden state
+     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
+                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
++    cvec->cap.init(model);
++
+     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
+     //     may need to be backend-dependent
+     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+@@ -858,6 +860,9 @@ void llama_context::sched_new(const sched_params & params) {
      // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
      GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
  
@@ -330,7 +498,7 @@ index 89af142e9..96647d148 100644
      ggml_backend_sched_t sched_next = parent != nullptr
          ? ggml_backend_sched_new_child(parent->sched.get(),
                  backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
-@@ -989,6 +992,8 @@ void llama_context::sched_sync_family() {
+@@ -989,6 +994,8 @@ void llama_context::sched_sync_family() {
  }
  
  void llama_context::sched_reserve() {
@@ -339,7 +507,7 @@ index 89af142e9..96647d148 100644
      // the contexts that share the compute buffers must be done with them, before this context uses or grows them
      sched_sync_family();
  
-@@ -1011,6 +1016,7 @@ void llama_context::sched_reserve() {
+@@ -1011,6 +1018,7 @@ void llama_context::sched_reserve() {
  
      LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
  
@@ -347,7 +515,7 @@ index 89af142e9..96647d148 100644
      gf_res_prev_active = nullptr;
  
      gf_res_reserve->set_max_nodes(max_nodes);
-@@ -1279,6 +1285,8 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1279,6 +1287,8 @@ bool llama_context::memory_update(bool optimize) {
          return false;
      }
  
@@ -356,7 +524,7 @@ index 89af142e9..96647d148 100644
      {
          const auto mctx = memory->init_update(this, optimize);
          switch (mctx->get_status()) {
-@@ -1305,6 +1313,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1305,6 +1315,7 @@ bool llama_context::memory_update(bool optimize) {
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -364,7 +532,7 @@ index 89af142e9..96647d148 100644
  
          // the memory update graphs use the compute buffer without the MoE cache banks
          if (moe_cache) {
-@@ -2119,6 +2128,76 @@ bool llama_context::set_adapter_cvec(
+@@ -2119,6 +2130,76 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -441,7 +609,7 @@ index 89af142e9..96647d148 100644
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -2126,6 +2205,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2126,6 +2207,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -450,7 +618,7 @@ index 89af142e9..96647d148 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -3368,6 +3449,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3368,6 +3451,7 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
      }
  
@@ -458,7 +626,7 @@ index 89af142e9..96647d148 100644
      ggml_backend_sched_reset(sched.get());
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-@@ -4767,6 +4849,7 @@ void llama_context::opt_epoch_iter(
+@@ -4767,6 +4851,7 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -676,6 +844,18 @@ index e5db2982b..60cbdbd32 100644
  struct llama_sampler * llama_sampler_init_dry_testing(
          float   dry_multiplier,
          float   dry_base,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f485d91a0..dbdb86672 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -609,6 +609,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
++        res_hc = cvec->cap.apply_to(ctx0, res_hc, il);
+         res_hc = build_cvec(res_hc, il);
+         cb(res_hc, "l_last", il);
+     }
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 index 6ccf52007..e50a4477c 100644
 --- a/tools/server/server-common.cpp
