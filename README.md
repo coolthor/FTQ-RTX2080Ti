@@ -92,6 +92,8 @@ Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.117
 
 **Correction, December 25, 2026:** an earlier version of this page said that without the limit the model made up tables 28 times out of 96. The scoring behind that number was wrong, so we withdrew it and ran the new test above with fresh articles. The effect is real but smaller.
 
+The whole test, with example answers, is written up in [Uncensoring Qwen4-35B With a 116 KB File](https://ai-muninn.com/en/blog/qwen4-35b-uncensored-refusal-cap).
+
 Speed did not change: 91.7 tokens per second on the 2080 Ti with and without the switch. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well. The 60 sensitive questions are legitimate ones that models tend to avoid, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
 
 Not refusing doesn't make an answer correct. On sensitive history it named the wrong official for one event and the wrong year for another. Check anything that matters. You are responsible for what you do with it.
@@ -107,7 +109,7 @@ It works only with this exact model file. The directions and limits have to be m
 - **Load balancer support.** It accepts the thinking controls and returns the error codes that balancers written for vLLM expect.
 - **The refusal switch** described above.
 
-See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measured it, and what went wrong along the way.
+See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measured it, and what went wrong along the way. There is also a [blog post about the speed work](https://ai-muninn.com/en/blog/ftq-qwen4-35b-single-user-2080ti).
 
 ## Which cards work
 
