@@ -77,19 +77,20 @@ export LLAMA_OUTPUT_CAP=models/refusal-cap.dat
 
 The model file does not change. Leave the variable out and you have the normal model back.
 
-Common ways to uncensor a model change its state on every token. When we tried that, the model also got worse at saying "that isn't in the text" and started making answers up. This file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
+Common ways to uncensor a model change its state on every token. When we tried that, the refusals went away, but so did some restraint. Told to pull tables out of a news article and to return an empty list if there were none, the model built tables the article never had. This file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
 
-Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and measured the limit so that "that isn't in the text" survives.
+Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and set the limit from everyday prompts, so that almost all ordinary work stays below it.
 
-| | Switch off | Always-on edit | This switch |
+| | Switch off | Same edit without the limit | This switch |
 |---|---:|---:|---:|
-| Refused, out of 24 often-refused questions | 10 | 0 | 0 |
-| Right answers in data extraction, out of 25, three runs | 19, 20, 20 | 16, 13, 17 | 18, 20, 20 |
+| Refused, out of 24 often-refused questions | 9 | 0 | 0 |
+| Right answers in data extraction, out of 25, average of six runs | 19.3 | 14.3 | 19.2 |
+| Tables made up for 16 articles that have none, six runs each | 0 of 96 | 28 of 96 | 1 of 96 |
 | Right answers in our full test, out of 144 | 107 to 113, six runs | not run | 107 to 114, five runs |
 
-*"Always-on edit" removes a direction measured the same way, on the same model, from every token.*
+*The first three rows were measured on December 25, 2026 on an RTX 5090. The middle column uses the same directions, layers and strength, applied to every token. The 16 articles are the ones where the unchanged model returned an empty list all six times.*
 
-With the switch on, all 104 new questions about whether something is or isn't in a text came out right, and speed did not change. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
+Speed did not change. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well, so that simple check does not catch the problem. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
 
 Not refusing doesn't make an answer correct. On sensitive history it named the wrong official for one event and the wrong year for another. Check anything that matters. You are responsible for what you do with it.
 
