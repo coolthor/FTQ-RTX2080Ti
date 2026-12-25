@@ -330,6 +330,22 @@ All rows use our engine, so this compares the two files and not the two engines.
 
 MTP 1 is the setting we recommend. The draft model is fastest for a single request, but it varies a lot with the text: JSON ran at 440 tokens per second with up to 4 guesses, and Chinese prose at 151, which is slower than with MTP 1. With four requests at once it is about a third of the speed.
 
+That drop comes from `--spec-draft-p-min 0.5`, not from the draft model. With a non-zero threshold, each request stops guessing at a different point, and this engine can only batch requests with the same number of new tokens into one pass. So one round turns into several passes over the whole model: 85 to 90 ms instead of 23 to 25. Set the threshold to 0 and every request guesses the same number of tokens:
+
+```
+-md Qwen4-35B-A3B-DFlash2-Q8_0.gguf -ngld 99 --spec-type draft-dflash2 --spec-draft-n-max 3 --spec-draft-p-min 0
+```
+
+A later run on the same day, with about 12 GB of VRAM used by other workloads on the card:
+
+| Tokens per second | One request | Four requests, total |
+|---|---|---|
+| MTP 1 | 213 | 316–344 |
+| Draft model, up to 3, threshold 0 | 246 | 320–340 |
+| Draft model, up to 4, threshold 0 | 270 | 270–304 |
+
+On the RTX 2080 Ti, the same change (up to 3 guesses, threshold 0) helps a single request a little (103 vs. 95.5 with MTP 1) and costs a little with four at once (144–148 vs. 152–157), so we stick with MTP 1 there.
+
 Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
 
 ## Not tested
