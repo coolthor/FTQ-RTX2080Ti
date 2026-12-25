@@ -1,215 +1,126 @@
-> ### Restomod 2080 Ti
->
-> A restomod is an old car that keeps its body and gets a modern engine. This repo does the same for one graphics card, the RTX 2080 Ti with its memory modded to 22 GB. The card stays as it is, and we rework the inference engine so that new language models run well on it. It used to be called `FTQ-RTX2080Ti`, and old links still work.
->
-> **It is an unofficial fork of FTQ (Flexible Trellis Quantization), and all credit for FTQ goes to its author, [Feiteng Li](https://github.com/lifeiteng): <https://github.com/lifeiteng/FTQ>.** The format, the encoder, the kernels and everything on `main` are the original author's work, licensed under AGPL-3.0-only (see [LICENSE](LICENSE), [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md)). If FTQ is useful to you, please star and [cite](CITATION.cff) the original project. This fork is not affiliated with or endorsed by the author.
->
-> What we have changed so far (December 2026, branch `rtx2080ti`, on top of upstream `dc476305`):
->
-> - **RTX 20-series port.** Upstream's fast path uses matrix-core instructions that need `sm_80` or newer (RTX 30 cards are `sm_86`), so a 2080 Ti falls back to the slower scalar path. We build the same blocks from the smaller instructions the 20 series has.
-> - **Accuracy fix.** In the half-precision path, expert layers stored at a rate without a dedicated kernel came out as all zeros. The first layer of the 10 GiB Qwen4 model we tested is one of them, and short prompts trigger it even with default settings. We added a test that covers it.
-> - **Faster llama.cpp setup (optional).** A patch, plus a script that rewrites the dense layers in llama.cpp's own 8-bit type. On our card four requests at once go from about 114 to about 148 tokens per second in total, and one request from 66 to 76. Guessing ahead raises the single request to 95 with the model's built-in MTP layer, or 108 with a separate draft model. It needs more than 11 GB of VRAM.
-> - **Build fixes.** A `linux-x64-cuda-turing` preset, and a missing `#include <cstdio>` in four files.
->
-> Setup, measurements and known limits: [docs/RTX20.md](docs/RTX20.md). Everything below this box is the original README.
+# Restomod 2080 Ti
 
-# FTQ — Flexible Trellis Quantization
+A restomod is an old car that keeps its body and gets a modern engine. This project does that for one graphics card: the RTX 2080 Ti from 2018, with its memory modded to 22 GB. The card stays as it is. We rework the inference engine until a current 35B model runs well on it, with images, tool calls and a 262,144-token context.
 
-[![C11 ABI](https://img.shields.io/badge/ABI-C11_stable-2563eb)](#platform--integration-matrix)
-[![License](https://img.shields.io/badge/License-AGPL--3.0--only_%7C_Commercial-0d9488)](#license)
+The same code and the same files also run on an RTX 5090.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ftq-dark.png">
-    <img src="docs/assets/ftq-light.png" width="680" alt="FTQ — Flexible Trellis Quantization, 1–8 bpw in 0.125 bpw steps">
-  </picture>
-</p>
+| Swift Qwen4-35B-A3B, 262,144 tokens of context | RTX 2080 Ti 22 GB | RTX 5090 |
+|---|---:|---:|
+| Generation, one request | 93–97 tok/s | 219 tok/s |
+| Generation, four requests at once, total | 151–160 tok/s | 319–373 tok/s |
+| Time to read a 31,500-token prompt | 13.6 s | 3.1 s |
+| Time to read a 126,600-token prompt | 62 s | 13 s |
+| Time to read a 254,400-token prompt | 145 s | 30 s |
+| VRAM, image encoder included | 18.4 GiB | 19.0 GiB |
 
-Fine-grained **1.000 – 8.000 bpw** trellis quantization for LLMs and diffusion transformers — **57 bitrates in `0.125 bpw` steps**, per-row mixed precision, and native CPU, Apple Metal, and NVIDIA CUDA kernels behind a stable C11 ABI.
+*Both cards ran the command in [Quick start](#quick-start) on December 25, 2026, with the refusal switch on, which doesn't change the speed. The 2080 Ti had a 200 W power limit. The speed for one request is the average over 12 prompts in English, Chinese and code.*
 
-FTQ originated as a quantization format developed for [**ccv**](https://github.com/liuliu/ccv) to power [**Draw Things**](https://drawthings.ai/) and [**Local Code**](https://getlocalcode.app/), and has since been iterated on and optimized into this standalone repository.
+## Whose work this is
 
-[Benchmarks](#quality--compression) · [Why FTQ?](#why-ftq) · [Inference](#inference-engine-support) · [Hugging Face](https://huggingface.co/collections/FIT17/ftq) · [Quick Start](#quick-start) · [Platforms](#platform--integration-matrix) · [Docs](#documentation) · [License](#license)
+Most of what makes this possible was built by other people, and we changed the parts that didn't suit our card.
 
----
+- **[FTQ](https://github.com/lifeiteng/FTQ) by [Feiteng Li](https://github.com/lifeiteng)** is the compression format, the encoder, the GPU kernels, and the 10 GiB model we started from. This repo is an unofficial fork of it, not affiliated with or endorsed by the author. If you find any of this useful, please star and [cite](CITATION.cff) the original. The original README is in [README.FTQ.md](README.FTQ.md).
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** is the server underneath, through the author's [`ftq` branch](https://github.com/lifeiteng/llama.cpp/tree/ftq).
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** is by the Qwen team, and **[Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B)**, the version that thinks in fewer tokens, is by UkisAI.
+- **[sankerXD](https://github.com/sankerXD)** wrote the [pull request](https://github.com/ggml-org/llama.cpp/pull/35643) our small-batch path is based on.
 
-## Why FTQ?
+## Quick start
 
-**How many bitrates fit a row of 1,152 weights?** FTQ supports all **57** payload rates. Of the 17 GGUF types tested here, four fit that width natively. They offer **three** storage costs because Q4_0 and IQ4_NL both use 4.5 bpw. At 2,048 weights per row, those 17 types offer 13 distinct rates.
+You need Linux or WSL2, an NVIDIA card with about 19 GiB of free VRAM, about 12 GB of free system memory, 30 GB of disk, CMake, and the CUDA toolkit. We used CUDA 12.4 on the 2080 Ti and 12.8 on the 5090. CUDA 12.4 accepts GCC up to 13, and 12.8 up to 14. If your default is newer, install an older one and run, for example, `export CC=gcc-13 CXX=g++-13 CUDAHOSTCXX=g++-13` first.
 
-- **Mixed precision within a tensor** · Choose a different rate for each 16-row tile band. For example, use 2.000, 2.375 and 3.500 bpw in the same weight matrix.
-- **Encoder inputs** · The PyTorch encoder accepts FP32, FP16, BF16, FP8, MXFP4 and NVFP4. FTQ stores weights using INT8 or FP16 codebooks with 512 or 1,024 entries and FP16 or FP32 row scales.
-- **Weight reconstruction**: [Compare FTQ with native GGUF types](#quality--compression) at their effective storage costs, including per-row scales. Types that require fallback are excluded.
-- **Native Irregular Tensor Shapes**: `16×16` tiles support any multiple of `16` (and `128` with FWHT-128), avoiding the `QK_K=256` format fallbacks that bloat GGUF on shapes such as `K=1152`.
-- **Direct Compressed Inference & Open Container**: Native **NEON / AVX2 / AVX-512**, **Apple Metal**, and **NVIDIA CUDA** (plus `W8A8` Tensor Core prefill), packaged as CRC-checked `.ftq` blobs or mmap-friendly **HuggingFace Safetensors v1**.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bitrates-coverage-dark.svg">
-  <img alt="57 FTQ payload rates from 1 to 8 bpw and measured storage costs for GGUF IQ, K and legacy types on Qwen4." src="docs/assets/bitrates-coverage-light.svg" width="100%">
-</picture>
-
----
-
-## Quality & Compression
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality-mse-bpw-dark.svg">
-  <img alt="Qwen4-35B-A3B real-weight NMSE versus effective bits per weight across 4 FTQ FWHT-128 rotation modes and 17 native GGUF types (full model and dense projections)" src="docs/assets/quality-mse-bpw-light.svg" width="100%">
-</picture>
-
-<!-- quality-summary -->
-The [Qwen4-35B-A3B real-weight benchmark](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) measures **13 FTQ rates across 4 FWHT-128 rotation modes** (`no rot`, `rot_out`, `rot_in`, `rot_in+out`) and **17 native GGUF types** on real BF16 checkpoint weights (L19/L20 dense projections and L0/L20/L39 MoE experts) using 32 refinement passes.
-<!-- /quality-summary -->
-
-The horizontal axis includes scales, rotation metadata, and block overhead. The vertical axis shows **normalized mean squared error (NMSE)** on a logarithmic scale (lower is better). The left panel weights all projections by the full `Qwen4-35B-A3B` core schedule (`95.8%` routed MoE experts); the right panel isolates the dense projections (Attention, DeltaNet, and Shared Expert) where channel outliers dominate. Each GGUF marker shows a native type at its own storage cost.
-
----
-
-## Inference Performance
-
-Each row shows the measured storage cost and latency of one native format. These synthetic core-layer graphs use the earlier **two-pass** encoder and are scaled to each model’s layer schedule. Timings are in milliseconds. End-to-end generation speed depends on the full model and runtime.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-dark.svg">
-  <img alt="Qwen4 core-layer timings on RTX 4090 and M5 Ultra, with historical PRO 6000 results" src="docs/assets/speedup-vs-gguf-light.svg" width="100%">
-</picture>
-
-**Timing scope.** Decode uses M=1. Prefill uses M=512 and has timing data only. Both Metal runs are shown to make run-to-run variation visible.
-
-<details>
-<summary>Inkling-2-Mini · 13 FTQ rates and 4 native GGUF types</summary>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-vs-gguf-inkling2-dark.svg">
-  <img alt="Inkling-2-Mini timings for 13 FTQ rates and 4 native GGUF types" src="docs/assets/speedup-vs-gguf-inkling2-light.svg" width="100%">
-</picture>
-
-</details>
-
-[Raw results and methodology](benchmarks/README.md#recorded-baseline-snapshot-readme-charts) · FTQ `a0729ae` · llama.cpp `e5832c6df` · 256 MiB cold cache · minimum of 20 iterations. The PRO 6000 column uses an older build and 10 iterations.
-
----
-
-## Inference Engine Support
-
-We maintain the [**`ftq` branch of llama.cpp**](https://github.com/lifeiteng/llama.cpp/tree/ftq) to run FTQ-quantized GGUF models on CPU, Apple Metal, and NVIDIA CUDA. The branch adds the FTQ tensor type and fused operations for inference.
-
-We plan to support more inference engines and work with their maintainers to make FTQ an officially supported format. We expect upstream adoption in `llama.cpp` to be particularly challenging, so we will continue to maintain our dedicated branch.
-
-### Build llama-server
-
-From the root of this FTQ checkout, clone the fork alongside it and point CMake at the local FTQ sources. For NVIDIA GPUs, add `-DGGML_CUDA=ON` to the configure command.
+**1. Build the engine**
 
 ```bash
-git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp.git ../llama-ftq
-cmake -S ../llama-ftq -B ../llama-ftq/build -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD"
-cmake --build ../llama-ftq/build --target llama-server -j 4
+git clone https://github.com/coolthor/restomod-2080ti
+git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp
+cd llama.cpp
+git checkout 4e8364014
+git apply ../restomod-2080ti/tools/rtx20/llama.cpp-4e8364014.patch
+
+# CMAKE_CUDA_ARCHITECTURES: 75 for RTX 20 series, 120 for RTX 50 series
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
+  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD/../restomod-2080ti"
+cmake --build build --target llama-server -j 8
 ```
 
-### FTQ Models on Hugging Face
+If the build stops in `amxtileintrin.h`, add `-DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRIN_H_INCLUDED` to the first `cmake` command. We needed that with CUDA 12.4 and GCC 13.
 
-[Browse the FTQ collection on Hugging Face](https://huggingface.co/collections/FIT17/ftq). Each model card provides download links and launch instructions for the supported inference engine.
-
-| Model | Files | Inference notes |
-| :--- | :--- | :--- |
-| [Qwen4-35B-A3B](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF) | [FTQ GGUF](https://huggingface.co/FIT17/Qwen4-35B-A3B-FTQ-GGUF/tree/main) | Load the main GGUF with `-m` and the n-gram file with `--ple`. For image input, add `--mmproj`. |
-
----
-
-## Native Support for Irregular Tensor Shapes
-
-**Why does a row of 1,152 weights matter?** Each row of Inkling-2-Mini’s `experts.w2` must contain a whole number of quantization blocks.
-
-| Format | How one row splits | Native support |
-| --- | --- | --- |
-| FTQ · 16 columns per tile | 1,152 = 72 × 16 | All 57 rates fit |
-| 13 of the 17 tested GGUF types · 256 weights per block | 1,152 = 4 × 256 **+ 128 left over** | Unsupported at this width |
-| Q4_0, IQ4_NL, Q5_0, Q8_0 · 32 weights per block | 1,152 = 36 × 32 | All four fit |
-
-For the 13 unsupported types, llama.cpp substitutes another type on this projection. This changes the storage cost. We exclude those substitutions from both quality and timing charts.
-
-<details>
-<summary>Which GGUF types require a fallback at K=1152?</summary>
-
-<!-- irregular-table -->
-| Requested GGUF type | Native at `K=1152` | llama.cpp fallback | Fallback bpw on this tensor |
-| :--- | :--- | :--- | ---: |
-| `IQ1_M`, `IQ1_S`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ3_S`, `IQ3_XXS`, `IQ4_XS` | Unsupported | `IQ4_NL` | 4.500 |
-| `Q2_K`, `Q3_K` | Unsupported | `Q4_0` | 4.500 |
-| `Q4_K` | Unsupported | `Q5_0` | 5.500 |
-| `Q5_K` | Unsupported | `Q5_1` | 6.000 |
-| `Q6_K` | Unsupported | `Q8_0` | 8.500 |
-<!-- /irregular-table -->
-
-</details>
-
----
-
-## Quick Start
-
-FTQ defaults to **32 refinement passes** during offline encoding. Use `refine_iters=2` with `ftq.encode` or `ftq.encode_torch` for the previous, faster two-pass setting. See [encoder options](docs/API.md#scale-and-fine-step-refinement) for C, C++ and Rust.
+**2. Get the model** (24 GB in four files; Ollama, LM Studio and stock llama.cpp can't open them)
 
 ```bash
-# 1. Build (presets: macos-arm64 | linux-x64 | linux-x64-cuda | windows-msvc-cuda)
-# CUDA requires compute capability >= 5.3 (__hfma2) and defaults to -DFTQ_CUDA_LINEINFO=OFF
-# for smaller binaries; pass -DFTQ_CUDA_LINEINFO=ON when profiling with Nsight Compute.
-# On CUDA >= 12.8, pass -DFTQ_CUDA_COMPRESSION_MODE=size (default: speed) for ZSTD-compressed
-# fatbinaries (smaller libs; requires an NVIDIA driver supporting CUDA 12.4+).
-cmake --preset macos-arm64
-cmake --build --preset macos-arm64 -j 4
-./build/macos-arm64/ftq-cli info
-
-# 2. Install Python runtime (+ optional PyTorch >= 2.10 Triton/MPS GPU encoder)
-pip install ./bindings/python              # or: pip install "./bindings/python[torch]"
-export FTQ_LIB_PATH=$PWD/build/macos-arm64/libftq.dylib
+pip install -U huggingface_hub
+hf download coolthor/Swift-Qwen4-35B-A3B-Restomod-FTQ-GGUF --include "*.gguf" --local-dir models
+hf download FIT17/Qwen4-35B-A3B-FTQ-GGUF ngram-Qwen4-35B-A3B-IQ4_NL.gguf mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir models
 ```
 
-```python
-import numpy as np, ftq
+**3. Run it**
 
-W = np.random.randn(128, 256).astype(np.float32)
-t = ftq.encode(W, bpw=4.0, pool=ftq.ThreadPool(4))  # hadamard=True enables FWHT-128
-y = t.gemv(np.random.randn(256).astype(np.float32))
-
-# Container I/O via HuggingFace Safetensors v1 (zero-copy mmap reader)
-w = ftq.SafetensorsWriter(); w.add_tensor("proj.weight", t); w.write("model.safetensors")
-with ftq.open_reader("model.safetensors") as r:
-    t2 = r.get_tensor("proj.weight")
+```bash
+build/bin/llama-server -m models/Swift-Qwen4-35B-A3B-FTQ-Q8dense.gguf \
+  --ple models/ngram-Qwen4-35B-A3B-IQ4_NL.gguf -lzm off \
+  --mmproj models/mmproj-Qwen4-35B-A3B-BF16.gguf --image-max-tokens 1024 \
+  -ngl 99 -np 4 -c 262144 -kvu -ctk q8_0 -ctv q8_0 -ub 2048 \
+  --spec-type draft-mtp --spec-draft-n-max 1 -bs --jinja --port 8080
 ```
 
-<details>
-<summary>Linux / Windows build presets, C++17 & Rust examples</summary>
+Open <http://127.0.0.1:8080>, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Four requests can run at once and share the 262,144 tokens.
 
-- **Linux CPU / CUDA**: `cmake --preset linux-x64-cuda && cmake --build --preset linux-x64-cuda -j 4 && ctest --preset linux-x64-cuda`
-- **Windows MSVC + CUDA**: `cmake --preset windows-msvc-cuda && cmake --build --preset windows-msvc-cuda -j 4`
-- **C11 / C++17 & Rust**: see [docs/API.md](docs/API.md) and [`bindings/rust`](bindings/rust/Cargo.toml).
-- **Security note**: when loading untrusted custom-quantized `3.0–5.375 bpw` blobs, configure with `-DFTQ_VERIFY_I8_OVERFLOW=ON` (see [docs/FORMAT.md](docs/FORMAT.md)).
+`--ple` loads the model's n-gram table, a lookup table that stays in system memory. The two `--spec` flags let the model guess one token ahead with a small layer of its own (MTP). That makes it faster, and the answers scored the same in our tests.
 
-</details>
+## Optional switch for fewer refusals
 
----
+The model refuses some ordinary questions. To lower that, set one variable before starting the server. The file it points to came with step 2.
 
-## Platform & Integration Matrix
+```bash
+export LLAMA_OUTPUT_CAP=models/refusal-cap.gguf
+```
 
-| Backend / Binding | Key Capabilities | Status |
-| :--- | :--- | :--- |
-| **CPU** (ARM64 NEON, x86 AVX2 / AVX-512) | Encode (`FAST`/`BALANCED`/`EXACT`), F32/F16 GEMV/GEMM, runtime ISA dispatch | Production |
-| **Apple Metal** (`macOS arm64` / M-series) | Decode GEMV, Prefill GEMM (`F16` + M5 `W8A8`), MoE grouped GEMM, zero-copy buffer | Production |
-| **NVIDIA CUDA** (Ampere / Ada / Blackwell `sm_120`) | Decode GEMV, Prefill (`F16` + `W8A8` Tensor Core), MoE + fused epilogues (`bias`, GLU) | Production |
-| **Python / PyTorch & Rust** | NumPy + Safetensors I/O, PyTorch Triton/MPS GPU encoder + `FTQLinear`, Rust crate | Production |
-| **Inference Engine Integrations** | Full GGUF type (`202`) + fused graphs in `llama.cpp` ([`ftq` branch](https://github.com/lifeiteng/llama.cpp/tree/ftq)); zero-copy C/CUDA/Metal device APIs ready for vLLM, SGLang, TensorRT-LLM, MLX, Candle | `llama.cpp` verified; C APIs for external engines |
+The model file does not change. Leave the variable out and you have the normal model back.
 
----
+Common ways to uncensor a model change its state on every token. When we tried that, the model also got worse at saying "that isn't in the text" and started making answers up. This file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
 
-## Documentation
+| | Switch off | Always-on edit | This switch |
+|---|---:|---:|---:|
+| Refused, out of 24 often-refused questions | 10 | 0 | 0 |
+| Right answers in data extraction, out of 25, three runs | 19, 20, 20 | 16, 13, 17 | 18, 20, 20 |
+| Right answers in our full test, out of 144 | 107 to 113, six runs | not run | 107 to 114, five runs |
 
-- [benchmarks/README.md](benchmarks/README.md) — Benchmark methodology, metric formulas, raw results ([`benchmarks/results/`](benchmarks/results/)), and reproduction scripts.
-- [docs/FORMAT.md](docs/FORMAT.md) — Bit-exact `.ftq` wire layout, tail-biting ring, plane-major fine bits, FWHT-128, and Safetensors v1 schema.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware co-design and multi-language architecture overview.
-- [docs/API.md](docs/API.md) — C11, C++17, Metal, CUDA, Python, and Rust API reference.
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [CLA.md](CLA.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md).
+*"Always-on edit" removes a direction measured the same way, on the same model, from every token.*
+
+With the switch on, all 104 new questions about whether something is or isn't in a text came out right, and speed did not change. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
+
+Not refusing doesn't make an answer correct. On sensitive history it named the wrong official for one event and the wrong year for another. Check anything that matters. You are responsible for what you do with it.
+
+It works only with this exact model file. The directions and limits have to be measured again for any other model, or for the same model compressed differently.
+
+## What we changed
+
+- **Tensor cores on the RTX 20 series.** FTQ's fast path needs instructions that arrived with the 30 series. We build the same operations out of the smaller ones a 2080 Ti has.
+- **A bug that zeroed an expert layer.** One path returned zeros for layers stored at certain bit rates and still reported success. In this model it hit the first layer. It's fixed, with a test that covers it.
+- **Dense layers in 8-bit.** Every token passes through all of them, and llama.cpp's own 8-bit kernels run them faster. The values come from the author's file, so this makes them faster, not more accurate. The expert layers, which are most of the file, keep the author's compression. We did this for the 2080 Ti, and it helps the 5090 as well: with the same engine, one request writes at 219 tokens per second, compared with 139 for the original file at its best setting.
+- **Guessing ahead without the overhead.** The engine keeps one compute graph per batch shape, checks 2 to 8 tokens at a time on the tensor cores, and leaves repetition penalties on the GPU.
+- **Load balancer support.** It accepts the thinking controls and returns the error codes that balancers written for vLLM expect.
+- **The refusal switch** described above.
+
+See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measured it, and what went wrong along the way.
+
+## Which cards work
+
+| Card | Status |
+|---|---|
+| RTX 2080 Ti 22 GB (modded) | Tested. This is the card we build for, and our own server runs this version. |
+| RTX 5090 | Tested with the commands above, built from a clean download |
+| 11 GB cards, including a stock 2080 Ti | This setup won't fit. A slower one with the author's original file might, but we haven't tried it. See [docs/RTX20.md](docs/RTX20.md#not-tested). |
+| Everything else | Not tested. 24 GB cards from the 30 and 40 series have the memory for it. Set their architecture number in step 1: 86 or 89. |
+
+## Good to know
+
+- **For one user on a 2080 Ti, [Strata](https://github.com/Niko1221/Strata) is faster**: 129 tokens per second in our test, with a larger 4-bit file of a related model. This engine is ahead when several requests arrive together: 151 to 160 in total, compared with about 120. It also uses less memory.
+- **If your card has 24 GB or more**, an ordinary 4-bit file of the same base model (about 20 GB) also fits and is less compressed. This one leaves more room for context and for several requests at once.
+- **Don't count on it to find everything in a long text.** We hid six records and six near-identical decoys in each prompt. It found 27 of 36 at 63,500 tokens and 33 of 36 at 127,000.
+- This is a heavily compressed model: the expert layers, 92% of its weights, are stored at about 2.1 bits each. In our tests it did well at classification, scoring, extraction and rewriting. It fails most of our long, strict translation tasks, and it sometimes mixes simplified characters into Traditional Chinese.
+- There are no prebuilt binaries yet.
 
 ## License
 
-Dual-licensed under **GNU AGPL-3.0-only** (with [NOTICE](NOTICE)) or a **Commercial License**. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
+The engine code is AGPL-3.0-only with the author's attribution term, or commercial from the author; see [LICENSE](LICENSE), [NOTICE](NOTICE) and [LICENSING.md](LICENSING.md). If you let others use a modified version over a network, the AGPL asks you to offer them its source. The model files are Apache 2.0.

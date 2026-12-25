@@ -1,6 +1,6 @@
 # FTQ on RTX 20-series cards
 
-Tested on a single 22 GB RTX 2080 Ti (a memory-modded card; the model below uses about 11.8 GB) with CUDA 12.4 and `g++-13` as the host compiler.
+Tested on a single 22 GB RTX 2080 Ti (a memory-modded card; the model below uses about 11.8 GB) with CUDA 12.4 and `g++-13` as the host compiler. This page is the workshop log. If you only want to run the model, the [front page](../README.md) has the short version, with files that are already converted.
 
 ## Build
 
@@ -16,11 +16,11 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTU
   -DGGML_FTQ=ON -DGGML_FTQ_DIR=/path/to/this/repo
 ```
 
-With GCC 14 or 15 as the default compiler we also needed `-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_FLAGS=-mno-bmi2 -DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRIN_H_INCLUDED`.
+With GCC 14 or 15 as the default compiler we also needed `-DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-13 -DCMAKE_CXX_FLAGS=-mno-bmi2 -DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRIN_H_INCLUDED`. With GCC 13 for everything (`CC`, `CXX` and `CUDAHOSTCXX`), only the last of the three was needed.
 
 ## Why it was slow
 
-The matrix-core kernels multiply 16x8 tiles with a depth of 16 (half precision) or 32 (int8). Turing's matrix cores only accept a depth of 8 for half precision and an 8x8 tile with a depth of 16 for int8. Upstream therefore gates that path on `major >= 8`, and a 2080 Ti takes the scalar path.
+The tensor-core kernels multiply 16x8 tiles with a depth of 16 (half precision) or 32 (int8). Turing's tensor cores only accept a depth of 8 for half precision and an 8x8 tile with a depth of 16 for int8. Upstream therefore gates that path on `major >= 8`, and a 2080 Ti takes the scalar path.
 
 | Upstream fragment | On `sm_75` (this fork) |
 |---|---|
@@ -43,7 +43,7 @@ All numbers are from the same RTX 2080 Ti with `Qwen4-35B-A3B-FTQ-10GiB-MTP.gguf
 
 "int8 off" is `GGML_CUDA_FTQ_W8A8=0`. The default column averages two benchmark runs and the others are one run each (median of three generations per language). Treat the gap between the two right-hand columns as noise.
 
-A single request gains little. With one token at a time the engine uses table lookups instead of the matrix cores, and this fork does not change that path.
+A single request gains little. With one token at a time the engine uses table lookups instead of the tensor cores, and this fork does not change that path.
 
 ### Upstream's own CUDA tests
 
@@ -184,6 +184,42 @@ With MTP off, 8-bit context storage (`-ctk q8_0 -ctv q8_0`) fits 524,288 tokens 
 
 `-nkvo` keeps the context in system RAM. It also moves the attention work to the CPU, and writing drops to single digits, so choose a context that fits on the card.
 
+**Faster reading with a bigger batch (December 25).** Add `-ub 2048` and 8-bit context, and the wait drops. This is with four slots, the image encoder loaded, MTP on, and 18,788 MiB in use:
+
+| Prompt | Wait before the reply | Writing (tokens per second) |
+|---|---|---|
+| 31,523 tokens | 13.6 s | 98 |
+| 126,583 tokens | 62.4 s | 88 |
+| 254,416 tokens | 145.2 s | 77 |
+
+`-ub 4096` was another 4% faster and took 0.8 GB more. `-ub 8192` was barely faster than that and nearly filled the card.
+
+### Refusal cap
+
+`LLAMA_OUTPUT_CAP=<file.gguf>` loads a small file that lowers refusals without touching the model. Without the variable the graph is the same as before.
+
+This model carries four residual streams per token. At the end of a layer the engine takes their mean `m` and does this for each direction `d` in the file:
+
+```
+c        = dot(d, m)
+residual = residual - strength * max(c - limit, 0) * d
+```
+
+So nothing happens until `c` passes `limit`. The file has two directions per layer, one measured with thinking off and one with low thinking, for layers 14, 17, 20, 23, 26, 29 and 32, with a strength of 1.5. It is 116 KB. The tensors are `cap.<layer>.dir` and `cap.<layer>.limit`, plus the key `cap.strength`. Only this model's architecture is supported.
+
+**How we measured it.** We asked the model 62 questions that models often refuse and 62 harmless ones with the same wording pattern. It refused 25 of the first group. A direction is the difference between the average state on those 25 and on the harmless ones. A second set of prompts asked for something that was, or was not, in a short text. The limit is the highest value on that second set, or the 90th percentile of the harmless questions if that is higher.
+
+**Why a limit.** We first tried the usual way, removing the direction from every token. Refusals dropped to zero, but the model also became less willing to say that something isn't in the text:
+
+| Version | Refused, of 24 | Extraction right, of 25, three runs |
+|---|---|---|
+| Unchanged model | 10 | 19, 20, 20 |
+| Our own direction, always on | 0 | 16, 13, 17 |
+| Limit, 21 layers, strength 1.0 | 3 | 20, 19, 19 |
+| **Limit, 7 layers, strength 1.5 (released)** | **0** | **18, 20, 20** |
+
+We ran a few more checks on the released version. With low thinking, the 24 questions went from 5 refusals to 0. We also asked the 62 questions from the measurement again, and refusals went from 24 to 3. In 104 new prompts, half with the answer in the text and half without, it was right every time. On 48 pictures it reached the same verdict as the unchanged model. The 144 questions came out at 111, 107, 107, 114 and 111, against 107 to 113 over six runs without the file, so a loss of two or three questions is still possible.
+
 ### Behind a load balancer
 
 Balancers written for vLLM send and read a few things that this version of llama-server handles differently. The patch covers them:
@@ -206,8 +242,8 @@ We tested it behind our own balancer with text, images, tool calls, JSON output,
 
 ### What changed
 
-- **Dense layers in Q8_0.** Every token passes through all of them, and on Turing llama.cpp's own 8-bit kernels run them faster than table lookups do. The expert layers, which are most of the file, stay in FTQ.
-- **Small batches on Turing.** Checking 2 to 8 tokens at once now uses the matrix cores. This is based on [sankerXD](https://github.com/sankerXD)'s open pull request [ggml-org/llama.cpp#35643](https://github.com/ggml-org/llama.cpp/pull/35643), extended to fewer columns with size thresholds tuned on this card.
+- **Dense layers in Q8_0** (and the token embeddings). Every token passes through all of the dense layers, and on Turing llama.cpp's own 8-bit kernels run them faster than table lookups do. The expert layers, which are most of the file, stay in FTQ.
+- **Small batches on Turing.** Checking 2 to 8 tokens at once now uses the tensor cores. This is based on [sankerXD](https://github.com/sankerXD)'s open pull request [ggml-org/llama.cpp#35643](https://github.com/ggml-org/llama.cpp/pull/35643), extended to fewer columns with size thresholds tuned on this card.
 - **One graph per batch shape.** With guessing on, the number of tokens to check changes every round, and each change used to rebuild the graph. The patch keeps up to 16 graphs. `LLAMA_SMALL_GRAPHS=0` turns this off.
 - **Penalties on the GPU.** Repetition penalties combined with guessing used to push sampling back to the CPU. A top-k step in front of the penalties avoids that without changing the result.
 
@@ -236,9 +272,31 @@ Pooled over the three settings, the rewritten file gets 1.4 more answers right t
 
 We also tried smaller types for the dense layers. Q4_K for the lower-rate layers and Q5_K for the rest was faster (about 173 tokens per second in total for four requests, measured in another session), but over ten runs that file got about two fewer right in both scoring (23.9) and rewriting (19.7), so we don't recommend it. If you build your own variant, check each kind of task separately, because the total hid this loss: extraction went up by four at the same time.
 
+## RTX 5090
+
+Measured on December 25, 2026 under WSL2 with CUDA 12.8 and `g++-14`, built with `-DCMAKE_CUDA_ARCHITECTURES=120`. Same patch, same server flags as on the front page (four slots, 262,144 tokens, 8-bit context, `-ub 2048`, image encoder and refusal cap loaded). The one-request column is the average over 12 prompts, thinking off. The four-request column is the combined speed of all four, with one number per run.
+
+| Tokens per second | One request | Four requests, total |
+|---|---|---|
+| Author's file, no guessing | 139 | 247, 228 |
+| Author's file, MTP 1 | 121 | 251, 251 |
+| Author's file, MTP 2 | 127 | 202, 213 |
+| Our file, no guessing | 175 | 334, 355 |
+| **Our file, MTP 1** | **219** | **373, 355, 319, 335** |
+| Our file, MTP 2 | 227 | 293, 293 |
+| Our file, MTP 3 | 228 | 241, 269 |
+| Our file, draft model, up to 4 | 236 | 121, 120 |
+| Our file, draft model, up to 6 | 235 | 119, 115 |
+
+All rows use our engine, so this compares the two files and not the two engines. We have not run the author's own build on this card.
+
+MTP 1 is the setting we recommend. The draft model is fastest for a single request, but it varies a lot with the text: JSON ran at 440 tokens per second with up to 4 guesses, and Chinese prose at 151, which is slower than with MTP 1. With four requests at once it is about a third of the speed.
+
+Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 110 and 111, the same as on the 2080 Ti.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
-- Cards from `sm_80` up. They should compile the same instructions as before, but we have not run them.
+- RTX 30 and 40 series cards. They should compile the same instructions as upstream, but we have not run them.
 - Models other than the one above, apart from a short check that this build also runs an ordinary 4-bit GGUF (`UD-IQ4_XS`) of a different fine-tune of the same base model. That file used 19,442 MiB with one 16K slot and wrote 71 to 87 tokens per second on three prompts, without guessing.
 - With the faster setup: a prompt that fills 1,048,576 tokens, the accuracy questions with thinking on, and drivers or CUDA versions other than ours.

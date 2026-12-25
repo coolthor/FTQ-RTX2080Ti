@@ -32,7 +32,7 @@ Concise benchmark suite comparing FTQ against GGUF quantization formats at their
 Regenerate both themes and refresh the quality figures in the main README.
 
 ```bash
-python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets --update-readme README.md
+python3 benchmarks/generate_charts.py --results-dir benchmarks/results --out-dir docs/assets --update-readme README.FTQ.md
 ```
 
 ## Build

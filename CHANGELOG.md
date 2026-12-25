@@ -4,6 +4,11 @@ All notable changes to **FTQ (Flexible Trellis Quantization)** are documented in
 
 ## [Unreleased]
 
+### Restomod 2080 Ti (this fork)
+- Added `LLAMA_OUTPUT_CAP`: a small separate file that lowers refusals, switched on with one variable. See [docs/RTX20.md](docs/RTX20.md#refusal-cap).
+- Added ready-made model files on Hugging Face, and a new front page with the commands for them. The original README moved to [README.FTQ.md](README.FTQ.md).
+- Tested on an RTX 5090.
+
 ### Changed
 - **Public API naming (source- and link-breaking, no aliases; numeric values and struct layouts are unchanged, but the five renamed functions are new exported symbols, so callers must be recompiled and relinked)**:
   - Status codes: `FTQ_E_*` → `FTQ_ERROR_*` (e.g. `FTQ_ERROR_INVALID_ARG`, `FTQ_ERROR_UNSUPPORTED`).
