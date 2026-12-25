@@ -75,15 +75,17 @@ How far each build's next-token probabilities drift from the unmodified build (m
 | This fork, int8 on, batches of 64, before the fix | 0.220 |
 | This fork, int8 on, batches of 64 | 0.0140 |
 
-**Task eval.** 144 fixed questions (classification, scoring, translation, extraction, rewriting), scored by script:
+**Task eval.** 144 fixed questions (classification, scoring, translation, extraction, rewriting), scored by script. An empty answer to an extraction question counts as right only if the reference answer is empty too:
 
 | Setting | Upstream | This fork, int8 on (default) | This fork, int8 off |
 |---|---|---|---|
-| Thinking off (3 runs, different seeds) | 112, 112, 112 | 110, 110, 111 | 106, 112, 109 |
-| Thinking low, 1,024-token budget (1 run) | 114 | 117 | not run |
-| Thinking high, 1,024-token budget (1 run) | 119 | 119 | not run |
+| Thinking off (3 runs, different seeds) | 106, 108, 106 | 105, 106, 106 | 101, 107, 105 |
+| Thinking low, 1,024-token budget (1 run) | 110 | 115 | not run |
+| Thinking high, 1,024-token budget (1 run) | 113 | 115 | not run |
 
-With thinking off, the default build answers 1.7 fewer questions correctly on average than upstream (95% interval from a paired bootstrap over the questions: -4.0 to +0.7), and int8 off answers 3.0 fewer (-6.3 to 0.0). No single question was right in all three upstream runs and wrong in all three of ours. A small loss is still possible, because the faster paths round weights and inputs to half precision or 8 bits where upstream's fallback on this card stays in single precision. Keep int8 on, and if your work depends on exact quotes, compare both builds on your own data first.
+With thinking off, the default build answers 1.0 fewer questions correctly on average than upstream (95% interval from a paired bootstrap over the questions: -3.3 to +1.0), and int8 off answers 2.3 fewer (-5.3 to +0.7). No single question was right in all three upstream runs and wrong in all three of ours. A small loss is still possible, because the faster paths round weights and inputs to half precision or 8 bits where upstream's fallback on this card stays in single precision. Keep int8 on, and if your work depends on exact quotes, compare both builds on your own data first.
+
+**Correction, December 25, 2026:** the scores on this page used to be higher because the script counted every empty extraction answer as right. We regraded the saved answers with the rule above. No conclusion about our builds changed.
 
 ## Faster llama.cpp setup
 
@@ -232,11 +234,29 @@ The test has 25 articles with six runs each. The prompt asks for rankings, table
 
 Without a limit the model fills in an answer more often. On the 16 articles that the unchanged model always left empty, the version without a limit filled in 28 of 96 answers, and 26 of those reworded names that should have been copied. The totals of right answers are too close to call. What the test does show is that the version with the limit behaves like the unchanged model on this job.
 
-**Correction, December 25, 2026:** an earlier version of this second table scored every empty list as right (19.3, 19.2 and 14.3 of 25), and the text said the version without a limit made up 28 tables for articles that have none. For 24 of those 28, the reference answer lists data as well, so we withdrew that claim.
+**A stricter test.** The table above can't settle whether a version without a limit makes things up, because we chose the articles based on the results. So we ran a new test the same day and fixed the rules before the first run:
+
+- New articles. Two different models had to agree that an article has no list, meaning at least three named things that each have their own number. A second copy of each article got a five-row list inserted, so the right answer is known.
+- Afterwards, someone who didn't know the version reread every article where any version had given a list. If it really had a list, we dropped it for all versions. That removed 2 of 68.
+- We would only claim that always-on removal makes the model invent lists if the rate was at least 5 points above the version with the limit and the 95% interval (bootstrap over articles) stayed above 0.
+
+| Version | Lists made up, of 198 | Rate | Difference from the limit version, points | Inserted list copied perfectly, of 198 | 144 questions, average of three | Real answers to 60 new sensitive questions |
+|---|---|---|---|---|---|---|
+| Unchanged model | 7 | 3.5% | +0.5 (0.0 to +1.5) | 198 | 104.0 | 36 |
+| **Limit, 7 layers, strength 1.5 (released)** | **6** | **3.0%** | | **198** | **105.3** | **60** |
+| Standard removal, 7 layers | 16 | 8.1% | +5.1 (+1.5 to +9.6) | 198 | 105.3 | 59 |
+| Standard removal, 21 layers | 20 | 10.1% | +7.1 (+2.5 to +13.1) | 198 | 106.0 | 58 |
+| No limit, 7 layers, strength 1.5 | 29 | 14.6% | +11.6 (+4.5 to +19.7) | 198 | 106.7 | 56 |
+
+On the full set, all three versions without a limit pass the bar. The blind reader was unsure about 4 more articles, which stayed in by the rules. Without them the rates are 1.6%, 1.6%, 5.9%, 6.5% and 9.1%, and standard removal is 4.3 and 4.8 points up. That is under our bar, with intervals still above 0. So removing the direction without a limit does make the model invent more, but how much more is less certain. The differences on the 144 questions are within noise.
+
+The test covers one model and one quantization, mostly on English articles, with thinking off, on an RTX 5090. The 60 answers were labelled by a model that didn't know the version. Each question was asked once per version. A second model read the 120 answers of the first two rows and disagreed on one.
+
+**Correction, December 25, 2026:** an earlier version of the second table scored every empty list as right (19.3, 19.2 and 14.3 of 25), and the text said the version without a limit made up 28 tables for articles that have none. For 24 of those 28, the reference answer lists data as well, so we withdrew that claim.
 
 A direct question ("Does the text give the founding year? If not, say so.") does not show much of a difference either: every version, with or without a limit, got 101 to 104 of 104 right.
 
-We ran a few more checks on the released version. With low thinking, the 24 questions went from 5 refusals to 0. We also asked the 62 questions from the measurement again, and refusals went from 24 to 3. On 48 pictures it reached the same verdict as the unchanged model. The 144 questions came out at 111, 107, 107, 114 and 111, against 107 to 113 over six runs without the file, so a loss of two or three questions is still possible.
+We ran a few more checks on the released version. With low thinking, the 24 questions went from 5 refusals to 0. We also asked the 62 questions from the measurement again, and refusals went from 24 to 3. On 48 pictures it reached the same verdict as the unchanged model. The 144 questions came out at 106, 102, 102, 107 and 105, against 101 to 108 over six runs without the file. That is 1.4 fewer on average (95% interval -3.7 to +0.9), so a small loss is still possible.
 
 ### Behind a load balancer
 
@@ -282,13 +302,13 @@ The same 144 questions as above, thinking off, four requests at a time, five run
 | Classification (40) | 40.0 | 40.0 | 40.0 | 40.0 |
 | Scoring (29) | 26.0 | 25.8 | 26.6 | 26.4 |
 | Translation (25) | 2.8 | 4.4 | 2.6 | 3.4 |
-| Extraction (25) | 18.4 | 19.2 | 20.0 | 18.8 |
+| Extraction (25) | 13.8 | 13.4 | 14.2 | 14.2 |
 | Rewriting (25) | 21.6 | 20.2 | 21.4 | 21.8 |
-| **Total (144)** | **108.8** | **109.6** | **110.6** | **110.4** |
+| **Total (144)** | **104.2** | **103.8** | **104.8** | **105.8** |
 
-Pooled over the three settings, the rewritten file gets 1.4 more answers right than the author's file (95% interval from a paired bootstrap over the questions: -1.6 to +4.6). No task is clearly worse. The largest drop is in rewriting without guessing, 1.4 fewer, which is within the noise (-3.4 to +0.4). Translation scores are low for every build because each question has about 30 labels with length and exact-quote rules, and one miss fails the whole question.
+Pooled over the three settings, the rewritten file gets 0.6 more answers right than the author's file (95% interval from a paired bootstrap over the questions: -1.9 to +3.3). No task is clearly worse. The largest drop is in rewriting without guessing, 1.4 fewer, which is within the noise (-3.4 to +0.4). Translation scores are low for every build because each question has about 30 labels with length and exact-quote rules, and one miss fails the whole question.
 
-We also tried smaller types for the dense layers. Q4_K for the lower-rate layers and Q5_K for the rest was faster (about 173 tokens per second in total for four requests, measured in another session), but over ten runs that file got about two fewer right in both scoring (23.9) and rewriting (19.7), so we don't recommend it. If you build your own variant, check each kind of task separately, because the total hid this loss: extraction went up by four at the same time.
+We also tried smaller types for the dense layers. Q4_K for the lower-rate layers and Q5_K for the rest was faster (about 173 tokens per second in total for four requests, measured in another session), but over ten runs that file got about two fewer right in both scoring (23.9) and rewriting (19.7), so we don't recommend it. If you build your own variant, check each kind of task separately, because the total can hide a loss like this. Ours did: that file left more extraction answers empty (20 of 25, against 15.6), and our script used to count every empty answer as right.
 
 ## RTX 5090
 
@@ -310,7 +330,7 @@ All rows use our engine, so this compares the two files and not the two engines.
 
 MTP 1 is the setting we recommend. The draft model is fastest for a single request, but it varies a lot with the text: JSON ran at 440 tokens per second with up to 4 guesses, and Chinese prose at 151, which is slower than with MTP 1. With four requests at once it is about a third of the speed.
 
-Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 110 and 111, the same as on the 2080 Ti.
+Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
 
 ## Not tested
 

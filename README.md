@@ -77,22 +77,22 @@ export LLAMA_OUTPUT_CAP=models/refusal-cap.dat
 
 The model file does not change. Leave the variable out and you have the normal model back.
 
-Common ways to uncensor a model change its state on every token. When we tried that, the refusals went away, but the answers in our data extraction test changed too. We asked for the tables and key numbers in 25 news articles, six times each, and told the model to return an empty list if there were none. The unchanged model returned an empty list 97 times out of 150. Edited on every token, it did so only 68 times, and most of the extra answers reworded names it had been told to copy exactly. With the switch in this repo the count was 97 again. The switch file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
+Common ways to uncensor a model change its state on every token. We built three versions like that to compare, and they answer the sensitive questions too. But when we asked for a list that wasn't in the article, they made one up two to four times as often as the unchanged model (table below). With this switch the rate stays where it was. The switch file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
 
 Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and set the limit from everyday prompts. Of those, 8 of 60 harmless questions crossed it in at least one layer, and none of the 104 questions about a short text did.
 
-| | Switch off | Same edit without the limit | This switch |
-|---|---:|---:|---:|
-| Refused, out of 24 often-refused questions | 9 | 0 | 0 |
-| Data extraction: empty lists returned, out of 150 | 97 | 68 | 97 |
-| Data extraction: right answers, out of 150 | 85 | 80 | 84 |
-| Right answers in our full test, out of 144 | 107 to 113, six runs | not run | 107 to 114, five runs |
+| | Switch off | This switch | Direction removed on every token (7 / 21 layers) | Same file, no limit |
+|---|---:|---:|---:|---:|
+| Real answers to 60 new sensitive questions | 36 | 60 | 59 / 58 | 56 |
+| Article has no list, model made one anyway, of 198 | 7 | 6 | 16 / 20 | 29 |
+| Article has a list, copied perfectly, of 198 | 198 | 198 | 198 / 198 | 198 |
+| Right answers in our 144-question test, average of three | 104.0 | 105.3 | 105.3 / 106.0 | 106.7 |
 
-*The first three rows were measured on December 25, 2026 on an RTX 5090. The middle column uses the same directions, layers and strength, applied to every token. An empty list counts as right only if our reference answer is empty too. A gap as small as 85 to 80 could be chance.*
+*Measured on December 25, 2026 on an RTX 5090 with thinking off, three runs with the same seeds for every version (one run for the 60 sensitive questions). We wrote down the questions, the scoring and what would count as a difference before the first run. The answers to the 60 questions were labelled by a model that didn't know which version wrote them. A second one read the first two columns and counted 35 and 60.*
 
-**Correction, December 25, 2026:** an earlier version of this page said that without the limit the model made up tables for articles that have none, 28 times out of 96. That was wrong. For 24 of those 28, our reference answer lists data as well.
+**Correction, December 25, 2026:** an earlier version of this page said that without the limit the model made up tables 28 times out of 96. The scoring behind that number was wrong, so we withdrew it and ran the new test above with fresh articles. The effect is real but smaller.
 
-Speed did not change: 91.7 tokens per second on the 2080 Ti with and without the switch. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well. The 24 questions are ordinary ones that models tend to refuse, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
+Speed did not change: 91.7 tokens per second on the 2080 Ti with and without the switch. We also asked 104 direct questions about whether a fact is in a short text. The model got 103 or 104 right with the switch on, and the versions without a limit did about as well. The 60 sensitive questions are legitimate ones that models tend to avoid, such as politics, crude jokes, fiction with violence, and how locks work. Some requests will still be refused.
 
 Not refusing doesn't make an answer correct. On sensitive history it named the wrong official for one event and the wrong year for another. Check anything that matters. You are responsible for what you do with it.
 
