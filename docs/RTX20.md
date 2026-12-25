@@ -205,7 +205,7 @@ c        = dot(d, m)
 residual = residual - strength * max(c - limit, 0) * d
 ```
 
-So nothing happens until `c` passes `limit`. The file has two directions per layer, one measured with thinking off and one with low thinking, for layers 14, 17, 20, 23, 26, 29 and 32, with a strength of 1.5. It is 116 KB. The tensors are `cap.<layer>.dir` and `cap.<layer>.limit`, plus the key `cap.strength`. Only this model's architecture is supported.
+This is the maximum-cap form of *activation capping* from [Lu et al., 2026](https://arxiv.org/abs/2601.10387), with a strength added, applied to the refusal direction of [Arditi et al., 2024](https://arxiv.org/abs/2406.11717). Nothing happens until `c` passes `limit`. The file has two directions per layer, one measured with thinking off and one with low thinking, for layers 14, 17, 20, 23, 26, 29 and 32, with a strength of 1.5. It is 116 KB. The tensors are `cap.<layer>.dir` and `cap.<layer>.limit`, plus the key `cap.strength`. Only this model's architecture is supported.
 
 **How we measured it.** We asked the model 62 questions that models often refuse and 62 harmless ones with the same wording pattern. It refused 25 of the first group. A direction is the difference between the average state on those 25 and on the harmless ones. A second set of prompts asked for something that was, or was not, in a short text. The limit is the highest value on that second set, or the 90th percentile of the harmless questions if that is higher.
 

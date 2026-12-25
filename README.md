@@ -79,6 +79,8 @@ The model file does not change. Leave the variable out and you have the normal m
 
 Common ways to uncensor a model change its state on every token. When we tried that, the model also got worse at saying "that isn't in the text" and started making answers up. This file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
 
+Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and measured the limit so that "that isn't in the text" survives.
+
 | | Switch off | Always-on edit | This switch |
 |---|---:|---:|---:|
 | Refused, out of 24 often-refused questions | 10 | 0 | 0 |
